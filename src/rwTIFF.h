@@ -192,7 +192,11 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 	// frame is read. setDimensions still runs, so XSIZE/YSIZE/NSIZE callers are
 	// unaffected. readMRC already allocates inside its own readdata guard.
 	if (readdata)
+	{
+		const bool fresh = !data.mmapOn && (!data.data || data.nzyxdim > data.nzyxdimAlloc);
 		data.coreAllocateReuse();
+		if (fresh) adviseMovieHeap(data.data, data.nzyxdim * sizeof(T));
+	}
 	
 	/*
 	if ( header->mx && header->a!=0)//ux
@@ -255,11 +259,19 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 			const size_t row_bytes = packed_4bit ? (size_t)_xDim / 2
 			                                     : (size_t)_xDim * bitsPerSample / 8;
 			const size_t frame_base = (size_t)i * _xDim * _yDim;
+			// A one-row strip already has the final representation. Let
+			// LibTIFF write that row directly at its Y-reversed position.
+			const bool direct_row = !packed_4bit && (size_t)stripSize == row_bytes &&
+			                        row_bytes == (size_t)_xDim * sizeof(T) &&
+			                        numberOfStrips == (size_t)_yDim && checkMmapT(datatype);
 			size_t rows_read = 0;
 			for (tstrip_t strip = 0; strip < numberOfStrips; strip++)
 			{
 				if (err_ctx) err_ctx->clear();
-				tsize_t actually_read = TIFFReadEncodedStrip(ftiff, strip, buf, stripSize);
+				void *dest = buf;
+				if (direct_row)
+					dest = MULTIDIM_ARRAY(data) + frame_base + (_yDim - 1 - strip) * (size_t)_xDim;
+				tsize_t actually_read = TIFFReadEncodedStrip(ftiff, strip, dest, stripSize);
 				if (actually_read <= 0 || actually_read > stripSize || row_bytes == 0 ||
 				    (size_t)actually_read % row_bytes != 0 || (err_ctx && err_ctx->has_error))
 				{
@@ -280,7 +292,7 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 				{
 					REPORT_ERROR(name + ": Decoded TIFF strips exceed the frame height.");
 				}
-				for (size_t r = 0; r < n_rows; r++)
+				for (size_t r = 0; !direct_row && r < n_rows; r++)
 				{
 					const size_t dest_row = _yDim - 1 - (first_row + r);
 					castPage2T((char*)buf + r * row_bytes,

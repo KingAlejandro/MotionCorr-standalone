@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "src/image.h"
+#include "src/movie_pages.h"
 #include "src/multidim_array.h"
 
 // Issue #95: one self-owned mapping for a movie's native frames, in place of one
@@ -56,6 +57,7 @@ public:
 		if (p == MAP_FAILED)
 			REPORT_ERROR("Failed to reserve " + integerToString((long int)(want >> 20)) +
 			             " MiB of native host movie staging.");
+		adviseMoviePages(p, want);
 		base_ = (unsigned char *)p;
 		bytes_ = want;
 		frames.resize(n_frames);

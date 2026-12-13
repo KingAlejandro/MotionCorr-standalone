@@ -47,7 +47,7 @@ from output_digests import FileChanged, stat_key  # noqa: E402
 AGGREGATE_NAMES = {
     "corrected_micrographs.star", "corrected_tilt_series.star",
     "logfile.pdf", "header.pdf", "batch.pdf",
-    "all_batches.pdf", "gain.mrc", "time.txt", "note.txt",
+    "all_batches.pdf", "gain.mrc", "eer_gain.gain", "time.txt", "note.txt",
     # written by run_multi_gpu.py itself, not by the worker. The console log's
     # stem contains '.', which no movie output root can (star_io.output_root).
     "launcher.console.log", "command.json", "status.json",

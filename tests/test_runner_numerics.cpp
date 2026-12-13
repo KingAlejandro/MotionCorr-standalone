@@ -1,3 +1,4 @@
+#include "src/ccf_peak.h"
 #include "src/motioncorr_runner.h"
 #include "src/renderEER.h"
 #include "src/jaz/single_particle/new_ft.h"
@@ -392,6 +393,79 @@ int main(int argc, char **argv)
             try { NewFFT::FloatPlan wrong(planned, other, fother); } catch (const RelionError&) { rejected = true; }
             require(rejected, "Rebinding a plan to arrays of another size was accepted");
             std::cout << "PASS float plan cache\n";
+            return 0;
+        }
+        if (std::string(argv[1]) == "reflected_peak") {
+            float map[32 * 32] = {};
+            const float eps = std::numeric_limits<float>::epsilon();
+            // Signed (-7,-8) and (-7,7) with opposite slopes.
+            auto at = [&](int x, int y) -> float& {
+                return map[((y + 32) % 32) * 32 + (x + 32) % 32];
+            };
+            auto reflected = [&]() {
+                return mc_ccf::reflectedPeak(map, 32, 32, -7, -8, -7, 7, at(-7, 7));
+            };
+            at(-7, -8) = 1 - 2 * eps;
+            at(-7, 7) = 1;
+            at(-6, -8) = at(-8, 7) = 0.9375f;
+            require(reflected(), "missed a reflected pair");
+            at(-8, 7) = 0.5f;
+            require(!reflected(), "unrelated close peaks treated as tied");
+            at(-8, 7) = 0.9375f;
+            at(-7, -8) = 1 - 8 * eps;
+            require(!reflected(), "resolved height difference ignored");
+            std::fill_n(map, 32 * 32, 1.f);
+            at(-7, 7) += eps;
+            require(!reflected(), "flat shoulder mistaken for second maximum");
+            return 0;
+        }
+        if (std::string(argv[1]) == "motion_roundtrip") {
+            require(argc == 3, "motion_roundtrip file.star");
+            ThirdOrderPolynomialModel model, loaded;
+            const int n = ThirdOrderPolynomialModel::NUM_COEFFS_PER_DIM;
+            model.coeffX.resize(n); model.coeffY.resize(n);
+            for (int i = 0; i < n; ++i) {
+                model.coeffX(i) = -0.00122271287007 / (i + 1);
+                model.coeffY(i) = 0.002453291284443 / (i + 1);
+            }
+            model.coeffX(2) = -0.00122271287007;
+            model.coeffY(17) = std::numeric_limits<RFLOAT>::denorm_min();
+            std::ofstream output(argv[2]);
+            model.write(output, "local_motion_model");
+            output.close();
+            require(output.good(), "Could not write motion model");
+            std::ifstream input(argv[2]);
+            loaded.read(input, "local_motion_model");
+            for (int i = 0; i < n; ++i)
+                require(model.coeffX(i) == loaded.coeffX(i) && model.coeffY(i) == loaded.coeffY(i),
+                        "STAR changed coefficient " + std::to_string(i));
+            RFLOAT x, y, u, v;
+            model.getShiftAt(59, -0.375, 0.25, x, y);
+            loaded.getShiftAt(59, -0.375, 0.25, u, v);
+            require(x == u && y == v, "late-frame shift changed on reload");
+            return 0;
+        }
+        if (std::string(argv[1]) == "effective_eer_gain") {
+            require(argc == 7, "effective_eer_gain movie gain rot flip upsampling");
+            MotioncorrRunner runner;
+            runner.fn_out = "./";
+            runner.do_own = true;
+            runner.fn_micrographs.push_back(argv[2]);
+            runner.fn_ori_micrographs = runner.fn_micrographs;
+            runner.fn_gain_reference = argv[3];
+            runner.gain_rotation = textToInteger(argv[4]);
+            runner.gain_flip = textToInteger(argv[5]);
+            runner.eer_upsampling = textToInteger(argv[6]);
+            runner.prepareGainReference(true);
+            EERRenderer renderer;
+            renderer.read(argv[2], runner.eer_upsampling);
+            const auto &gain = runner.gainReferenceFor(true, renderer, renderer.getWidth(), renderer.getHeight());
+            std::ofstream output("effective.bin", std::ios::binary);
+            output.write(reinterpret_cast<const char *>(MULTIDIM_ARRAY(gain)),
+                         MULTIDIM_SIZE(gain) * sizeof(float));
+            output.close();
+            require(output.good(), "Could not dump effective gain");
+            std::cout << runner.fn_gain_reference << std::endl;
             return 0;
         }
         if (std::string(argv[1]) == "render_eer") {

@@ -6,6 +6,10 @@ An experimental standalone build of RELION 5.1's CPU implementation of the Motio
 >
 > Coming from RELION? See [SUPPORT.md → Coming from RELION (#216)](docs/release/SUPPORT.md#0a-coming-from-relion-51-relion_run_motioncorr---use_own).
 
+### Unreleased stability candidate
+
+This checkout removes the constant term from CPU and CUDA correlations before the inverse FFT. Both backends use signed raster order for exact ties and for distinct, reflected peaks that agree to single-precision roundoff. Expect some different shifts and pixels from RC0. It also warns on global non-convergence, preserves STAR polynomial precision and fixes rotated or flipped EPU gains. Use a fresh output directory. See the [release assessment](docs/post_rc0/v1_stability/release.md) for the 114-movie comparison and unresolved failures, and the [compatibility notes](docs/post_rc0/v1_stability/README.md#contract) for gain orientation. The historical validation results below describe the earlier builds.
+
 ## Source and license
 
 Extracted from [`3dem/relion` `ver5.1`](https://github.com/3dem/relion/tree/ver5.1) at commit `ad0b230ca22095700f6392479326836efb1c911d`. Original notices are retained in the source files; see `SOURCE_MANIFEST.txt` for the imported files. RELION's GPL-2.0-or-later terms apply; see `LICENSE` and `COPYING`. The included `d3x3` sources retain their copyright notices in their directories.

@@ -1,0 +1,20 @@
+--- a/tools/ccf_dc_native_rows.py
++++ b/tools/ccf_dc_native_rows.py
+@@ -365,0 +366,8 @@
++
++
++# B3 amendment for CUDA's two unprofiled, fixed-precision log timers.
++CUDA_TIME = re.compile(
++    r"(?m)^(   Total GPU alignment time:     |  Total Unweighted Reconstruction Time: )"
++    r"[0-9]+\.[0-9]{2} ms$"
++)
++
+@@ -366,0 +375,2 @@
++def normalise_movie_log(text, outdir):
++    return CUDA_TIME.sub(r"\g<1>T ms", normalise_console(text, outdir))
+@@ -367,0 +378 @@
++
+@@ -375 +386,2 @@
+-        rep[name] = normalise_console(ta, a / "out") == normalise_console(tb, b / "out")
++        normalise = normalise_movie_log if name == f"{movie}.log" else normalise_console
++        rep[name] = normalise(ta, a / "out") == normalise(tb, b / "out")

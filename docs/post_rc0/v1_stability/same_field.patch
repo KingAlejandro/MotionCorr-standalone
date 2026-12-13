@@ -1,0 +1,36 @@
+--- a/src/motioncorr_runner.cpp
++++ b/src/motioncorr_runner.cpp
+@@ -3526,0 +3527,14 @@
++	}
++	// Diagnostic build only. One 40-frame unbinned movie per process.
++	const char *fieldPath = std::getenv("MC_CHECK_FIELD");
++	if (fieldPath) {
++		if (n_frames != 40 || nx != 4096 || ny != 4096 || prescaling != 1)
++			REPORT_ERROR("Unexpected fixed-field geometry");
++		std::fstream f(fieldPath, use_gpu ? std::ios::in : (std::ios::out | std::ios::trunc));
++		f.precision(std::numeric_limits<RFLOAT>::max_digits10);
++		for (int i = 0; i < n_frames; ++i) {
++			if (use_gpu) f >> xshifts[i] >> yshifts[i];
++			else f << xshifts[i] << ' ' << yshifts[i] << '\n';
++		}
++		f.close();
++		if (!f) REPORT_ERROR("Failed to exchange global shifts");
+@@ -4161,0 +4176,18 @@
++	if (fieldPath) {
++		ThirdOrderPolynomialModel *poly = dynamic_cast<ThirdOrderPolynomialModel *>(mic.model);
++		if (!poly) REPORT_ERROR("Expected a fitted model");
++		std::fstream f(fieldPath, use_gpu ? std::ios::in : (std::ios::out | std::ios::app));
++		f.precision(std::numeric_limits<RFLOAT>::max_digits10);
++		if (use_gpu)
++			for (int i = 0; i < n_frames; ++i) {
++				RFLOAT x, y;
++				if (!(f >> x >> y) || x != xshifts[i] || y != yshifts[i])
++					REPORT_ERROR("Inconsistent global field");
++			}
++		for (int i = 0; i < ThirdOrderPolynomialModel::NUM_COEFFS_PER_DIM; ++i) {
++			if (use_gpu) f >> poly->coeffX(i) >> poly->coeffY(i);
++			else f << poly->coeffX(i) << ' ' << poly->coeffY(i) << '\n';
++		}
++		f.close();
++		if (!f) REPORT_ERROR("Failed to exchange local coefficients");
++	}

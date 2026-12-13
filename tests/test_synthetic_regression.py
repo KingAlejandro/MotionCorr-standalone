@@ -4,6 +4,9 @@ output to the baseline reference on a small synthetic movie fixture.
 """
 
 import argparse
+import hashlib
+import json
+import platform
 import math
 import os
 import struct
@@ -123,7 +126,7 @@ def run_motioncorr(binary: Path, movie: Path, out_dir: Path, threads: int = 1):
         raise RuntimeError(f"Command failed with exit code {res.returncode}: {' '.join(cmd)}")
 
 
-def test_synthetic_regression(binary: Path = None, threads_to_test=(1, 4)):
+def test_synthetic_regression(binary: Path = None, threads_to_test=(1, 4), reference="dc"):
     repo_root = Path(__file__).resolve().parent.parent
 
     if binary is None:
@@ -140,9 +143,20 @@ def test_synthetic_regression(binary: Path = None, threads_to_test=(1, 4)):
     if not expected_mrc.is_file() or not expected_star.is_file():
         raise FileNotFoundError(f"Expected reference files not found in {expected_mrc.parent}")
 
-    # Read expected reference data
-    _, _, _, exp_mrc_data = read_mrc_image(expected_mrc)
-    exp_shifts = parse_star_shifts(expected_star)
+    # Keep the original numerical comparison available for RC0. The DC
+    # references come from the independent #289 experiment, arm "both".
+    if reference == "dc":
+        fixture = json.loads((movie_path.parent / "expected_dc.json").read_text())
+        if hashlib.sha256(movie_path.read_bytes()).hexdigest() != fixture["movie_sha256"]:
+            raise ValueError("The synthetic input differs from the pinned movie")
+        key = f"{sys.platform}-{platform.machine().lower()}"
+        if key not in fixture:
+            raise RuntimeError(f"No exact DC synthetic reference for {key}")
+        exp_shifts = fixture[key]["star"]
+        print(f"Exact DC reference for {key}")
+    else:
+        _, _, _, exp_mrc_data = read_mrc_image(expected_mrc)
+        exp_shifts = parse_star_shifts(expected_star)
     assert len(exp_shifts) == 8, f"Expected 8 frame shifts, found {len(exp_shifts)}"
 
     for threads in threads_to_test:
@@ -157,11 +171,20 @@ def test_synthetic_regression(binary: Path = None, threads_to_test=(1, 4)):
             assert len(mrc_files) == 1, f"Expected 1 output MRC file, found {len(mrc_files)}"
             assert len(star_files) == 1, f"Expected 1 output STAR file, found {len(star_files)}"
 
-            _, _, _, actual_mrc_data = read_mrc_image(mrc_files[0])
             actual_shifts = parse_star_shifts(star_files[0])
-
-            m_diff, m_rmse = compare_mrc(exp_mrc_data, actual_mrc_data)
             t_diff, t_rmsd = compare_shifts(exp_shifts, actual_shifts)
+            if reference == "dc":
+                mrc = mrc_files[0].read_bytes()
+                if (struct.unpack_from("<4i", mrc) != (512, 512, 1, 2) or
+                        struct.unpack_from("<i", mrc, 92)[0] != 0):
+                    raise AssertionError("Unexpected synthetic output geometry or MRC format")
+                actual = hashlib.sha256(mrc[1024:]).hexdigest()
+                if actual != fixture[key]["mrc"] or actual_shifts != [tuple(s) for s in exp_shifts]:
+                    raise AssertionError(f"--j {threads}: image SHA-256 {actual}, max shift delta {t_diff} px")
+                continue
+
+            _, _, _, actual_mrc_data = read_mrc_image(mrc_files[0])
+            m_diff, m_rmse = compare_mrc(exp_mrc_data, actual_mrc_data)
 
             print(f"Results for --j {threads} vs Expected Old Baseline:")
             print(f"  Image Max Pixel Difference: {m_diff:.6e}")
@@ -183,10 +206,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=None, help="Path to motioncorr binary")
     parser.add_argument("--threads", type=str, default="1,4", help="Comma-separated thread counts to test")
+    parser.add_argument("--reference", choices=("dc", "rc0"), default="dc")
     args = parser.parse_args()
 
     threads = [int(x.strip()) for x in args.threads.split(",")]
-    success = test_synthetic_regression(binary=args.binary, threads_to_test=threads)
+    success = test_synthetic_regression(binary=args.binary, threads_to_test=threads, reference=args.reference)
     sys.exit(0 if success else 1)
 
 

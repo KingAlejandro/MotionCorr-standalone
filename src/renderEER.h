@@ -111,7 +111,16 @@ class EERRenderer {
 	template <typename T>
 	long long renderFrames(int frame_start, int frame_end, MultidimArray<T> &image);
 
-	// The gain reference for EER is not multiplicative! So the inverse is taken here.
+	// The generic TIFF reader reverses Y. EER rendering uses detector rows.
+	template <typename T>
+	static void restoreDetectorRows(MultidimArray<T> &gain)
+	{
+		for (long y = 0; y < YSIZE(gain) / 2; ++y)
+			for (long x = 0; x < XSIZE(gain); ++x)
+				std::swap(DIRECT_A2D_ELEM(gain, y, x), DIRECT_A2D_ELEM(gain, YSIZE(gain) - 1 - y, x));
+	}
+
+	// EPU .gain TIFFs are multiplicative. Count references need inversion.
 	// 0 means defect.
 	// This reads the gain reference into the `gain` array but does NOT apply it to movies.
 	template <typename T>
@@ -139,21 +148,8 @@ class EERRenderer {
 		const int ny_in = YSIZE(original());
 		long long size_out = getWidth();
 
-		// Revert Y flip in TIFF reader
 		if (is_multiplicative)
-		{
-			const int ylim = ny_in / 2;
-			for (int y1 = 0; y1 < ylim; y1++)
-			{
-				const int y2 = ny_in - 1 - y1;
-				for (int x = 0; x < nx_in; x++)
-				{
-					const T tmp = DIRECT_A2D_ELEM(original(), y1, x);
-					DIRECT_A2D_ELEM(original(), y1, x) = DIRECT_A2D_ELEM(original(), y2, x);
-					DIRECT_A2D_ELEM(original(), y2, x) = tmp;
-				}
-			}
-		} 
+			restoreDetectorRows(original());
 
 		if (eer_upsampling == 2 && nx_in == detector_width && ny_in == detector_height) // (gain=det=4K, grid=8K) or (gain=det=2K, grid=4K)
 		{

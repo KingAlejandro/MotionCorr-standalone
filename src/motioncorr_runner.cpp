@@ -25,6 +25,8 @@
 #include <cctype>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <set>
 #include <atomic>
@@ -38,6 +40,7 @@
 static std::atomic<unsigned long long> s_global_gain_generation{1};
 
 #include "src/motioncorr_runner.h"
+#include "src/ccf_peak.h"
 #include "src/cpu_dose_symmetry_mode.h"
 #include "src/native_movie_staging.h"
 #include "src/defect_neighbours.h"
@@ -184,7 +187,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	bin_factor =  textToFloat(parser.getOption("--bin_factor", "Binning factor (can be non-integer)", "1"));
 	bfactor =  textToFloat(parser.getOption("--bfactor", "B-factor (in pix^2) that will be used inside MOTIONCOR2", "150"));
 	fn_gain_reference = parser.getOption("--gainref","Location of MRC file with the gain reference to be applied","");
-	gain_rotation = textToInteger(parser.getOption("--gain_rot", "Rotate the gain reference this number times 90 degrees clock-wise (in relion_display). This is same as MotionCor2's RotGain. 0, 1, 2 or 3", "0"));
+	gain_rotation = textToInteger(parser.getOption("--gain_rot", "Rotate the gain clockwise by 0, 1, 2 or 3 quarter turns before flipping. EER .gain uses detector rows (TIFF file order), other gains use RELION image coordinates.", "0"));
 	gain_flip = textToInteger(parser.getOption("--gain_flip", "Flip the gain reference. This is same as MotionCor2's FlipGain. 0, 1 (flip Y == upside down) or 2 (flip X == left to right)", "0"));
 	patch_x = textToInteger(parser.getOption("--patch_x", "Patching in X-direction for MOTIONCOR2", "1"));
 	patch_y = textToInteger(parser.getOption("--patch_y", "Patching in Y-direction for MOTIONCOR2", "1"));
@@ -627,6 +630,49 @@ void MotioncorrRunner::initialise()
 
 }
 
+// Persist a real float TIFF. EERRenderer and downstream readers use .gain
+// to distinguish a multiplicative detector reference from an MRC count image.
+static void writeEerGain(const FileName &filename, const MultidimArray<RFLOAT> &gain)
+{
+	const size_t w = XSIZE(gain), h = YSIZE(gain);
+	if (!w || !h || w > UINT32_MAX || h > UINT32_MAX || ZSIZE(gain) != 1 || NSIZE(gain) != 1)
+		REPORT_ERROR("Invalid EER gain dimensions for " + filename);
+	std::vector<float> row(w);
+	// Match ordinary image permissions under the caller's umask. O_EXCL
+	// also protects an existing file or symlink at the temporary path.
+	const std::string temp = filename + ".tmp." + std::to_string(getpid());
+	int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+	if (fd < 0) REPORT_ERROR("Cannot create temporary EER gain for " + filename);
+	TIFF *tif = TIFFFdOpen(fd, temp.c_str(), "w");
+	if (!tif)
+	{
+		close(fd);
+		std::remove(temp.c_str());
+		REPORT_ERROR("Cannot open EER gain TIFF for " + filename);
+	}
+	bool ok = TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)w) &&
+	          TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)h) &&
+	          TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1) &&
+	          TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 32) &&
+	          TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP) &&
+	          TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) &&
+	          TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) &&
+	          TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 64);
+	for (uint32_t y = 0; ok && y < h; ++y)
+	{
+		for (size_t x = 0; x < w; ++x)
+			row[x] = DIRECT_A2D_ELEM(gain, y, x);
+		ok = TIFFWriteScanline(tif, row.data(), y) == 1;
+	}
+	ok = ok && TIFFWriteDirectory(tif) && TIFFFlush(tif);
+	TIFFClose(tif);
+	if (!ok || std::rename(temp.c_str(), filename.c_str()) != 0)
+	{
+		std::remove(temp.c_str());
+		REPORT_ERROR("Failed to write transformed EER gain " + filename);
+	}
+}
+
 void MotioncorrRunner::prepareGainReference(bool write_gain)
 {
 	if (fn_gain_reference == "") return;
@@ -635,16 +681,22 @@ void MotioncorrRunner::prepareGainReference(bool write_gain)
 
 	if (gain_rotation == 0 && gain_flip == 0) return;
 
-	// Need gain rotation and/or flipping
-
-	FileName fn_new_gain = fn_out + "gain.mrc";
-	if (write_gain)
-	{
+	const bool epu = do_own && fn_gain_reference.getExtension() == "gain";
+	const bool eer = epu && std::any_of(fn_ori_micrographs.begin(), fn_ori_micrographs.end(), EERRenderer::isEER);
+	const bool regular = !eer || !std::all_of(fn_ori_micrographs.begin(), fn_ori_micrographs.end(), EERRenderer::isEER);
+	const FileName mrc = fn_out + "gain.mrc";
+	if (eer) fn_eer_gain_reference = fn_out + "eer_gain.gain";
+	auto transform = [&](bool detector, const FileName &destination) {
 		Image<RFLOAT> Iin, Iout;
 		// Image::read reports a short raw MRC only through a negative return (0 is success).
-		if (Iin.read(fn_gain_reference) < 0)
+		// In mixed runs both outputs must use the same EPU detector page.
+		const int status = eer ? Iin.read(fn_gain_reference, true, 0, false, true) : Iin.read(fn_gain_reference);
+		if (status < 0)
 			REPORT_ERROR("Failed to read the gain reference " + fn_gain_reference +
 			             ": the file is truncated or unreadable.");
+
+		if (detector)
+			EERRenderer::restoreDetectorRows(Iin());
 
 		if (gain_rotation == 0)
 			Iout() = Iin();
@@ -657,22 +709,30 @@ void MotioncorrRunner::prepareGainReference(bool write_gain)
 		else
 			REPORT_ERROR("--gain_rotation must be 0, 1, 2 or 3.");
 
-		Iin() = Iout();
-		if (gain_flip == 0)
-			Iout() = Iin();
-		else if (gain_flip == 1)
-			ImageOp::flipY(Iin(), Iout());
+		if (gain_flip == 1)
+			ImageOp::flipY(Iout(), Iin());
 		else if (gain_flip == 2)
-			ImageOp::flipX(Iin(), Iout());
-		else
+			ImageOp::flipX(Iout(), Iin());
+		else if (gain_flip != 0)
 			REPORT_ERROR("--gain_flip must be 0, 1 or 2");
 
-		// Since this is called after initialise(), we can assume that fn_out directory is already present
-		Iout.write(fn_new_gain);
-		std::cout << "Applied rotation and/or flipping to the gain reference and saved to " << fn_new_gain << std::endl;
-	}
+		Image<RFLOAT> &result = gain_flip ? Iin : Iout;
+		if (detector)
+			writeEerGain(destination, result());
+		else
+			result.write(destination);
+		std::cout << "Applied rotation and/or flipping to the gain reference and saved to " << destination << std::endl;
+	};
 
-	fn_gain_reference =fn_new_gain;
+	if (write_gain && eer)
+	{
+		if (std::filesystem::exists(fn_eer_gain_reference.c_str()) &&
+		    std::filesystem::equivalent(fn_gain_reference.c_str(), fn_eer_gain_reference.c_str()))
+			REPORT_ERROR("Refusing to overwrite the input EER gain: " + fn_gain_reference);
+		transform(true, fn_eer_gain_reference);
+	}
+	if (write_gain && regular) transform(false, mrc);
+	fn_gain_reference = regular ? mrc : fn_eer_gain_reference;
 }
 
 FileName MotioncorrRunner::getOutputFileNames(FileName fn_mic, bool continue_even_odd)
@@ -848,7 +908,7 @@ void MotioncorrRunner::run()
 					protected_paths.insert(std::filesystem::path((root + suffix).c_str()).lexically_normal());
 				protected_paths.insert(std::filesystem::path((fn_out + movie.withoutExtension() + "_shifts.eps").c_str()).lexically_normal());
 			}
-			for (const char *report : {"gain.mrc", "corrected_tilt_series.star", "logfile.pdf", "header.pdf", "batch.pdf", "all_batches.pdf", "batch.pdf.lst", "header.pdf.lst", "logfile.pdf.lst"})
+			for (const char *report : {"gain.mrc", "eer_gain.gain", "corrected_tilt_series.star", "logfile.pdf", "header.pdf", "batch.pdf", "all_batches.pdf", "batch.pdf.lst", "header.pdf.lst", "logfile.pdf.lst"})
 				protected_paths.insert(std::filesystem::path((fn_out + report).c_str()).lexically_normal());
 			FOR_ALL_OBJECTS_IN_METADATA_TABLE(tomogramSet.globalTable) {
 				FileName reference;
@@ -964,6 +1024,7 @@ void MotioncorrRunner::run()
 		return;
 	}
 	prepareGainReference(true);
+	const FileName regular_gain = fn_gain_reference;
 
 	int barstep;
 	if (verb > 0)
@@ -1015,6 +1076,8 @@ void MotioncorrRunner::run()
 		StageProfile::instance().beginMovie(imic, fn_micrographs[imic]);
 		try
 		{
+			if (!fn_eer_gain_reference.empty())
+				fn_gain_reference = EERRenderer::isEER(fn_micrographs[imic]) ? fn_eer_gain_reference : regular_gain;
 			// Header parsing is also a per-movie failure, not a batch abort.
 			Micrograph mic(fn_micrographs[imic], fn_gain_reference, bin_factor, eer_upsampling, eer_grouping);
 			int exp_frames = (imic < (long int)expected_frames_micrographs.size()) ? expected_frames_micrographs[imic] : expected_frames;
@@ -3441,19 +3504,28 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	logfile << std::endl << "Global alignment:" << std::endl;
 	MC_STAGE("global alignment");
 	RCTIC(TIMING_GLOBAL_ALIGNMENT);
+	bool global_converged;
 #ifdef _CUDA_ENABLED
 	if (movie_session) {
 		// The real-space movie is dead until the inverse FFT below rewrites it,
 		// so the alignment's scratch lives there (docs/vram_live_ranges.md).
 		size_t arena_bytes = 0;
 		void *arena = movie_session->borrowRealFramesForGlobalAlignment(arena_bytes);
-		alignPatchDevice(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true, arena, arena_bytes);
+		global_converged = alignPatchDevice(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true, arena, arena_bytes);
 	} else
 #endif
 	{
-		alignPatch(Fframes, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true);
+		global_converged = alignPatch(Fframes, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true);
 	}
 	RCTOC(TIMING_GLOBAL_ALIGNMENT);
+	if (!global_converged)
+	{
+		const std::string warning = "WARNING: global alignment did not converge for " +
+			fn_mic + " after " + integerToString(max_iter) +
+			(max_iter == 1 ? " iteration" : " iterations") + ". Continuing with the last estimate.";
+		logfile << warning << std::endl;
+		std::cerr << warning << std::endl;
+	}
 	MC_STAGE("allocate reconstruction");
 	for (int i = 0, ilim = xshifts.size(); i < ilim; i++) {
 		// Should be in the original pixel size
@@ -4865,6 +4937,9 @@ bool MotioncorrRunner::alignPatch(std::vector<MultidimArray<fComplex> > &Fframes
 					                                    DIRECT_A2D_ELEM(Fframes[iframe], ly, x).conj() * DIRECT_A2D_ELEM(weight, y, x);
 				}
 			}
+			// Remove only the constant correlation offset before the float inverse.
+			// This preserves peak position and curvature in exact arithmetic (#262).
+			DIRECT_A2D_ELEM(Fccs[tid], 0, 0) = fComplex(0, 0);
 			RCTOC(TIMING_CCF_CALC);
 
 			RCTIC(TIMING_CCF_IFFT);
@@ -4885,6 +4960,20 @@ bool MotioncorrRunner::alignPatch(std::vector<MultidimArray<fComplex> > &Fframes
 						posx = x; posy = y;
 						maxval = val;
 					}
+				}
+			}
+
+			// Extend raster order to reflected near-ties. RELION uses the strict maximum.
+			const float *map = &DIRECT_A2D_ELEM(Iccs[tid](), 0, 0);
+			const int width = 2 * search_range + 1;
+			const int winner = (posy + search_range) * width + posx + search_range;
+			for (int i = 0; i < winner; ++i) {
+				const int x = i % width - search_range, y = i / width - search_range;
+				if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, posx, posy, maxval)) {
+					posx = x;
+					posy = y;
+					maxval = mc_ccf::sample(map, ccf_nx, ccf_ny, x, y);
+					break;
 				}
 			}
 

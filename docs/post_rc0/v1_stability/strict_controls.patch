@@ -1,0 +1,133 @@
+diff --git a/src/motioncorr_runner.cpp b/src/motioncorr_runner.cpp
+--- a/src/motioncorr_runner.cpp
++++ b/src/motioncorr_runner.cpp
+@@ -0,0 +1 @@
++#include "src/ccf_peak.h"
+@@ -4926,0 +4928,16 @@
++			if (experimentCcfDcArm() & (is_global ? 1 : 2)) {
++			// Keep RELION's first-in-raster-order choice for reflected ties.
++			const float *map = &DIRECT_A2D_ELEM(Iccs[tid](), 0, 0);
++			const int width = 2 * search_range + 1;
++			const int winner = (posy + search_range) * width + posx + search_range;
++			for (int i = 0; i < winner; ++i) {
++				const int x = i % width - search_range, y = i / width - search_range;
++				if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, posx, posy, maxval)) {
++					posx = x;
++					posy = y;
++					maxval = mc_ccf::sample(map, ccf_nx, ccf_ny, x, y);
++					break;
++				}
++			}
++
++			}
+diff --git a/src/acc/cuda/cuda_alignpatch.cu b/src/acc/cuda/cuda_alignpatch.cu
+--- a/src/acc/cuda/cuda_alignpatch.cu
++++ b/src/acc/cuda/cuda_alignpatch.cu
+@@ -0,0 +1 @@
++#include "src/ccf_peak.h"
+@@ -192,0 +194,91 @@
++__global__ void conditionedPeak(
++    const float *d_Iccs,
++    float *d_cur_xshifts,
++    float *d_cur_yshifts,
++    int ccf_nx, int ccf_ny,
++    int search_range,
++    float ccf_scale_x, float ccf_scale_y,
++    int n_frames)
++{
++    int iframe = blockIdx.x;
++    if (iframe >= n_frames) return;
++
++    size_t frame_offset = (size_t)iframe * ccf_ny * ccf_nx;
++    int range_len = 2 * search_range + 1;
++    int total_pts = range_len * range_len;
++
++    float local_max = -1e30f;
++    int local_idx = search_range * range_len + search_range;
++    const float *map = d_Iccs + frame_offset;
++    for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
++        int sy = idx / range_len - search_range;
++        int sx = idx % range_len - search_range;
++        float val = mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
++        if (val > local_max) {
++            local_max = val;
++            local_idx = idx;
++        }
++    }
++
++    __shared__ float s_max[256];
++    __shared__ int s_idx[256];
++    __shared__ int first;
++    s_max[threadIdx.x] = local_max;
++    s_idx[threadIdx.x] = local_idx;
++    __syncthreads();
++
++    // An exact tie belongs to the first signed raster index, not the first lane.
++    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
++        if (threadIdx.x < stride) {
++            int other = threadIdx.x + stride;
++            if (s_max[other] > s_max[threadIdx.x] ||
++                (s_max[other] == s_max[threadIdx.x] && s_idx[other] < s_idx[threadIdx.x])) {
++                s_max[threadIdx.x] = s_max[other];
++                s_idx[threadIdx.x] = s_idx[other];
++            }
++        }
++        __syncthreads();
++    }
++
++    const int winner = s_idx[0];
++    const int mx = winner % range_len - search_range, my = winner / range_len - search_range;
++    if (threadIdx.x == 0) first = winner;
++    __syncthreads();
++    for (int i = threadIdx.x; i < winner; i += blockDim.x) {
++        int x = i % range_len - search_range, y = i / range_len - search_range;
++        if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, mx, my, s_max[0])) {
++            atomicMin(&first, i);
++            break;
++        }
++    }
++    __syncthreads();
++
++    if (threadIdx.x == 0) {
++        int posx = first % range_len - search_range;
++        int posy = first / range_len - search_range;
++        const double maxval = first == winner ? s_max[0] : mc_ccf::sample(map, ccf_nx, ccf_ny, posx, posy);
++
++        int ipx_n = posx - 1; if (ipx_n < 0) ipx_n = ccf_nx + ipx_n;
++        int ipx   = posx;     if (ipx < 0)   ipx   = ccf_nx + ipx;
++        int ipx_p = posx + 1; if (ipx_p < 0) ipx_p = ccf_nx + ipx_p;
++        int ipy_n = posy - 1; if (ipy_n < 0) ipy_n = ccf_ny + ipy_n;
++        int ipy   = posy;     if (ipy < 0)   ipy   = ccf_ny + ipy;
++        int ipy_p = posy + 1; if (ipy_p < 0) ipy_p = ccf_ny + ipy_p;
++
++        // Promote before arithmetic: the float CCF can carry a large DC pedestal.
++        // Keep the existing guard threshold; only its curvature evaluation changes.
++        const float EPS = 1e-15f;
++        double vp_x = d_Iccs[frame_offset + ipy * ccf_nx + ipx_p];
++        double vn_x = d_Iccs[frame_offset + ipy * ccf_nx + ipx_n];
++        double denom_x = vp_x + vn_x - 2.0 * maxval;
++        double cur_x = (fabs(denom_x) > EPS) ? (posx - 0.5 * (vp_x - vn_x) / denom_x) : posx;
++
++        double vp_y = d_Iccs[frame_offset + ipy_p * ccf_nx + ipx];
++        double vn_y = d_Iccs[frame_offset + ipy_n * ccf_nx + ipx];
++        double denom_y = vp_y + vn_y - 2.0 * maxval;
++        double cur_y = (fabs(denom_y) > EPS) ? (posy - 0.5 * (vp_y - vn_y) / denom_y) : posy;
++
++        d_cur_xshifts[iframe] = cur_x * ccf_scale_x;
++        d_cur_yshifts[iframe] = cur_y * ccf_scale_y;
++    }
++}
+@@ -671 +763,5 @@
+-        findPeakAndInterpolateKernel<<<n_frames, 256>>>(
++        if (experimentCcfDcArm() & (is_global ? 1 : 2)) conditionedPeak<<<n_frames, 256>>>(
++            d_Iccs, d_cur_xshifts, d_cur_yshifts,
++            ccf_nx, ccf_ny, search_range,
++            (float)ccf_scale_x, (float)ccf_scale_y, n_frames
++        ); else findPeakAndInterpolateKernel<<<n_frames, 256>>>(
+@@ -1031 +1127,5 @@
+-            findPeakAndInterpolateKernel<<<n_frames, 256>>>(
++            if (experimentCcfDcArm() & (2)) conditionedPeak<<<n_frames, 256>>>(
++                d_Iccs, d_cur_x + p * n, d_cur_y + p * n,
++                ccf_nx, ccf_ny, search_range,
++                (float)w.geo.ccf_scale_x, (float)w.geo.ccf_scale_y, n_frames
++            ); else findPeakAndInterpolateKernel<<<n_frames, 256>>>(

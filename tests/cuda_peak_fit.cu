@@ -37,6 +37,50 @@ static float characterization_reference(int pos, float m, float vp, float vn, fl
     return float(vertex * double(scale));
 }
 
+// Issue #70. The signed search indices 1 and 256 fall in different
+// lanes. Check exact ties and the narrower reflected-peak rule on the
+// actual device kernel, independently of the FFT implementation.
+static void check_ties(float *dm, float *dx, float *dy) {
+    constexpr int n = 32, range = 8;
+    const float eps = std::numeric_limits<float>::epsilon();
+    auto test = [&](float gap, bool reflected, bool choose_first) {
+        std::vector<float> map(n * n, 0);
+        auto at = [&](int x, int y) -> float& {
+            return map[((y + n) % n) * n + (x + n) % n];
+        };
+        at(-7, -8) = 1.f - gap;
+        at(-7, 7) = 1.f;
+        // Opposite slopes test the use of the selected peak's own fit.
+        at(-6, -8) = 0.9375f;
+        at(-8, 7) = reflected ? 0.9375f : 0.5f;
+        check(cudaMemcpy(dm, map.data(), map.size() * sizeof(float), cudaMemcpyHostToDevice));
+        findPeakAndInterpolateKernel<<<1, 256>>>(dm, dx, dy, n, n, range, 1, 1, 1);
+        check(cudaGetLastError());
+        float x, y;
+        check(cudaMemcpy(&x, dx, sizeof(x), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(&y, dy, sizeof(y), cudaMemcpyDeviceToHost));
+        const int iy = choose_first ? -8 : 7;
+        const float rx = characterization_reference(-7, at(-7, iy), at(-6, iy), at(-8, iy), 1);
+        if (y != iy || x != rx) throw std::runtime_error("wrong tied peak or interpolation");
+    };
+    test(0, false, true);
+    test(2 * eps, true, true);
+    test(2 * eps, false, false);
+    test(8 * eps, true, false);
+
+    // A flat shoulder is not a second maximum, even if just one ULP
+    // below the peak. Include more than one warp and both wrapped edges.
+    std::vector<float> plateau(n * n, 1.f);
+    plateau[0] += eps;
+    check(cudaMemcpy(dm, plateau.data(), plateau.size() * sizeof(float), cudaMemcpyHostToDevice));
+    findPeakAndInterpolateKernel<<<1, 256>>>(dm, dx, dy, n, n, range, 1, 1, 1);
+    check(cudaGetLastError());
+    float x, y;
+    check(cudaMemcpy(&x, dx, sizeof(x), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(&y, dy, sizeof(y), cudaMemcpyDeviceToHost));
+    if (x != 0 || y != 0) throw std::runtime_error("lost unique maximum on plateau");
+}
+
 int main(int argc, char** argv) {
     const bool expect_mismatch = argc == 2 && !std::strcmp(argv[1], "--expect-mismatch");
     try {
@@ -117,6 +161,7 @@ int main(int argc, char** argv) {
             std::cout << std::setprecision(17) << c.name << " got=" << x << ',' << y
                       << " reference=" << rx << ',' << ry << " match=" << ok << '\n';
         }
+        if (!expect_mismatch) check_ties(dm, dx, dy);
         check(cudaFree(dy)); check(cudaFree(dx)); check(cudaFree(dm));
         // Require the named pedestal witness, not an unrelated failure, to kill
         // the float-denominator mutant. CUDA errors always fail above.

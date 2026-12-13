@@ -2,6 +2,7 @@
 #ifdef _CUDA_ENABLED
 
 #include "src/acc/cuda/cuda_alignpatch.h"
+#include "src/ccf_peak.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/error.h"
 #include "src/acc/cuda/cuda_scoped_resources.h"
@@ -164,6 +165,12 @@ __global__ void computeCCFKernel(
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     int iframe = blockIdx.z;
     if (x < ccf_nfx && y < ccf_nfy && iframe < n_frames) {
+        // Same scratch-only DC removal as the CPU, for every global or local
+        // frame. Both CUDA entry points use this kernel (#262).
+        if (x == 0 && y == 0) {
+            d_Fccs[(size_t)iframe * ccf_nfy * ccf_nfx] = make_float2(0.f, 0.f);
+            return;
+        }
         int ly = (y > ccf_nfy_half) ? (y - ccf_nfy + nfy) : y;
         float2 fref = d_Fref[y * ccf_nfx + x];
         float2 fframe = d_Fframes[iframe * ((size_t)nfy * nfx) + ly * nfx + x];
@@ -198,46 +205,55 @@ __global__ void findPeakAndInterpolateKernel(
     int total_pts = range_len * range_len;
 
     float local_max = -1e30f;
-    int local_posx = 0;
-    int local_posy = 0;
-
+    int local_idx = search_range * range_len + search_range;
+    const float *map = d_Iccs + frame_offset;
     for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
         int sy = idx / range_len - search_range;
         int sx = idx % range_len - search_range;
-        int iy = (sy < 0) ? ccf_ny + sy : sy;
-        int ix = (sx < 0) ? ccf_nx + sx : sx;
-        float val = d_Iccs[frame_offset + iy * ccf_nx + ix];
+        float val = mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
         if (val > local_max) {
             local_max = val;
-            local_posx = sx;
-            local_posy = sy;
+            local_idx = idx;
         }
     }
 
     __shared__ float s_max[256];
-    __shared__ int s_posx[256];
-    __shared__ int s_posy[256];
-
+    __shared__ int s_idx[256];
+    __shared__ int first;
     s_max[threadIdx.x] = local_max;
-    s_posx[threadIdx.x] = local_posx;
-    s_posy[threadIdx.x] = local_posy;
+    s_idx[threadIdx.x] = local_idx;
     __syncthreads();
 
+    // An exact tie belongs to the first signed raster index, not the first lane.
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
-            if (s_max[threadIdx.x + stride] > s_max[threadIdx.x]) {
-                s_max[threadIdx.x] = s_max[threadIdx.x + stride];
-                s_posx[threadIdx.x] = s_posx[threadIdx.x + stride];
-                s_posy[threadIdx.x] = s_posy[threadIdx.x + stride];
+            int other = threadIdx.x + stride;
+            if (s_max[other] > s_max[threadIdx.x] ||
+                (s_max[other] == s_max[threadIdx.x] && s_idx[other] < s_idx[threadIdx.x])) {
+                s_max[threadIdx.x] = s_max[other];
+                s_idx[threadIdx.x] = s_idx[other];
             }
         }
         __syncthreads();
     }
 
+    const int winner = s_idx[0];
+    const int mx = winner % range_len - search_range, my = winner / range_len - search_range;
+    if (threadIdx.x == 0) first = winner;
+    __syncthreads();
+    for (int i = threadIdx.x; i < winner; i += blockDim.x) {
+        int x = i % range_len - search_range, y = i / range_len - search_range;
+        if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, mx, my, s_max[0])) {
+            atomicMin(&first, i);
+            break;
+        }
+    }
+    __syncthreads();
+
     if (threadIdx.x == 0) {
-        const double maxval = s_max[0];
-        int posx = s_posx[0];
-        int posy = s_posy[0];
+        int posx = first % range_len - search_range;
+        int posy = first / range_len - search_range;
+        const double maxval = first == winner ? s_max[0] : mc_ccf::sample(map, ccf_nx, ccf_ny, posx, posy);
 
         int ipx_n = posx - 1; if (ipx_n < 0) ipx_n = ccf_nx + ipx_n;
         int ipx   = posx;     if (ipx < 0)   ipx   = ccf_nx + ipx;

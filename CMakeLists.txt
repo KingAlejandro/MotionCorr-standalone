@@ -471,6 +471,19 @@ if(BUILD_TESTING)
     if(NOT _NUMPY_CHECK EQUAL 0)
         message(FATAL_ERROR "BUILD_TESTING=ON requires Python 3 with 'numpy' installed.")
     endif()
+    add_test(NAME ReflectedPeak COMMAND runner_numerics reflected_peak)
+    add_test(NAME MotionCoefficientRoundtrip COMMAND runner_numerics motion_roundtrip
+        ${CMAKE_CURRENT_BINARY_DIR}/motion_roundtrip.star)
+    add_test(NAME EerGainTransform COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_eer_gain_transform.py
+        $<TARGET_FILE:runner_numerics> $<TARGET_FILE:motioncorr>)
+    add_test(NAME AlignmentStability COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_alignment_stability.py $<TARGET_FILE:motioncorr>)
+    if(CUDA)
+        add_test(NAME CudaAlignmentStability COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_alignment_stability.py $<TARGET_FILE:motioncorr> --gpu 0)
+        set_tests_properties(CudaAlignmentStability PROPERTIES LABELS "cuda;hardware" TIMEOUT 120)
+    endif()
         add_test(NAME SyntheticRegression
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_synthetic_regression.py
                 --binary $<TARGET_FILE:motioncorr>)

@@ -65,6 +65,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <tiffio.h>
+#include "src/tiff_lzw_fast.h"
 #if defined(__has_include)
 #if __has_include(<tiffvers.h>)
 #include <tiffvers.h>

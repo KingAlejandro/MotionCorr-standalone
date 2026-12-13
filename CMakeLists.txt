@@ -221,6 +221,8 @@ if(BUILD_TESTING)
     # The same byte-preservation checker used by the native C2R oracle.
     add_executable(hermitian_projection_oracle tests/test_hermitian_projection_oracle.cpp)
     add_test(NAME HermitianProjectionOracle COMMAND hermitian_projection_oracle)
+    add_executable(dataset_command tests/test_dataset_command.cpp)
+    add_test(NAME DatasetCommand COMMAND dataset_command)
     add_executable(lzw_strip tests/test_lzw_strip.cpp)
     target_link_libraries(lzw_strip PRIVATE TIFF::TIFF)
     add_test(NAME LzwStrip COMMAND lzw_strip ${CMAKE_CURRENT_BINARY_DIR}/lzw_strip.tif)

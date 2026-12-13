@@ -354,7 +354,7 @@ def relocate_gain(dst: Path, gains: dict[bytes, bytes], result: dict) -> None:
                 continue
             old = fields[1].strip().strip(b"'\"")
             if old not in gains:
-                return
+                raise FileChanged(f"{dst} references an unexpected worker gain {old!r}")
             updated = raw.replace(line, line.replace(old, gains[old], 1), 1)
             stream.seek(0)
             stream.write(updated)
@@ -369,7 +369,7 @@ def relocate_gain(dst: Path, gains: dict[bytes, bytes], result: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--publish-worker-gains", action="store_true",
+    ap.add_argument("--native-output", action="store_true",
                     help="Point staged movie STARs at their staged transformed gains")
     ap.add_argument("--manifest", required=True, help="partition_star.py manifest")
     ap.add_argument("--workers", nargs="+", required=True,
@@ -401,8 +401,8 @@ def main(argv: list[str] | None = None) -> int:
                          "the arguments come back as 'unrecognized' -- which reads as a "
                          "usage error rather than as a dropped option list.")
     a = ap.parse_args(argv)
-    if a.publish_worker_gains and a.stage == "link":
-        ap.error("--publish-worker-gains requires private STAR copies; use --stage auto or copy")
+    if a.native_output and a.stage == "link":
+        ap.error("--native-output requires private STAR copies; use --stage auto or copy")
 
     products = [suffix.strip() for suffix in a.products.split(",") if suffix.strip()]
     if not products:
@@ -641,7 +641,8 @@ def main(argv: list[str] | None = None) -> int:
     # the worker (or failed silently) and the later --only_do_unfinished pass saw
     # an empty tree and reprocessed the whole dataset. Nothing here chdirs, but
     # resolving removes the question entirely.
-    out = Path(a.out).resolve()
+    # Native products use the same caller-relative names as a single process.
+    out = Path(a.out) if a.native_output else Path(a.out).resolve()
     if out.exists() and any(out.iterdir()):
         print(f"FAIL: refusing to merge into non-empty {out}", file=sys.stderr)
         return 2
@@ -718,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
                                     rec if rec is not None and "error" not in rec else None)
                     if "problem" in res:
                         problems.append(f"worker {k}: {rel} {res['problem']}")
-                    elif a.publish_worker_gains and rel in (Path("gain.mrc"), Path("eer_gain.gain")):
+                    elif a.native_output and rel in (Path("gain.mrc"), Path("eer_gain.gain")):
                         gain_paths.setdefault(k, {})[os.fsencode(src)] = os.fsencode(dst)
                     per_worker_aggregates.append(str(Path("_workers") / f"w{k}" / rel))
                     continue

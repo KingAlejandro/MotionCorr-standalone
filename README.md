@@ -79,7 +79,9 @@ gains under its `_workers` directory. Keep that directory with the dataset.
 The sibling `.workers` directory keeps the original worker outputs, logs
 and `dataset_status.json`. Check for a successful exit and `dataset_ready` before
 using the dataset. A failed run may leave partial files. Resume, per-process diagnostic
-paths and job limits are unsupported in this mode. For explicit CPU masks or worker
+paths and job limits are unsupported in this mode. Use full GPUs. MIG instances and
+RELION GUI jobs that pre-create the output or pass `--pipeline_control` are unsupported.
+A failed final check moves any joint STAR into the diagnostics directory. For explicit CPU masks or worker
 arguments use [run_dataset.py](tools/multi_gpu/run_dataset.py) directly.
 
 `--bin_factor` other than 1 turns on early binning by default, which bypasses the GPU-resident path: add `--no_early_binning` to keep the GPU-resident path with late binning (see [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md) §3).

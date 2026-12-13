@@ -7,6 +7,7 @@ records observations, not a speedup claim; timed comparisons require isolation.
 """
 from __future__ import annotations
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -35,12 +36,25 @@ class _RestorationFailed(Exception):
 
 def main(argv=None) -> int:
     try:
-        return _main(argv)
+        with ExitStack() as rollback:
+            rc = _main(argv, rollback)
+            if rc == 0:
+                rollback.pop_all()
+            return rc
     except _RestorationFailed:
         return 3
 
 
-def _main(argv=None) -> int:
+def quarantine_joint_stars(publish, diagnostics):
+    # A successful aggregate binary is still subject to row-order, report,
+    # process cleanup and final status checks. Hide any failed joint product.
+    for name in ('corrected_micrographs.star', 'corrected_tilt_series.star'):
+        joint = publish / name
+        if joint.is_file():
+            joint.rename(diagnostics / ('failed-' + name))
+
+
+def _main(argv, rollback) -> int:
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--binary',required=True)
     ap.add_argument('--star',required=True)
@@ -59,7 +73,7 @@ def _main(argv=None) -> int:
     if out.is_symlink() or out.exists():
         ap.error('--out already exists; use a fresh dataset run directory')
     out=out.resolve()
-    publish=target.resolve() if a.native_output else out/'merged'
+    publish=Path(a.out) if a.native_output else out/'merged'
     if a.native_output:
         print(f'Multi-GPU logs and status in {out}',file=sys.stderr,flush=True)
     worker_args=a.worker_args[1:] if a.worker_args[:1]==['--'] else a.worker_args
@@ -136,7 +150,10 @@ def _main(argv=None) -> int:
              '--input-star',str(Path(a.star).resolve()),
              '--aggregate-args='+shlex.join(worker_args),'--report',str(out/'aggregate.json')]
         if a.native_output:
-            cmd.append('--publish-worker-gains')
+            # Claim the fresh directory exclusively before registering cleanup.
+            publish.mkdir(parents=True)
+            rollback.callback(quarantine_joint_stars, publish, out)
+            cmd.append('--native-output')
         rc=child(cmd,'aggregate')
         status['aggregate_phase_wall_s']=time.monotonic()-begin
         if rc:

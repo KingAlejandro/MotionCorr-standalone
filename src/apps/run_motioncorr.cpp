@@ -89,47 +89,10 @@ static std::string configureHostAllocator()
 
 #if defined(_CUDA_ENABLED) && defined(__linux__)
 #include <cuda_runtime_api.h>
-#include <charconv>
+#include "src/apps/dataset_command.h"
+#include <array>
 #include <filesystem>
-#include <set>
 #include <unistd.h>
-
-// Resolve ordinals in the caller's CUDA namespace before isolating each
-// worker. nvidia-smi indices need not match CUDA_VISIBLE_DEVICES order.
-static std::string visibleDevices(const std::string &ids)
-{
-	std::set<int> seen;
-	std::string devices;
-	int count = 0;
-	const auto status = cudaGetDeviceCount(&count);
-	if (status != cudaSuccess)
-		throw std::runtime_error(cudaGetErrorString(status));
-	for (size_t begin = 0; ; )
-	{
-		const size_t end = ids.find(':', begin);
-		const std::string token = ids.substr(begin, end - begin);
-		int id = -1;
-		const auto parsed = std::from_chars(token.data(), token.data() + token.size(), id);
-		if (parsed.ec != std::errc() || parsed.ptr != token.data() + token.size() ||
-		    token.front() == '-' || id < 0 || id >= count || !seen.insert(id).second)
-			throw std::runtime_error("--gpu " + ids + " requires distinct visible CUDA ordinals");
-		cudaDeviceProp prop;
-		const auto result = cudaGetDeviceProperties(&prop, id);
-		if (result != cudaSuccess)
-			throw std::runtime_error(cudaGetErrorString(result));
-		devices += devices.empty() ? "GPU-" : ",GPU-";
-		const char *hex = "0123456789abcdef";
-		for (int i = 0; i < 16; ++i)
-		{
-			if (i == 4 || i == 6 || i == 8 || i == 10) devices += '-';
-			unsigned char byte = prop.uuid.bytes[i];
-			devices += hex[byte >> 4];
-			devices += hex[byte & 15];
-		}
-		if (end == std::string::npos) return devices;
-		begin = end + 1;
-	}
-}
 
 static void launchDataset(const MotioncorrRunner &prm, int argc, char **argv)
 {
@@ -142,25 +105,21 @@ static void launchDataset(const MotioncorrRunner &prm, int argc, char **argv)
 		    " device entries and requires an existing input STAR file");
 	if (!fs::is_regular_file(script))
 		throw std::runtime_error("Missing multi-GPU coordinator " + script.string());
-	std::vector<std::string> args = {"python3", "-E", "-s", "-B", script.string(),
-	    "--native-output", "--binary", exe.string(), "--star=" + prm.fn_in,
-	    "--out=" + prm.fn_out, "--launcher-args=--devices " + visibleDevices(prm.gpu_ids), "--"};
-	std::set<std::string> owned;
-	for (int i = 1; i < argc; ++i)
-	{
-		const std::string arg(argv[i]);
-		if (arg == "--gpu" || arg == "--i" || arg == "--o")
-		{
-			if (!owned.insert(arg).second || ++i == argc)
-				throw std::runtime_error("Invalid or repeated " + arg);
-			continue;
-		}
-		if (arg == "--only_do_unfinished" || arg == "--do_at_most" ||
-		    arg == "--aggregate_only" || arg == "--skip_report_pdf" ||
-		    arg == "--pipeline_control" || arg == "--ingest_witness")
-			throw std::runtime_error(arg + " is incompatible with multi-GPU execution");
-		args.push_back(arg);
-	}
+	int count = 0;
+	const auto status = cudaGetDeviceCount(&count);
+	if (status != cudaSuccess)
+		throw std::runtime_error(cudaGetErrorString(status));
+	auto uuid = [](int id) {
+		cudaDeviceProp prop;
+		const auto result = cudaGetDeviceProperties(&prop, id);
+		if (result != cudaSuccess)
+			throw std::runtime_error(cudaGetErrorString(result));
+		std::array<unsigned char, 16> bytes;
+		std::copy_n(prop.uuid.bytes, bytes.size(), bytes.begin());
+		return bytes;
+	};
+	auto args = mc_cli::datasetCommand(exe.string(), script.string(), prm.fn_in, prm.fn_out,
+	    prm.gpu_ids, count, uuid, std::vector<std::string>(argv + 1, argv + argc));
 	// Replace the parent so signals reach the existing process-tree owner.
 	std::vector<char *> command;
 	for (auto &arg : args) command.push_back(arg.data());

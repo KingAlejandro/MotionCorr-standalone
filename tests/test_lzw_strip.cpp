@@ -6,6 +6,47 @@
 #include <memory>
 #include <random>
 
+// Independent MSB-first code packing, including TIFF early width changes.
+static std::vector<uint8_t> pack(const std::vector<unsigned> &codes)
+{
+    std::vector<uint8_t> bytes;
+    unsigned bits = 0, width = 9, literals = 0;
+    for (unsigned code : codes) {
+        for (unsigned i = width; i; --i) {
+            if (bits % 8 == 0) bytes.push_back(0);
+            bytes.back() |= ((code >> (i - 1)) & 1) << (7 - bits++ % 8);
+        }
+        if (code == 256) { width = 9; literals = 0; }
+        else if (++literals + 257 == (1u << width) - 1 && width < 12) ++width;
+    }
+    return bytes;
+}
+
+static bool malformed()
+{
+    TiffLzwFast::Workspace ws;
+    auto accepts = [&](std::vector<uint8_t> bytes, size_t expected) {
+        const size_t size = bytes.size();
+        bytes.resize(size + TiffLzwFast::kInputSlackBytes);
+        ws.ensureOutput(expected);
+        return TiffLzwFast::decodeStripWithTable(bytes.data(), size, ws.dec_buf.data(),
+                                                expected, ws.ensureTable16());
+    };
+    auto valid = pack({256, 65, 66, 257});
+    if (!accepts(valid, 2) || accepts(valid, 1) || accepts(valid, 3)) return false;
+    for (size_t n = 1; n < valid.size(); ++n)
+        if (accepts(std::vector<uint8_t>(valid.begin(), valid.begin() + n), 2)) return false;
+    if (accepts(pack({256, 65, 66}), 2) || accepts(pack({256, 65, 259, 257}), 3) ||
+        accepts({0, 0x83, 8, 9, 8}, 2)) return false;
+    // Reach the last available dictionary slot, then try one extra literal.
+    std::vector<unsigned> codes(3839, 65);
+    codes.insert(codes.begin(), 256);
+    codes.push_back(257);
+    if (!accepts(pack(codes), 3839)) return false;
+    codes.insert(codes.end() - 1, 65);
+    return !accepts(pack(codes), 3840);
+}
+
 static bool check(const char *path, unsigned width, unsigned predictor, bool eligible)
 {
     constexpr unsigned height = 5, rows = 2;
@@ -52,7 +93,7 @@ static bool check(const char *path, unsigned width, unsigned predictor, bool eli
 int main(int argc, char **argv)
 {
     if (argc != 2) return 1;
-    const bool ok = check(argv[1], 11520, PREDICTOR_NONE, true) &&
+    const bool ok = malformed() && check(argv[1], 11520, PREDICTOR_NONE, true) &&
                     check(argv[1], 11520, PREDICTOR_HORIZONTAL, false) &&
                     check(argv[1], 32768, PREDICTOR_NONE, false);
     std::remove(argv[1]);

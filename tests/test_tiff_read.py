@@ -37,6 +37,15 @@ def write_tiff(path, frame_rows, bits, compression, rows_per_strip, logical_widt
             for start in range(0, height, rows_per_strip):
                 raw = b"".join(rows[start:start + rows_per_strip])
                 blob = zlib.compress(raw) if compression == 8 else raw
+                if compression == 5:
+                    # Literal-only LZW. Force the second strip through LibTIFF
+                    # by padding after EOI beyond the fast raw-size bound.
+                    assert len(raw) < 250
+                    stream = ''.join(f'{code:09b}' for code in (256, *raw, 257))
+                    stream += '0' * (-len(stream) % 8)
+                    blob = int(stream, 2).to_bytes(len(stream) // 8, 'big')
+                    if start == rows_per_strip:
+                        blob += bytes(2 * len(raw) + 4097)
                 offs.append(fh.tell())
                 counts.append(len(blob))
                 fh.write(blob)
@@ -78,6 +87,8 @@ def write_tiff(path, frame_rows, bits, compression, rows_per_strip, logical_widt
 
 def expected_row_samples(row, bits, logical_width):
     """One file row's decoded samples, in order."""
+    if bits == 8:
+        return list(row)
     if bits == 4:
         out = []
         for byte in row:
@@ -92,7 +103,9 @@ def expected_rowsums(frame_rows, bits, logical_width):
     out = []
     for rows in frame_rows:
         for row in reversed(rows):
-            if bits == 4:
+            if bits == 8:
+                out.append(float(sum(row)))
+            elif bits == 4:
                 out.append(float(sum(row.translate(NIBBLE_SUM))))
             else:
                 out.append(float(sum(struct.unpack("<%dH" % logical_width, row))))
@@ -171,6 +184,10 @@ def main():
     rng = random.Random(7)
 
     with tempfile.TemporaryDirectory() as tmp:
+        # The third strip must still decode after a mid-frame fallback.
+        rows = [bytes(range(start, start + 32)) for start in range(0, 192, 32)]
+        run_case(args.helper, "u8_lzw_fallback", [rows], 8, 5, 2, 32, tmp)
+
         # 16-bit, deflate, one row per strip: the tutorial movies' layout.
         w, h = 29, 37
         frames = [[rng.randbytes(w * 2) for _ in range(h)] for _ in range(3)]

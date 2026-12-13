@@ -2,7 +2,7 @@
 """Split a movies STAR into N disjoint shards without re-serializing any metadata.
 
 Each shard is the original file's bytes with the movie block's data rows replaced
-by a contiguous slice of the original row bytes. The optics block, the version
+by a subsequence of the original row bytes. The optics block, the version
 comment, the loop header, the label lines and every column value are therefore
 byte-identical to the input in every shard -- optics group, pixel size, voltage
 and pre-exposure are preserved structurally rather than by a serializer.
@@ -27,8 +27,8 @@ validates against. Old-format input, a sidecar that would land on a reserved
 name, a movie product or outside the output directory, and more shards than
 series are refused.
 
-Contiguous, not round-robin: which distribution balances load better is a
-question for measurement, and this tool makes no such claim.
+By default assignments are contiguous. --balance-optics spreads each SPA
+optics group across workers, preserving input order within each worker.
 """
 
 from __future__ import annotations
@@ -232,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--star", required=True, help="input movies STAR")
     ap.add_argument("--n", type=int, required=True, help="number of shards")
     ap.add_argument("--outdir", required=True)
+    ap.add_argument("--balance-optics", action="store_true")
     ap.add_argument("--prefix", default="shard")
     ap.add_argument("--manifest", default=None,
                     help="where to write the assignment manifest "
@@ -307,6 +308,16 @@ def roots_of(movies: list[str]) -> list[str]:
 def finish(a, src: Path, block: star_io.Block, canonical: list[str], shards: list[dict],
            extra: dict) -> int:
     assigned = [m for s in shards for m in s["movies"]]
+    if extra.get("partition") == "balanced-optics":
+        # Restore input order by original row index, checking the complete
+        # permutation independently of the order in which shards were written.
+        indexed = sorted((i, movie) for shard in shards
+                         for i, movie in zip(shard["input_rows"], shard["movies"]))
+        if (len(assigned) != len(canonical) or
+                [i for i, _ in indexed] != list(range(len(canonical)))):
+            print("FAIL: invalid input row assignment", file=sys.stderr)
+            return 5
+        assigned = [movie for _, movie in indexed]
     if assigned != canonical:
         print("FAIL: shards do not reproduce the canonical movie order exactly",
               file=sys.stderr)
@@ -400,8 +411,27 @@ def partition_movies(a, src: Path, star: star_io.StarFile, block: star_io.Block)
     outdir = Path(a.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     shards = []
-    for k, (lo, hi) in enumerate(contiguous_slices(len(rows), a.n)):
-        chunk = rows[lo:hi]
+    groups: dict[str, list[int]] = {}
+    if a.balance_optics and star_io.OPTICS_GROUP_LABEL in block.labels:
+        col = block.column(star_io.OPTICS_GROUP_LABEL)
+        for i, row in enumerate(rows):
+            groups.setdefault(row.values[col], []).append(i)
+    balanced = len(groups) > 1 and a.n > 1
+    if balanced:
+        # Carry the cursor between groups so even many small groups cannot
+        # leave a worker empty or overload the first worker with remainders.
+        assignments = [[] for _ in range(a.n)]
+        cursor = 0
+        for group in groups.values():
+            for i in group:
+                assignments[cursor].append(i)
+                cursor = (cursor + 1) % a.n
+        for indices in assignments:
+            indices.sort()
+    else:
+        assignments = [list(range(lo, hi)) for lo, hi in contiguous_slices(len(rows), a.n)]
+    for k, indices in enumerate(assignments):
+        chunk = [rows[i] for i in indices]
         written = write_shard(a, outdir, k, star, block, chunk)
         if isinstance(written, int):
             return written
@@ -412,11 +442,15 @@ def partition_movies(a, src: Path, star: star_io.StarFile, block: star_io.Block)
             "path": str(target),
             "sha256": hashlib.sha256(content.encode()).hexdigest(),
             "n_movies": len(chunk),
-            "first_input_row": lo,
+            "first_input_row": indices[0],
+            **({"input_rows": indices} if balanced else {}),
             "movies": movies,
             "output_roots": roots_of(movies),
         })
-    return finish(a, src, block, canonical, shards, {"input_type": "spa"})
+    extra = {"input_type": "spa"}
+    if balanced:
+        extra["partition"] = "balanced-optics"
+    return finish(a, src, block, canonical, shards, extra)
 
 
 if __name__ == "__main__":

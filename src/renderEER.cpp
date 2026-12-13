@@ -532,7 +532,7 @@ long long renderNativeCounts(const unsigned char *buf,
 
 
 template <typename T>
-long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArray<T> &image)
+long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArray<T> &image, bool *used_native)
 {
 	if (!ready)
 		REPORT_ERROR("EERRenderer::renderNFrames called before ready.");
@@ -550,6 +550,7 @@ long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArra
 	frame_start--;
 	frame_end--;
 
+	if (used_native) *used_native = false;
 	long long total_n_electron = 0;
 
 	std::vector<unsigned int> positions;
@@ -563,7 +564,10 @@ long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArra
 		    (preread_end <= 0 || frame_end <= preread_end)) {
 			const long long count = renderNativeCounts(buf, frame_starts, frame_sizes,
 			                                          frame_start, frame_end, total_pixels, image.data);
-			if (count >= 0) return count;
+			if (count >= 0) {
+				if (used_native) *used_native = true;
+				return count;
+			}
 			image.initZeros(); // Discard the speculative counts before replay.
 		}
 	}
@@ -804,9 +808,9 @@ long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArra
 }
 
 // Instantiate for Polishing
-template long long EERRenderer::renderFrames<float>(int frame_start, int frame_end, MultidimArray<float> &image);
-template long long EERRenderer::renderFrames<short>(int frame_start, int frame_end, MultidimArray<short> &image);
-template long long EERRenderer::renderFrames<unsigned short>(int frame_start, int frame_end, MultidimArray<unsigned short> &image);
-template long long EERRenderer::renderFrames<char>(int frame_start, int frame_end, MultidimArray<char> &image);
-template long long EERRenderer::renderFrames<signed char>(int frame_start, int frame_end, MultidimArray<signed char> &image);
-template long long EERRenderer::renderFrames<unsigned char>(int frame_start, int frame_end, MultidimArray<unsigned char> &image);
+template long long EERRenderer::renderFrames<float>(int frame_start, int frame_end, MultidimArray<float> &image, bool *used_native);
+template long long EERRenderer::renderFrames<short>(int frame_start, int frame_end, MultidimArray<short> &image, bool *used_native);
+template long long EERRenderer::renderFrames<unsigned short>(int frame_start, int frame_end, MultidimArray<unsigned short> &image, bool *used_native);
+template long long EERRenderer::renderFrames<char>(int frame_start, int frame_end, MultidimArray<char> &image, bool *used_native);
+template long long EERRenderer::renderFrames<signed char>(int frame_start, int frame_end, MultidimArray<signed char> &image, bool *used_native);
+template long long EERRenderer::renderFrames<unsigned char>(int frame_start, int frame_end, MultidimArray<unsigned char> &image, bool *used_native);

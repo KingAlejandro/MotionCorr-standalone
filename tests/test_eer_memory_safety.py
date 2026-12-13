@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 import random
 import struct
+import sys
 import subprocess
 import tempfile
 
@@ -173,10 +174,13 @@ def main():
                 raw = encode(comp, width, burst)
                 for last, expected, skipped in ((raw, burst, 0), (raw[:-16], [], 1)):
                     write_eer(root/'bands.eer', comp, [raw, raw, last], width)
-                    log = run([helper, 'render_eer_groups', 'bands.eer', 'render.bin', 1, 3, 2], root)
-                    assert log.count('This frame is skipped') == skipped, log
-                    assert (root/'render.bin').read_bytes() == expected_image(
-                        width, 1, [[0, 1, 2]], [burst, burst, expected])
+                    for mode in ('render_eer_groups', 'render_eer_groups_u16'):
+                        log = run([helper, mode, 'bands.eer', 'render.bin', 1, 3, 2], root)
+                        assert log.count('This frame is skipped') == skipped, log
+                        if sys.byteorder == 'little':
+                            assert log.count('native EER group') == 1 - skipped, log
+                        assert (root/'render.bin').read_bytes() == expected_image(
+                            width, 1, [[0, 1, 2]], [burst, burst, expected])
             # A short first fraction must never borrow bits from its neighbour.
             # Grouping 3 tests a corrupt fraction after a larger vector as well.
             for where in (0, 1, 2):

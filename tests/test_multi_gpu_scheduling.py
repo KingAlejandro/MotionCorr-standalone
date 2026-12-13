@@ -3074,6 +3074,282 @@ def case_bench_arm_tools_and_phase_pairs(tmp: Path) -> None:
     assert new["paired_worker_phase_wall_s_vs_old"] == {"diffs_s": [0.5, 0.5]}, new
 
 
+def _write_minimal_mrc(path: Path, nx: int, ny: int, nz: int, mode: int = 2,
+                       extra_bytes: int = 0) -> None:
+    import struct
+    path.parent.mkdir(parents=True, exist_ok=True)
+    hdr = struct.pack("<4i", nx, ny, nz, mode) + b"\x00" * (1024 - 16)
+    path.write_bytes(hdr + b"\x00" * extra_bytes)
+
+
+def _write_minimal_tiff(path: Path, nx: int, ny: int, nz: int, comp: int,
+                        extra_bytes: int = 0) -> None:
+    import struct
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Classic little-endian TIFF with nz chained IFDs, IFD 0 carrying width,
+    # length and compression tags.
+    buf = bytearray()
+    buf += struct.pack("<2sHI", b"II", 42, 8)
+    for idx in range(nz):
+        if idx == 0:
+            entries = [
+                (256, 4, 1, nx),
+                (257, 4, 1, ny),
+                (259, 3, 1, comp),
+            ]
+        else:
+            entries = [(256, 4, 1, nx)]
+        next_off = len(buf) + 2 + 12 * len(entries) + 4 if idx + 1 < nz else 0
+        buf += struct.pack("<H", len(entries))
+        for tag, ftype, count, val in entries:
+            if ftype == 3:
+                buf += struct.pack("<HHIHH", tag, ftype, count, val, 0)
+            else:
+                buf += struct.pack("<HHII", tag, ftype, count, val)
+        buf += struct.pack("<I", next_off)
+    if extra_bytes:
+        buf += b"\x00" * extra_bytes
+    path.write_bytes(bytes(buf))
+
+
+def case_balanced_partition_load_and_geometry(tmp: Path) -> None:
+    """Cost-balanced LPT + geometry grouping balances heterogeneous workloads
+    while preserving canonical manifest order and exact STAR bytes."""
+    import partition_star as ps
+    movies_dir = tmp / "Movies"
+    movies_dir.mkdir()
+    # Clustered heavy-first STAR: 2 heavy EER, 4 medium LZW TIFFs, 6 light MRCs
+    specs = [
+        ("Movies/eer_0.eer", 1, 0.0, lambda p: _write_minimal_tiff(p, 4096, 4096, 1, 65001, extra_bytes=2_000_000)),
+        ("Movies/eer_1.eer", 1, 1.0, lambda p: _write_minimal_tiff(p, 4096, 4096, 1, 65001, extra_bytes=2_000_000)),
+        ("Movies/lzw_0.tif", 2, 0.0, lambda p: _write_minimal_tiff(p, 5760, 4092, 60, 5, extra_bytes=500_000)),
+        ("Movies/lzw_1.tif", 2, 1.0, lambda p: _write_minimal_tiff(p, 5760, 4092, 60, 5, extra_bytes=500_000)),
+        ("Movies/lzw_2.tif", 2, 2.0, lambda p: _write_minimal_tiff(p, 5760, 4092, 60, 5, extra_bytes=500_000)),
+        ("Movies/lzw_3.tif", 2, 3.0, lambda p: _write_minimal_tiff(p, 5760, 4092, 60, 5, extra_bytes=500_000)),
+    ] + [
+        (f"Movies/mrc_{i}.mrcs", 1, float(i), lambda p: _write_minimal_mrc(p, 1024, 1024, 8, 2))
+        for i in range(6)
+    ]
+    rows = []
+    for rel, optics, pre, mk in specs:
+        mk(tmp / rel)
+        rows.append((rel, optics, pre))
+    star = tmp / "het.star"
+    build_star(star, rows)
+    canonical = [r[0] for r in rows]
+
+    # Contiguous baseline on the same files
+    sh_c = tmp / "shards_contig"
+    cp_c = run([PY, TOOLS / "partition_star.py", "--star", star, "--n", 4,
+                "--outdir", sh_c, "--partition", "contiguous"], cwd=tmp)
+    scheduling_require(cp_c.returncode == 0, cp_c.stderr)
+    man_c = json.loads((sh_c / "shard_manifest.json").read_text())
+    scheduling_require(man_c["partition"] == "contiguous", str(man_c))
+    contig_max = max(man_c["estimated_shard_loads"])
+
+    # Auto mode must select balanced and materially cut max predicted shard load
+    sh_a = tmp / "shards_auto"
+    cp_a = run([PY, TOOLS / "partition_star.py", "--star", star, "--n", 4,
+                "--outdir", sh_a, "--partition", "auto"], cwd=tmp)
+    scheduling_require(cp_a.returncode == 0, cp_a.stderr)
+    man_a = json.loads((sh_a / "shard_manifest.json").read_text())
+    scheduling_require(man_a["partition"] == "balanced", str(man_a))
+    scheduling_require(man_a["canonical_movies"] == canonical, "balanced partition altered canonical order")
+    bal_max = max(man_a["estimated_shard_loads"])
+    scheduling_require(bal_max < contig_max * 0.85, str((bal_max, contig_max, man_a["estimated_shard_loads"])))
+    assigned = [m for s in man_a["shards"] for m in s["movies"]]
+    scheduling_require(len(assigned) == len(canonical) and set(assigned) == set(canonical), str(assigned))
+    # Within every shard, identical geometries must be grouped consecutively
+    for s in man_a["shards"]:
+        geoms = [ps.inspect_movie(m, tmp).geometry for m in s["movies"]]
+        seen_g = set()
+        prev_g = object()
+        for g in geoms:
+            if g != prev_g:
+                scheduling_require(g not in seen_g, f"geometry {g} split non-consecutively in shard {s['index']}: {geoms}")
+                seen_g.add(g)
+                prev_g = g
+
+    # Full run_dataset.py through fake_worker + aggregate must publish canonical order
+    out_ds = tmp / "ds_balanced"
+    cp_ds = run([PY, TOOLS / "run_dataset.py", "--binary", FAKE, "--star", star,
+                 "--out", out_ds, "--required-products", ".mrc,.star",
+                 "--launcher-args=--workers 4 --no-witness --partition auto"], cwd=tmp)
+    scheduling_require(cp_ds.returncode == 0, cp_ds.stdout + cp_ds.stderr)
+    ds = json.loads((out_ds / "dataset_status.json").read_text())
+    agg = json.loads((out_ds / "aggregate.json").read_text())
+    ws = json.loads((out_ds / "workers/status.json").read_text())
+    scheduling_require(ds["dataset_ready"] and ds["verdict"] == "PASS", str(ds))
+    scheduling_require(ws["partition"] == "balanced", str(ws))
+    scheduling_require(agg["aggregate_star"]["row_order"] == "canonical", str(agg))
+
+    # Homogeneous control: identical files on disk stay contiguous under auto
+    homo_rows = [(f"Movies/h_{i}.mrcs", 1, float(i)) for i in range(8)]
+    for rel, _, _ in homo_rows:
+        _write_minimal_mrc(tmp / rel, 2048, 2048, 16, 2)
+    hstar = tmp / "homo.star"
+    build_star(hstar, homo_rows)
+    sh_h = tmp / "shards_homo"
+    cp_h = run([PY, TOOLS / "partition_star.py", "--star", hstar, "--n", 4,
+                "--outdir", sh_h, "--partition", "auto"], cwd=tmp)
+    scheduling_require(cp_h.returncode == 0, cp_h.stderr)
+    man_h = json.loads((sh_h / "shard_manifest.json").read_text())
+    scheduling_require(man_h["partition"] == "contiguous", str(man_h))
+
+
+def case_balanced_partition_nonprefix_resume(tmp: Path) -> None:
+    """Balanced shards preserve deterministic non-prefix resume and canonical merge."""
+    specs = [
+        ("Movies/heavy_0.tif", 1, 0.0, lambda p: _write_minimal_tiff(p, 5760, 4092, 60, 5, extra_bytes=200_000)),
+        ("Movies/heavy_1.tif", 1, 1.0, lambda p: _write_minimal_tiff(p, 5760, 4092, 60, 5, extra_bytes=200_000)),
+        ("Movies/light_0.mrcs", 2, 2.0, lambda p: _write_minimal_mrc(p, 1024, 1024, 8, 2)),
+        ("Movies/light_1.mrcs", 2, 3.0, lambda p: _write_minimal_mrc(p, 1024, 1024, 8, 2)),
+        ("Movies/light_2.mrcs", 2, 4.0, lambda p: _write_minimal_mrc(p, 1024, 1024, 8, 2)),
+        ("Movies/light_3.mrcs", 2, 5.0, lambda p: _write_minimal_mrc(p, 1024, 1024, 8, 2)),
+        ("Movies/light_4.mrcs", 2, 6.0, lambda p: _write_minimal_mrc(p, 1024, 1024, 8, 2)),
+        ("Movies/light_5.mrcs", 2, 7.0, lambda p: _write_minimal_mrc(p, 1024, 1024, 8, 2)),
+    ]
+    rows = []
+    for rel, optics, pre, mk in specs:
+        mk(tmp / rel)
+        rows.append((rel, optics, pre))
+    star = tmp / "het_resume.star"
+    build_star(star, rows)
+    shards = tmp / "shards"
+    cp = run([PY, TOOLS / "partition_star.py", "--star", star, "--n", 3,
+              "--outdir", shards, "--partition", "balanced"], cwd=tmp)
+    scheduling_require(cp.returncode == 0, cp.stderr)
+    man = json.loads((shards / "shard_manifest.json").read_text())
+    scheduling_require(man["partition"] == "balanced", str(man))
+    # Pick a shard with >= 2 movies to kill after 1 movie
+    victim = next(s["index"] for s in man["shards"] if s["n_movies"] >= 2)
+    dirs, codes = run_workers(tmp, shards, 3, per_worker={victim: ["--fake_die_after", "1"]})
+    scheduling_require(codes[victim] != 0, str(codes))
+    cp_bad = merge(shards / "shard_manifest.json", dirs, tmp / "merged_bad",
+                   fake_status(tmp, codes), tmp / "bad.json")
+    scheduling_require(cp_bad.returncode == 3, str(cp_bad.returncode))
+
+    # Resume with --only_do_unfinished against the same deterministic shards
+    dirs2, codes2 = run_workers(tmp, shards, 3, resume={0, 1, 2})
+    scheduling_require(codes2 == [0, 0, 0], str(codes2))
+    cp_ok = merge(shards / "shard_manifest.json", dirs2, tmp / "merged_ok",
+                  fake_status(tmp, codes2), tmp / "ok.json",
+                  extra=["--aggregate-with", str(FAKE), "--input-star", str(star)])
+    scheduling_require(cp_ok.returncode == 0, cp_ok.stderr)
+    rep = json.loads((tmp / "ok.json").read_text())
+    scheduling_require(rep["verdict"] == "PASS" and rep["dataset_ready"], str(rep))
+    scheduling_require(rep["aggregate_star"]["row_order"] == "canonical", str(rep))
+
+
+def case_balanced_tomography_partition(tmp: Path) -> None:
+    """Tomography with uneven tilt series balances whole series without splitting them."""
+    # 4 series with 6, 5, 1, 1 tilts: contiguous gives 11 vs 2; balanced gives 7 vs 6
+    tables = {
+        "ts/s0.star": [(f"Movies/s0_{i}.mrcs", float(i)) for i in range(6)],
+        "ts/s1.star": [(f"Movies/s1_{i}.mrcs", float(i)) for i in range(5)],
+        "ts/s2.star": [("Movies/s2_0.mrcs", 0.0)],
+        "ts/s3.star": [("Movies/s3_0.mrcs", 0.0)],
+    }
+    for rows in tables.values():
+        for rel, _ in rows:
+            _write_minimal_mrc(tmp / rel, 2048, 2048, 16, 2)
+    star = write_tomography(tmp, [("s0", "ts/s0.star"), ("s1", "ts/s1.star"),
+                                  ("s2", "ts/s2.star"), ("s3", "ts/s3.star")], tables)
+    cp = run([PY, TOOLS / "partition_star.py", "--star", star, "--n", 2,
+              "--outdir", tmp / "shards", "--partition", "auto"], cwd=tmp)
+    scheduling_require(cp.returncode == 0, cp.stderr)
+    man = json.loads((tmp / "shards" / "shard_manifest.json").read_text())
+    scheduling_require(man["input_type"] == "tomography" and man["partition"] == "balanced", str(man))
+    counts = sorted(s["n_movies"] for s in man["shards"])
+    scheduling_require(counts == [6, 7], str((counts, man["shards"])))
+    # Canonical movie order remains global-series order, then pre-exposure
+    expected_canonical = [m for k in ("ts/s0.star", "ts/s1.star", "ts/s2.star", "ts/s3.star")
+                          for m, _ in tables[k]]
+    scheduling_require(man["canonical_movies"] == expected_canonical, str(man))
+
+
+def case_incremental_predigest_reused_and_tamper_detected(tmp: Path) -> None:
+    """Incremental pre-digests avoid re-reading immutable outputs at worker exit,
+    while any pre-exit tamper (even with restored mtime) forces re-hashing."""
+    sys.path.insert(0, str(TOOLS))
+    import output_digests as od
+
+    wdir = tmp / "w0"
+    wdir.mkdir()
+    probe = tmp
+    mrc = wdir / "mov.mrc"
+    mrc.write_bytes(b"ORIGINAL_MRC_PAYLOAD_BYTES" * 1024)
+    star = wdir / "mov.star"
+    star.write_text("{}\n")
+
+    dig = od.IncrementalDigester(probe)
+    dig.start()
+    try:
+        dig.enqueue_movie(0, wdir, "mov")
+        deadline = time.monotonic() + 5.0
+        while "mov.mrc" not in dig.snapshot(0) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        snap = dig.snapshot(0)
+        scheduling_require("mov.mrc" in snap and snap["mov.mrc"]["barrier_passed"] is True, str(snap))
+    finally:
+        dig.stop()
+        dig.join(timeout=5)
+
+    # 1. Positive path: unchanged mov.mrc is reused without calling hash_file
+    hashed: list[str] = []
+    real_hash = od.hash_file
+    def spy_hash(path: Path, key: list[int]) -> str:
+        hashed.append(path.name)
+        return real_hash(path, key)
+
+    od.hash_file = spy_hash
+    try:
+        rec = od.digest_tree(wdir, probe, pre_digests=snap)
+    finally:
+        od.hash_file = real_hash
+    scheduling_require("mov.mrc" not in hashed, f"pre-digested mov.mrc was re-hashed: {hashed}")
+    scheduling_require("mov.star" in hashed, f"uncached mov.star was not hashed: {hashed}")
+    scheduling_require(rec["mov.mrc"]["sha256"] == sha256_of(mrc), "sha256 mismatch")
+
+    # 2. Negative control: missing barrier_passed MUST NOT be reused
+    untrusted = {"mov.mrc": {"sha256": "00" * 32, "key": snap["mov.mrc"]["key"]}}
+    rec_untrusted = od.digest_tree(wdir, probe, pre_digests=untrusted)
+    scheduling_require(rec_untrusted["mov.mrc"]["sha256"] == sha256_of(mrc),
+                       "pre-digest without barrier_passed was trusted")
+
+    # 3. Negative control: tamper same size + restored mtime BEFORE worker exit
+    st_before = os.stat(mrc)
+    tampered = b"TAMPERED_MRC_PAYLOAD_BYTES" * 1024
+    scheduling_require(len(tampered) == st_before.st_size, "fixture length mismatch")
+    mrc.write_bytes(tampered)
+    os.utime(mrc, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    rec_after = od.digest_tree(wdir, probe, pre_digests=snap)
+    scheduling_require(rec_after["mov.mrc"]["sha256"] == sha256_of(mrc),
+                       "stale pre-digest survived same-size restored-mtime rewrite before exit")
+    scheduling_require(rec_after["mov.mrc"]["sha256"] != snap["mov.mrc"]["sha256"],
+                       "tampered bytes matched original sha")
+
+    # 4. End-to-end launcher + merge with sleeping fake workers still reuses exit digests
+    loop = wdir / "loop"
+    loop.symlink_to(wdir.resolve(), target_is_directory=True)
+    try:
+        od.digest_tree(wdir, probe)
+    except od.FileChanged:
+        pass
+    else:
+        raise AssertionError("worker directory symlink was accepted")
+    finally:
+        loop.unlink()
+
+    out = launch(tmp, "inc_run", extra=["--product-interval", "0.01", "--", "--fake_sleep_per_movie", "0.2"])
+    workers = json.loads((out / "status.json").read_text())["workers"]
+    scheduling_require(sum(w["exit_digest"]["reused"] for w in workers) > 0,
+                       "launcher did not reuse any pre-digested products")
+    cp, rep = merge_launch(tmp, out, "inc_merge")
+    scheduling_require(cp.returncode == 0, cp.stderr)
+    scheduling_require(rep["staging"]["digest_source"] == {"worker exit": rep["n_files_staged"]}, str(rep["staging"]))
+
+
 def case_dataset_endpoint(_tmp: Path) -> None:
     result = subprocess.run([PY, str(ROOT / "tests/test_dataset_endpoint.py")],
                             text=True, capture_output=True)
@@ -3159,6 +3435,10 @@ CASES = [
     case_per_worker_timing_and_rss_recorded,
     case_aggregate_staging_namespace_reserved,
     case_tomography_partition,
+    case_balanced_partition_load_and_geometry,
+    case_balanced_partition_nonprefix_resume,
+    case_balanced_tomography_partition,
+    case_incremental_predigest_reused_and_tamper_detected,
     case_bench_warmups_hold_arm_locks,
     case_bench_arm_tools_and_phase_pairs,
     case_dataset_endpoint,

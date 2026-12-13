@@ -64,11 +64,13 @@ def is_aggregate(rel: Path) -> bool:
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as fh:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(fh, "sha256", _bufsize=1024 * 1024).hexdigest()
+        digest = hashlib.sha256()
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+        return digest.hexdigest()
 
 
 def changed_inputs(expected: dict[Path, str]) -> list[str]:
@@ -251,11 +253,7 @@ def joint_star_problems(out: Path, manifest: dict, input_type: str,
 
 
 def worker_files(root: Path) -> dict[Path, Path]:
-    out = {}
-    for f in sorted(root.rglob("*")):
-        if f.is_file():
-            out[f.relative_to(root)] = f
-    return out
+    return {Path(rel): path for rel, path, _st in output_digests.iter_files(root)}
 
 
 # Filesystems that cannot hardlink this pair: a different filesystem, a
@@ -667,6 +665,7 @@ def main(argv: list[str] | None = None) -> int:
 
     produced: dict[Path, int] = {}     # staged relative path -> worker index
     per_worker_aggregates: list[str] = []
+    agg_plan: list[tuple[int, Path, Path, Path]] = []
     plan: list[tuple[int, Path, Path, Path]] = []
 
     gain_paths: dict[int, dict[bytes, bytes]] = {}
@@ -675,7 +674,11 @@ def main(argv: list[str] | None = None) -> int:
         if not wpath.is_dir():
             problems.append(f"worker {k}: {wpath} is not a directory")
             continue
-        files = worker_files(wpath)
+        try:
+            files = worker_files(wpath)
+        except (OSError, FileChanged) as exc:
+            problems.append(f"worker {k} output scan failed: {exc}")
+            continue
         if k in records:
             # The record lists everything the worker left at exit, so a file
             # present now but not then, or the reverse, was made or removed
@@ -713,13 +716,8 @@ def main(argv: list[str] | None = None) -> int:
                 if is_aggregate(rel) or str(rel) in sidecar_owner:
                     dst = out / "_workers" / f"w{k}" / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    # Provenance too: checked against the exit record like a product.
-                    rec = records.get(k, {}).get(str(rel))
-                    res = stage_one(src, dst, "copy",
-                                    rec if rec is not None and "error" not in rec else None)
-                    if "problem" in res:
-                        problems.append(f"worker {k}: {rel} {res['problem']}")
-                    elif a.native_output and rel in (Path("gain.mrc"), Path("eer_gain.gain")):
+                    agg_plan.append((k, rel, src, dst))
+                    if a.native_output and rel in (Path("gain.mrc"), Path("eer_gain.gain")):
                         gain_paths.setdefault(k, {})[os.fsencode(src)] = os.fsencode(dst)
                     per_worker_aggregates.append(str(Path("_workers") / f"w{k}" / rel))
                     continue
@@ -742,28 +740,36 @@ def main(argv: list[str] | None = None) -> int:
             dst.parent.mkdir(parents=True, exist_ok=True)
             plan.append((k, rel, src, dst))
 
-    def stage(item: tuple[int, Path, Path, Path]) -> tuple[Path, int, dict]:
-        k, rel, src, dst = item
+    def stage_item(item: tuple[int, Path, Path, Path, str]) -> tuple[str, Path, int, dict]:
+        k, rel, src, dst, mode = item
         rec = records.get(k, {}).get(str(rel))
         # Never edit a hardlink. Verify the worker's original bytes first,
         # then establish a new staging digest before aggregate-only validation.
-        gains = gain_paths.get(k) if rel.suffix == ".star" else None
-        result = stage_one(src, dst, "copy" if gains else a.stage,
+        gains = gain_paths.get(k) if dst == out / rel and rel.suffix == ".star" else None
+        result = stage_one(src, dst, "copy" if gains else mode,
                            rec if rec is not None and "error" not in rec else None)
         if gains and "problem" not in result and "fatal" not in result:
             try:
                 relocate_gain(dst, gains, result)
             except (OSError, FileChanged) as exc:
                 result["problem"] = f"could not relocate transformed gain: {exc}"
-        return rel, k, result
+        return mode, rel, k, result
 
     t_stage = time.monotonic()
-    with ThreadPoolExecutor(max_workers=output_digests.pool_size()) as pool:
-        staged_results = list(pool.map(stage, plan))
+    combined_plan = ([(k, rel, src, dst, "copy") for k, rel, src, dst in agg_plan]
+                     + [(k, rel, src, dst, a.stage) for k, rel, src, dst in plan])
+    n_pool = output_digests.pool_size()
+    with ThreadPoolExecutor(max_workers=n_pool) as pool:
+        all_results = list(pool.map(stage_item, combined_plan))
+    agg_results = all_results[:len(agg_plan)]
+    staged_results = all_results[len(agg_plan):]
+    for _mode, rel, k, res in agg_results:
+        if "problem" in res:
+            problems.append(f"worker {k}: {rel} {res['problem']}")
     staging: dict[str, object] = {"mode_requested": a.stage,
-                                  "threads": output_digests.pool_size()}
+                                  "threads": n_pool}
     staged: dict[Path, dict] = {}
-    for rel, k, res in staged_results:
+    for _mode, rel, k, res in staged_results:
         if "fatal" in res:
             print(f"FAIL: {res['fatal']}", file=sys.stderr)
             return 2
@@ -858,21 +864,44 @@ def main(argv: list[str] | None = None) -> int:
             problems.append(f"aggregate input STAR changed while the aggregate binary ran: "
                             f"{changed}")
 
-        def moved(rel: Path) -> tuple[Path, bool, bool]:
-            """(rel, stat key changed, bytes changed)."""
-            try:
-                now = stat_key(os.stat(out / rel))
-            except OSError:
-                return rel, True, True
-            if now == staged[rel]["dst_key"]:
-                return rel, False, False
-            try:
-                return rel, True, output_digests.hash_file(out / rel, now) != staged[rel]["sha256"]
-            except (OSError, FileChanged):
-                return rel, True, True
+        # Single os.scandir walk outside _workers/ verifies every staged
+        # product's stat key AND detects unexpected added per-movie files in one
+        # pass; only files whose stat key actually moved are hashed.
+        seen_keys: dict[Path, list[int]] = {}
+        added: list[str] = []
+        try:
+            published = output_digests.iter_files(out, skip_dirs=frozenset({"_workers"}))
+        except (OSError, FileChanged) as exc:
+            problems.append(f"aggregate output scan failed: {exc}")
+            published = []
+        for srel, _p, st in published:
+            rel = Path(srel)
+            seen_keys[rel] = stat_key(st)
+            if rel not in produced and (srel in plot_movies
+                                        or star_io.split_output_path(srel, root_owner) is not None):
+                added.append(srel)
 
-        with ThreadPoolExecutor(max_workers=output_digests.pool_size()) as pool:
-            after = [m for m in pool.map(moved, sorted(produced)) if m[1]]
+        changed_to_hash: list[tuple[Path, list[int]]] = []
+        after: list[tuple[Path, bool, bool]] = []
+        for rel in sorted(produced):
+            now = seen_keys.get(rel)
+            if now is None:
+                after.append((rel, True, True))
+            elif now != staged[rel]["dst_key"]:
+                changed_to_hash.append((rel, now))
+
+        if changed_to_hash:
+            def check_bytes(item: tuple[Path, list[int]]) -> tuple[Path, bool, bool]:
+                rel, now = item
+                try:
+                    return rel, True, output_digests.hash_file(out / rel, now) != staged[rel]["sha256"]
+                except (OSError, FileChanged):
+                    return rel, True, True
+
+            with ThreadPoolExecutor(max_workers=min(len(changed_to_hash), output_digests.pool_size())) as pool:
+                after.extend(pool.map(check_bytes, changed_to_hash))
+            after.sort(key=lambda m: m[0])
+
         rewritten = [str(rel) for rel, _, _ in after]
         if rewritten:
             n_bytes = sum(1 for _, _, b in after if b)
@@ -886,12 +915,6 @@ def main(argv: list[str] | None = None) -> int:
                    "them; staged_sha256 in this report records what was staged."
                    if linked else "")
                 + " --aggregate_only must not process or rewrite per-movie products.")
-        # A per-movie file no worker wrote (e.g. a _noDW.mrc from a mismatched
-        # option set) would be published unchecked by the key comparison above.
-        added = sorted(str(rel) for rel in worker_files(out)
-                       if rel not in produced and rel.parts[0] != "_workers"
-                       and (str(rel) in plot_movies
-                            or star_io.split_output_path(str(rel), root_owner) is not None))
         if added:
             problems.append(
                 f"aggregate step created {len(added)} per-movie file(s) no worker wrote: "

@@ -45,14 +45,23 @@ def _main(argv=None) -> int:
     ap.add_argument('--binary',required=True)
     ap.add_argument('--star',required=True)
     ap.add_argument('--out',required=True)
+    ap.add_argument('--native-output',action='store_true',
+                    help='Publish directly to --out and keep diagnostics in --out.workers')
     ap.add_argument('--launcher-args',default='',help='quoted launcher options, such as devices/cpuset; not worker options')
     ap.add_argument('--required-products',default='.mrc,.star,_shifts.eps')
     ap.add_argument('--sample-interval',type=float,default=0.1)
     ap.add_argument('worker_args',nargs=argparse.REMAINDER)
     a=ap.parse_args(argv)
-    out=Path(a.out).resolve()
-    if out.exists():
+    target=Path(a.out).absolute()
+    if target.exists() or target.is_symlink():
         ap.error('--out already exists; use a fresh dataset run directory')
+    out=target.with_name(target.name+'.workers') if a.native_output else target
+    if out.is_symlink() or out.exists():
+        ap.error('--out already exists; use a fresh dataset run directory')
+    out=out.resolve()
+    publish=target.resolve() if a.native_output else out/'merged'
+    if a.native_output:
+        print(f'Multi-GPU logs and status in {out}',file=sys.stderr,flush=True)
     worker_args=a.worker_args[1:] if a.worker_args[:1]==['--'] else a.worker_args
     launcher_extra=shlex.split(a.launcher_args)
     if {arg.split('=',1)[0] for arg in launcher_extra} & {'--out','--binary','--star'}:
@@ -122,7 +131,7 @@ def _main(argv=None) -> int:
         cmd=aggregate_prefix+[sys.executable,str(Path(__file__).with_name('merge_workers.py')),
              '--manifest',str(out/'workers/shards/shard_manifest.json'),
              '--workers',*[str(out/'workers'/f'w{k}') for k in range(n)],
-             '--out',str(out/'merged'),'--status',str(out/'workers/status.json'),
+             '--out',str(publish),'--status',str(out/'workers/status.json'),
              '--products',a.required_products,'--aggregate-with',a.binary,
              '--input-star',str(Path(a.star).resolve()),
              '--aggregate-args='+shlex.join(worker_args),'--report',str(out/'aggregate.json')]

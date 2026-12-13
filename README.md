@@ -74,7 +74,9 @@ Workers process whole movies (whole tilt series for tomography). A single movie 
 Keep `motioncorr-tools` beside the executable when copying a CUDA installation.
 The list form requires Linux, Python 3, `nvidia-smi`, Ghostscript and a STAR input.
 Use fresh paths for both `MotionCorr_4gpu` and `MotionCorr_4gpu.workers`.
-The former holds the final dataset and report. The latter keeps worker outputs, logs
+The former holds the final dataset and report. Movie STARs reference any transformed
+gains under its `_workers` directory. Keep that directory with the dataset.
+The sibling `.workers` directory keeps the original worker outputs, logs
 and `dataset_status.json`. Check for a successful exit and `dataset_ready` before
 using the dataset. A failed run may leave partial files. Resume, per-process diagnostic
 paths and job limits are unsupported in this mode. For explicit CPU masks or worker

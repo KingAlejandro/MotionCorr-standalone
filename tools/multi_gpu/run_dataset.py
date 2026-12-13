@@ -135,6 +135,8 @@ def _main(argv=None) -> int:
              '--products',a.required_products,'--aggregate-with',a.binary,
              '--input-star',str(Path(a.star).resolve()),
              '--aggregate-args='+shlex.join(worker_args),'--report',str(out/'aggregate.json')]
+        if a.native_output:
+            cmd.append('--publish-worker-gains')
         rc=child(cmd,'aggregate')
         status['aggregate_phase_wall_s']=time.monotonic()-begin
         if rc:

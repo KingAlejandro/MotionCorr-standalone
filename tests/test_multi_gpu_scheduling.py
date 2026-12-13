@@ -3168,7 +3168,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise AssertionError(result.stdout + result.stderr)
         cases.append(tomography_endpoint)
     else:
-        print("NOTE: --binary not given; the --gpu device-list rejection case is "
+        print("NOTE: --binary not given; the --gpu argument validation case is "
               "NOT run and is not claimed to pass.")
 
     failures = []

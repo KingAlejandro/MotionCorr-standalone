@@ -3860,11 +3860,17 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 						sz_cached_patch_fcomplex = 0;
 						if (stale) HANDLE_ERROR(cudaFree(stale));
 					}
+					// Preserve the independent second attempt, including its full
+					// spectrum and fresh workspace. Only the PCIe round trip goes away.
+					mc_cuda::ScopedDeviceMemory<1> retry_owner(movie_session ? &movie_session->getFailureState() : nullptr);
+					cufftComplex *retry_spectra = nullptr;
 					if (movie_session && device_prep_ok) {
 						RCTIC(TIMING_PREP_PATCH);
-						resident_retry_prep_done = movie_session->downloadPatchSpectra(
+						resident_retry_prep_done = movie_session->prepareRetrySpectra(
 							x_start, y_start, patch_w, patch_h, n_groups,
-							group_start.data(), group_size.data(), Fpatches);
+							group_start.data(), group_size.data(), retry_spectra, retry_owner);
+						// The owner records any cleanup failure in the session.
+						if (!resident_retry_prep_done) (void)retry_owner.releaseAll();
 						RCTOC(TIMING_PREP_PATCH);
 						if (!resident_retry_prep_done) {
 							// Same rule as above: the preserved status and the pending
@@ -3977,7 +3983,15 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					RCTOC(TIMING_PREP_PATCH);
 
 					RCTIC(TIMING_PATCH_ALIGN);
-					converged = alignPatch(Fpatches, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, logfile);
+#ifdef _CUDA_ENABLED
+					if (resident_retry_prep_done) {
+						converged = cudaAlignPatchDevice(retry_spectra, n_groups, patch_w, patch_h,
+							bfactor / (prescaling * prescaling), local_xshifts, local_yshifts,
+							max_iter, ccf_downsample, gpu_id, logfile, false);
+						HANDLE_ERROR(retry_owner.releaseAll());
+					} else
+#endif
+						converged = alignPatch(Fpatches, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, logfile);
 					RCTOC(TIMING_PATCH_ALIGN);
 				}
 				if (!converged) continue;

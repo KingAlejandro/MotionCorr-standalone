@@ -1,5 +1,5 @@
 // Test-only genuine context fault (#213). No fabricated CUDA return values.
-// The existing retry-caller shim reaches downloadPatchSpectra deterministically.
+// The existing retry-caller shim reaches prepareRetrySpectra deterministically.
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +17,7 @@ bool inRetryPreparation() {
     for (int i = 1; i < n; ++i) {
         Dl_info info{};
         if (dladdr(frames[i], &info) && info.dli_sname &&
-            std::strstr(info.dli_sname, "downloadPatchSpectra")) return true;
+            std::strstr(info.dli_sname, "prepareRetrySpectra")) return true;
     }
     return false;
 }
@@ -41,7 +41,7 @@ extern "C" cudaError_t __wrap_cudaMalloc(void **pointer, size_t bytes) {
     const bool trigger = !faulted && enabled && std::strcmp(enabled, "1") == 0 &&
                          inRetryPreparation();
     if (trigger) {
-        std::fprintf(stderr, "[sticky] launch illegal write in downloadPatchSpectra\n");
+        std::fprintf(stderr, "[sticky] launch illegal write in prepareRetrySpectra\n");
         launching_fault = true;
         illegalWrite<<<1, 1>>>(nullptr);
         launching_fault = false;

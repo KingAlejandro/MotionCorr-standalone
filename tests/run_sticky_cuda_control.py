@@ -142,9 +142,9 @@ def run_process(argv, cwd, env, work, name, timeout=120):
     return rc, (work / (name + ".txt")).read_text()
 
 
-def fault_verdict(rc, console, out, count, allowed_files=()):
+def fault_verdict(rc, console, out, count, allowed_files=(), *, site="prepareRetrySpectra"):
     text = console + "\n".join(p.read_text() for p in out.rglob("*.log"))
-    require(console.count("[sticky] launch illegal write in downloadPatchSpectra") == 1,
+    require(console.count(f"[sticky] launch illegal write in {site}") == 1,
             "fault did not execute exactly once in the product process")
     require("[sticky] fault completion=700 " in console,
             "illegal write did not produce native cudaErrorIllegalAddress")

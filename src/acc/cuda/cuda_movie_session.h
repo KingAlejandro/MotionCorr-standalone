@@ -15,6 +15,7 @@
 #include <cufft.h>
 #include "src/acc/cuda/cuda_failure_state.h"
 #include "src/acc/cuda/cuda_alignpatch.h"
+#include "src/acc/cuda/cuda_scoped_resources.h"
 
 /**
  * CudaMovieSession: Manages persistent GPU VRAM allocations across the entire movie lifecycle (Issue #50).
@@ -260,14 +261,14 @@ public:
         int window_nx = 0, int window_ny = 0
     );
 
-    // Issue #192: the full (unwindowed) patch spectra of preparePatchInVram, copied
-    // to Fpatches in the layout cudaPreparePatch produces. Lets the non-converged
-    // retry take its input from d_Iframes instead of a host copy of the movie.
-    bool downloadPatchSpectra(
+    // Issue #192: rebuild the full (unwindowed) spectra from d_Iframes.
+    // The supplied owner holds any allocation through the second alignment
+    // or until the caller releases it before classifying a failed preparation.
+    bool prepareRetrySpectra(
         int x_start, int y_start,
         int patch_w, int patch_h,
         int n_groups, const int *group_start, const int *group_size,
-        std::vector<MultidimArray<fComplex> > &Fpatches
+        cufftComplex *&spectra, mc_cuda::ScopedDeviceMemory<1> &owner
     );
 
     PatchAlignmentWorkspace& getPatchAlignmentWorkspace() { return patch_alignment_workspace; }

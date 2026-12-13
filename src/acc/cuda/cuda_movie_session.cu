@@ -2272,9 +2272,9 @@ bool CudaMovieSession::admitPatchRetry(int patch_w, int patch_h, int n_groups,
                                      RFLOAT scaled_B, RFLOAT ccf_downsample) {
     if (!is_initialized || failure_state.isPoisoned()) return false;
     HANDLE_ERROR(cudaSetDevice(device_id));
-    // Only a non-converged patch needs this peak. downloadPatchSpectra frees S
-    // before returning, but cudaAlignPatch then allocates S and a fresh workspace
-    // while the session's old workspace is still alive (#226 D2, review #252).
+    // Only a non-converged patch needs this peak. The retry holds its full
+    // spectra and a fresh workspace while the session's old workspace is
+    // still alive (#226 D2, review #252).
     static_assert(sizeof(cufftComplex) == 2 * sizeof(float), "retry spectrum byte layout");
     size_t required = 0;
     auto refuse_size = [&]() {
@@ -2454,12 +2454,13 @@ bool CudaMovieSession::preparePatchInVram(
     return true;
 }
 
-bool CudaMovieSession::downloadPatchSpectra(
+bool CudaMovieSession::prepareRetrySpectra(
     int x_start, int y_start,
     int patch_w, int patch_h,
     int n_groups, const int *group_start, const int *group_size,
-    std::vector<MultidimArray<fComplex> > &Fpatches
+    cufftComplex *&spectra, mc_cuda::ScopedDeviceMemory<1> &owner
 ) {
+    spectra = nullptr;
     if (failure_state.isPoisoned() || !is_initialized || n_groups == 0) return false;
     HANDLE_ERROR(cudaSetDevice(device_id));
 
@@ -2468,26 +2469,15 @@ bool CudaMovieSession::downloadPatchSpectra(
     cufftComplex *d_fpatches = nullptr;
     HANDLE_ERROR(cudaMalloc((void**)&d_fpatches, sz_patch_comp * n_groups));
 
-    bool ok = preparePatchInVram(x_start, y_start, patch_w, patch_h, n_groups,
-                                 group_start, group_size, d_fpatches);
-    if (ok) {
-        Fpatches.resize(n_groups);
-        for (int igroup = 0; igroup < n_groups && ok; igroup++) {
-            Fpatches[igroup].resizeNoCp(2, 1, patch_h, patch_nfx);
-            const cudaError_t err = cudaMemcpy(MULTIDIM_ARRAY(Fpatches[igroup]),
-                d_fpatches + (size_t)igroup * patch_h * patch_nfx, sz_patch_comp,
-                cudaMemcpyDeviceToHost);
-            if (err != cudaSuccess) {
-                logfile << "CUDA Error in " << __FILE__ << ":" << __LINE__ << " : "
-                        << cudaGetErrorString(err) << std::endl;
-                recordFailure(err, __func__, __LINE__);
-                ok = false;
-            }
-        }
-    }
-    const cudaError_t release = releaseBuffer(d_fpatches);
-    HANDLE_ERROR(release);
-    return ok;
+    owner.add(d_fpatches);
+    if (!preparePatchInVram(x_start, y_start, patch_w, patch_h, n_groups,
+                            group_start, group_size, d_fpatches))
+        return false;
+
+    // Preserve the error boundary previously provided by the blocking copies.
+    HANDLE_ERROR(cudaStreamSynchronize(nullptr));
+    spectra = d_fpatches;
+    return true;
 }
 
 void CudaMovieSession::alignPatchesBatched(

@@ -5,6 +5,7 @@
  * License version 2 or later. See LICENSE.
  ***************************************************************************/
 #include "src/frame_buffer_pool.h"
+#include "src/movie_pages.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -91,6 +92,7 @@ void FrameBufferPool::acquire(MultidimArray<float> &array, long int ny, long int
 	if (reused == nullptr) {
 		// Fresh, uninitialised, exactly as reshape() would allocate it.
 		array.reshape(ny, nx);
+		adviseMovieHeap(array.data, elements * sizeof(float));
 		return;
 	}
 	// Adopt the retained buffer. It was allocated by RELION_ALIGNED_MALLOC for

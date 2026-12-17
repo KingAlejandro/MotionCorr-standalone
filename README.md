@@ -2,13 +2,13 @@
 
 An experimental standalone build of RELION 5.1's CPU implementation of the MotionCor2-style motion correction algorithm. This repository contains the command-line motion correction entry point and its required RELION source files, without the full RELION application.
 
-> **Release status: EVALUATION RC0, not a stable release.** It is offered for evaluation and heavy testing. CUDA local alignment (`--patch_x`/`--patch_y` of 3 or more with `--gpu`) has **no unrestricted or stable support claim**: see known limitation **S1 (PROVISIONAL)** below and in [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md).
->
+> **v0.1.0-rc1 · Evaluation prerelease** — [Start with the bundled movie, then try your data](docs/release/RC1.md). CUDA local alignment remains experimental. Use a new output directory.
+
 > Coming from RELION? See [SUPPORT.md → Coming from RELION (#216)](docs/release/SUPPORT.md#0a-coming-from-relion-51-relion_run_motioncorr---use_own).
 
-### Unreleased stability candidate
+### Changes since RC0
 
-This checkout removes the constant term from CPU and CUDA correlations before the inverse FFT. Both backends use signed raster order for exact ties and for distinct, reflected peaks that agree to single-precision roundoff. Expect some different shifts and pixels from RC0. It also warns on global non-convergence, preserves STAR polynomial precision and fixes rotated or flipped EPU gains. Use a fresh output directory. See the [release assessment](docs/post_rc0/v1_stability/release.md) for the 114-movie comparison and unresolved failures, and the [compatibility notes](docs/post_rc0/v1_stability/README.md#contract) for gain orientation. The historical validation results below describe the earlier builds.
+This checkout removes the constant term from CPU and CUDA correlations before the inverse FFT. Both backends use signed raster order for exact ties and for distinct, reflected peaks that agree to single-precision roundoff. Expect some different shifts and pixels from RC0. It also warns on global non-convergence, preserves STAR polynomial precision and fixes rotated or flipped EPU gains. Use a fresh output directory. See the [release assessment](docs/post_rc0/v1_stability/release.md) for the 114-movie comparison and unresolved failures, and the [compatibility notes](docs/post_rc0/v1_stability/README.md#contract) for gain orientation. The historical validation results below describe earlier builds.
 
 ## Source and license
 
@@ -46,7 +46,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-The output binary is `build/motioncorr`. It has been compiled on macOS with AppleClang and Homebrew libraries, and on Ubuntu with GCC. **macOS arm64: builds and runs; not qualified; known CPU CTest differences.** `SyntheticRegression` fails there because libc `rand()` differs from glibc, so the same `--seed` gives different hot-pixel replacement and different output bytes on macOS and Linux ([#222](https://github.com/KingAlejandro/MotionCorr-standalone/issues/222)); `MultiGpuScheduling` failed from a test-harness `/var` symlink issue, fixed by [PR #223](https://github.com/KingAlejandro/MotionCorr-standalone/pull/223) (merged). See [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md). Linux builds and synthetic regression parity tests are continuously validated via GitHub Actions CI.
+The executable is `build/motioncorr`. Linux is the primary test platform. macOS arm64 CPU builds are available for evaluation. Results can vary across platforms even with the same seed. See [RC1 limitations](docs/release/RC1.md#limits-and-feedback).
 
 For a RELION-compatible movie STAR file, the command line follows RELION's CPU motion correction program:
 
@@ -109,7 +109,9 @@ Keep the worker directories private until publication completes.
 
 `./build/motioncorr --version` prints the version; `./build/motioncorr --use_own --help` lists the options.
 
-**Validation status.** The gates and what each one measures are defined in [`docs/gate_contract.md`](docs/gate_contract.md). The CPU build is checked byte for byte against recorded CPU output (Tier A) and against known injected motion (Tier C). CUDA output is not byte-identical to CPU output. The strict CUDA-versus-CPU relative-RMSE diagnostic (limit 0.001) still fails: 0/24 tutorial movies in the historical [CUDA validation report](docs/cuda_global_alignment_validation.md), with relative RMSE 0.002899-0.010082. The explicit backend profile records that failure as non-blocking; it is a CPU-agreement diagnostic, not a measure of signal loss. No downstream scientific gate (CTF/FSC/B-factor) exists yet, so no scientific equivalence is claimed. Supported and experimental configurations are listed in the [RC0 support draft](docs/release/SUPPORT.md); the release checklist is [`docs/release/RELEASE_CHECKLIST.md`](docs/release/RELEASE_CHECKLIST.md).
+### Historical validation and limitations
+
+**RC0 validation status.** The gates and what each one measures are defined in [`docs/gate_contract.md`](docs/gate_contract.md). The CPU build is checked byte for byte against recorded CPU output (Tier A) and against known injected motion (Tier C). CUDA output is not byte-identical to CPU output. The strict CUDA-versus-CPU relative-RMSE diagnostic (limit 0.001) still fails: 0/24 tutorial movies in the historical [CUDA validation report](docs/cuda_global_alignment_validation.md), with relative RMSE 0.002899-0.010082. The explicit backend profile records that failure as non-blocking; it is a CPU-agreement diagnostic, not a measure of signal loss. No downstream scientific gate (CTF/FSC/B-factor) exists yet, so no scientific equivalence is claimed. Supported and experimental configurations are listed in the [RC0 support draft](docs/release/SUPPORT.md); the release checklist is [`docs/release/RELEASE_CHECKLIST.md`](docs/release/RELEASE_CHECKLIST.md).
 
 **Known limitation S1 (PROVISIONAL, priority for heavy testing).** In the tested movies (EMPIAR-10216, 10474 Falcon 3 and 12963, 5×5 patches), CPU and CUDA local-alignment products differ substantially (relative RMSE 0.43–0.60). This was already present before RC0 (`116eb04a`). The difference is amplified by patch acceptance and the inherited unweighted polynomial fit. It also occurs among trajectories accepted on both backends; matching convergence status does not guarantee agreement. In the inspected cases the initiating events are frames where two cross-correlation peaks are within a few float ulps and the two backends order them differently. Making CUDA use the CPU tie rule (#70) changed two outputs slightly but did not explain the discrepancy. Whether the small map differences are pure rounding is not established. Other CUDA defects are not excluded, and no scientific equivalence or preference for either backend is established. Evidence: [PR #212](https://github.com/KingAlejandro/MotionCorr-standalone/pull/212) and [PR #209](https://github.com/KingAlejandro/MotionCorr-standalone/pull/209).
 

@@ -378,7 +378,7 @@ std::string EERRenderer::readFramesLocked()
 	buf = (unsigned char*)calloc(file_size + EER_READ_PADDING, 1);
 	if (buf == NULL)
 		return "Failed to allocate the buffer for " + fn_movie;
-	adviseMoviePages(buf, file_size);
+	adviseMovieHeap(buf, file_size);
 	long long pos = 0;
 
 	// Read everything

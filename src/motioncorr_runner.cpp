@@ -25,6 +25,8 @@
 #include <cctype>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <set>
 #include <atomic>
@@ -38,6 +40,7 @@
 static std::atomic<unsigned long long> s_global_gain_generation{1};
 
 #include "src/motioncorr_runner.h"
+#include "src/ccf_peak.h"
 #include "src/cpu_dose_symmetry_mode.h"
 #include "src/native_movie_staging.h"
 #include "src/defect_neighbours.h"
@@ -48,6 +51,7 @@ static std::atomic<unsigned long long> s_global_gain_generation{1};
 #include "src/acc/cuda/cuda_fft_prep.h"
 #include "src/acc/cuda/cuda_error_class.h"
 #include "src/acc/cuda/cuda_failure_state.h"
+#include "src/acc/cuda/cuda_scoped_resources.h"
 // REPORT_ERROR_STR expands to a std::stringstream, and this file's only use of it is
 // in the CUDA-guarded patch block below. Keeping the include inside the guard too
 // preserves the invariant that a CPU-only build sees no change from this port except
@@ -140,20 +144,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	n_threads = textToInteger(parser.getOption("--j", "Number of threads per movie (= process)", "1"));
 	max_io_threads = textToInteger(parser.getOption("--max_io_threads", "Limit the number of IO threads.", "-1"));
 	fn_profile = parser.getOption("--profile", "Write a per-movie, per-stage wall/CPU/page-fault profile to this JSON-lines file (docs/stage_profile.md). Diagnostic; products are unchanged.", "");
-	// Opened here so an unwritable path fails before any processing.
-	StageProfile::instance().enable(fn_profile);
-	{
-		// Without device timing the profile keeps its stage records and NVTX
-		// ranges but the CUDA code takes its production shape: no per-step
-		// event waits, so a trace's synchronisation counts match an unprofiled run.
-		const std::string device_timing_arg = parser.getOption("--profile_device_timing", "With --profile: 1 (default) also times CUDA steps with events, which adds host waits; 0 records the stage profile and NVTX ranges with production device synchronisation.", "1");
-		if (device_timing_arg != "0" && device_timing_arg != "1")
-			REPORT_ERROR("--profile_device_timing must be 0 or 1. Got: " + device_timing_arg);
-		if (StageProfile::instance().enabled()) {
-			StageProfile::instance().setDeviceTiming(device_timing_arg == "1");
-			StageProfile::instance().setNote("device_timing", device_timing_arg == "1" ? "on" : "off");
-		}
-	}
+	const std::string device_timing_arg = parser.getOption("--profile_device_timing", "With --profile: 1 (default) also times CUDA steps with events, which adds host waits; 0 records the stage profile and NVTX ranges with production device synchronisation.", "1");
 	sync_output = parser.checkOption("--sync_output", "Write output products on the main thread instead of a background writer thread (same products, same order).");
 	const std::string ingest_arg = parser.getOption("--ingest", "Movie ingest path: auto (default), nvcomp, compact or float. Anything but auto fails a movie that cannot use that path, instead of silently using another.", "auto");
 	fn_ingest_witness = parser.getOption("--ingest_witness", "Append one \"movie path\" line per movie to this file. Diagnostic; writes nothing when unset.", "");
@@ -183,7 +174,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	bin_factor =  textToFloat(parser.getOption("--bin_factor", "Binning factor (can be non-integer)", "1"));
 	bfactor =  textToFloat(parser.getOption("--bfactor", "B-factor (in pix^2) that will be used inside MOTIONCOR2", "150"));
 	fn_gain_reference = parser.getOption("--gainref","Location of MRC file with the gain reference to be applied","");
-	gain_rotation = textToInteger(parser.getOption("--gain_rot", "Rotate the gain reference this number times 90 degrees clock-wise (in relion_display). This is same as MotionCor2's RotGain. 0, 1, 2 or 3", "0"));
+	gain_rotation = textToInteger(parser.getOption("--gain_rot", "Rotate the gain clockwise by 0, 1, 2 or 3 quarter turns before flipping. EER .gain uses detector rows (TIFF file order), other gains use RELION image coordinates.", "0"));
 	gain_flip = textToInteger(parser.getOption("--gain_flip", "Flip the gain reference. This is same as MotionCor2's FlipGain. 0, 1 (flip Y == upside down) or 2 (flip X == left to right)", "0"));
 	patch_x = textToInteger(parser.getOption("--patch_x", "Patching in X-direction for MOTIONCOR2", "1"));
 	patch_y = textToInteger(parser.getOption("--patch_y", "Patching in Y-direction for MOTIONCOR2", "1"));
@@ -192,7 +183,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	fn_archive = parser.getOption("--archive","Location of the directory for archiving movies in 4-byte MRC format","");
  	even_odd_split = parser.checkOption("--even_odd_split", "Generate two images summed from odd and even movie frames. Later used for denoising in tomography.");
 	fn_other_motioncor2_args = parser.getOption("--other_motioncor2_args", "Additional arguments to MOTIONCOR2", "");
-	gpu_ids = parser.getOption("--gpu", "Device ids. --use_motioncor2 passes the MotionCor2 list syntax through (e.g 0:1:2:3); --use_own supports exactly one device id (e.g 0) and rejects a list", "");
+	gpu_ids = parser.getOption("--gpu", "Device ids. --use_motioncor2 passes the MotionCor2 list syntax through (e.g 0:1:2:3); --use_own accepts one id or, on Linux CUDA builds, a colon-separated list for STAR datasets (e.g. 0:1)", "");
 
 	int doseweight_section = parser.addSection("Dose-weighting options");
 	do_dose_weighting = parser.checkOption("--dose_weighting", "Use dose-weighting scheme");
@@ -203,6 +194,21 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 
 	parser.addSection("Own motion correction options");
 	do_own = parser.checkOption("--use_own", "Use our own implementation of motion correction");
+	if (do_own && gpu_ids.find(':') != std::string::npos && !fn_profile.empty())
+		REPORT_ERROR("--profile cannot be shared by multiple GPU workers");
+	// Opened here so an unwritable path fails before any processing.
+	StageProfile::instance().enable(fn_profile);
+	{
+		// Without device timing the profile keeps its stage records and NVTX
+		// ranges but the CUDA code takes its production shape: no per-step
+		// event waits, so a trace's synchronisation counts match an unprofiled run.
+		if (device_timing_arg != "0" && device_timing_arg != "1")
+			REPORT_ERROR("--profile_device_timing must be 0 or 1. Got: " + device_timing_arg);
+		if (StageProfile::instance().enabled()) {
+			StageProfile::instance().setDeviceTiming(device_timing_arg == "1");
+			StageProfile::instance().setNote("device_timing", device_timing_arg == "1" ? "on" : "off");
+		}
+	}
 	write_float16  = parser.checkOption("--float16", "Write in half-precision 16 bit floating point numbers (MRC mode 12), instead of 32 bit (MRC mode 0).");
 	skip_defect = parser.checkOption("--skip_defect", "Skip hot pixel detection");
 	random_seed = textToInteger(parser.getOption("--seed", "Random seed for defect correction (default: 1 for reproducible runs)", "1"));
@@ -362,10 +368,8 @@ void MotioncorrRunner::initialise()
 		if (allThreadIDs.size() != 1 || n_requested != 1)
 		{
 			REPORT_ERROR("ERROR: --gpu " + gpu_ids + " requests " + integerToString((int)n_requested) +
-			             " device entries, but --use_own supports exactly one device id (e.g. --gpu 0). "
-			             "This repository has no MPI runner, so the ':'-separated per-rank syntax has no "
-			             "meaning here. To use several GPUs, run one process per device over disjoint "
-			             "subsets of the input STAR; see tools/multi_gpu/.");
+			             " device entries. Each native worker accepts one ordinal. "
+			             "For a STAR dataset on Linux CUDA builds use --gpu 0:1");
 		}
 
 		const std::string &requested_id = allThreadIDs[0][0];
@@ -626,6 +630,49 @@ void MotioncorrRunner::initialise()
 
 }
 
+// Persist a real float TIFF. EERRenderer and downstream readers use .gain
+// to distinguish a multiplicative detector reference from an MRC count image.
+static void writeEerGain(const FileName &filename, const MultidimArray<RFLOAT> &gain)
+{
+	const size_t w = XSIZE(gain), h = YSIZE(gain);
+	if (!w || !h || w > UINT32_MAX || h > UINT32_MAX || ZSIZE(gain) != 1 || NSIZE(gain) != 1)
+		REPORT_ERROR("Invalid EER gain dimensions for " + filename);
+	std::vector<float> row(w);
+	// Match ordinary image permissions under the caller's umask. O_EXCL
+	// also protects an existing file or symlink at the temporary path.
+	const std::string temp = filename + ".tmp." + std::to_string(getpid());
+	int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+	if (fd < 0) REPORT_ERROR("Cannot create temporary EER gain for " + filename);
+	TIFF *tif = TIFFFdOpen(fd, temp.c_str(), "w");
+	if (!tif)
+	{
+		close(fd);
+		std::remove(temp.c_str());
+		REPORT_ERROR("Cannot open EER gain TIFF for " + filename);
+	}
+	bool ok = TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)w) &&
+	          TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)h) &&
+	          TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1) &&
+	          TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 32) &&
+	          TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP) &&
+	          TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK) &&
+	          TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG) &&
+	          TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 64);
+	for (uint32_t y = 0; ok && y < h; ++y)
+	{
+		for (size_t x = 0; x < w; ++x)
+			row[x] = DIRECT_A2D_ELEM(gain, y, x);
+		ok = TIFFWriteScanline(tif, row.data(), y) == 1;
+	}
+	ok = ok && TIFFWriteDirectory(tif) && TIFFFlush(tif);
+	TIFFClose(tif);
+	if (!ok || std::rename(temp.c_str(), filename.c_str()) != 0)
+	{
+		std::remove(temp.c_str());
+		REPORT_ERROR("Failed to write transformed EER gain " + filename);
+	}
+}
+
 void MotioncorrRunner::prepareGainReference(bool write_gain)
 {
 	if (fn_gain_reference == "") return;
@@ -634,16 +681,22 @@ void MotioncorrRunner::prepareGainReference(bool write_gain)
 
 	if (gain_rotation == 0 && gain_flip == 0) return;
 
-	// Need gain rotation and/or flipping
-
-	FileName fn_new_gain = fn_out + "gain.mrc";
-	if (write_gain)
-	{
+	const bool epu = do_own && fn_gain_reference.getExtension() == "gain";
+	const bool eer = epu && std::any_of(fn_ori_micrographs.begin(), fn_ori_micrographs.end(), EERRenderer::isEER);
+	const bool regular = !eer || !std::all_of(fn_ori_micrographs.begin(), fn_ori_micrographs.end(), EERRenderer::isEER);
+	const FileName mrc = fn_out + "gain.mrc";
+	if (eer) fn_eer_gain_reference = fn_out + "eer_gain.gain";
+	auto transform = [&](bool detector, const FileName &destination) {
 		Image<RFLOAT> Iin, Iout;
 		// Image::read reports a short raw MRC only through a negative return (0 is success).
-		if (Iin.read(fn_gain_reference) < 0)
+		// In mixed runs both outputs must use the same EPU detector page.
+		const int status = eer ? Iin.read(fn_gain_reference, true, 0, false, true) : Iin.read(fn_gain_reference);
+		if (status < 0)
 			REPORT_ERROR("Failed to read the gain reference " + fn_gain_reference +
 			             ": the file is truncated or unreadable.");
+
+		if (detector)
+			EERRenderer::restoreDetectorRows(Iin());
 
 		if (gain_rotation == 0)
 			Iout() = Iin();
@@ -656,22 +709,30 @@ void MotioncorrRunner::prepareGainReference(bool write_gain)
 		else
 			REPORT_ERROR("--gain_rotation must be 0, 1, 2 or 3.");
 
-		Iin() = Iout();
-		if (gain_flip == 0)
-			Iout() = Iin();
-		else if (gain_flip == 1)
-			ImageOp::flipY(Iin(), Iout());
+		if (gain_flip == 1)
+			ImageOp::flipY(Iout(), Iin());
 		else if (gain_flip == 2)
-			ImageOp::flipX(Iin(), Iout());
-		else
+			ImageOp::flipX(Iout(), Iin());
+		else if (gain_flip != 0)
 			REPORT_ERROR("--gain_flip must be 0, 1 or 2");
 
-		// Since this is called after initialise(), we can assume that fn_out directory is already present
-		Iout.write(fn_new_gain);
-		std::cout << "Applied rotation and/or flipping to the gain reference and saved to " << fn_new_gain << std::endl;
-	}
+		Image<RFLOAT> &result = gain_flip ? Iin : Iout;
+		if (detector)
+			writeEerGain(destination, result());
+		else
+			result.write(destination);
+		std::cout << "Applied rotation and/or flipping to the gain reference and saved to " << destination << std::endl;
+	};
 
-	fn_gain_reference =fn_new_gain;
+	if (write_gain && eer)
+	{
+		if (std::filesystem::exists(fn_eer_gain_reference.c_str()) &&
+		    std::filesystem::equivalent(fn_gain_reference.c_str(), fn_eer_gain_reference.c_str()))
+			REPORT_ERROR("Refusing to overwrite the input EER gain: " + fn_gain_reference);
+		transform(true, fn_eer_gain_reference);
+	}
+	if (write_gain && regular) transform(false, mrc);
+	fn_gain_reference = regular ? mrc : fn_eer_gain_reference;
 }
 
 FileName MotioncorrRunner::getOutputFileNames(FileName fn_mic, bool continue_even_odd)
@@ -847,7 +908,7 @@ void MotioncorrRunner::run()
 					protected_paths.insert(std::filesystem::path((root + suffix).c_str()).lexically_normal());
 				protected_paths.insert(std::filesystem::path((fn_out + movie.withoutExtension() + "_shifts.eps").c_str()).lexically_normal());
 			}
-			for (const char *report : {"gain.mrc", "corrected_tilt_series.star", "logfile.pdf", "header.pdf", "batch.pdf", "all_batches.pdf", "batch.pdf.lst", "header.pdf.lst", "logfile.pdf.lst"})
+			for (const char *report : {"gain.mrc", "eer_gain.gain", "corrected_tilt_series.star", "logfile.pdf", "header.pdf", "batch.pdf", "all_batches.pdf", "batch.pdf.lst", "header.pdf.lst", "logfile.pdf.lst"})
 				protected_paths.insert(std::filesystem::path((fn_out + report).c_str()).lexically_normal());
 			FOR_ALL_OBJECTS_IN_METADATA_TABLE(tomogramSet.globalTable) {
 				FileName reference;
@@ -963,6 +1024,7 @@ void MotioncorrRunner::run()
 		return;
 	}
 	prepareGainReference(true);
+	const FileName regular_gain = fn_gain_reference;
 
 	int barstep;
 	if (verb > 0)
@@ -1014,6 +1076,8 @@ void MotioncorrRunner::run()
 		StageProfile::instance().beginMovie(imic, fn_micrographs[imic]);
 		try
 		{
+			if (!fn_eer_gain_reference.empty())
+				fn_gain_reference = EERRenderer::isEER(fn_micrographs[imic]) ? fn_eer_gain_reference : regular_gain;
 			// Header parsing is also a per-movie failure, not a batch abort.
 			Micrograph mic(fn_micrographs[imic], fn_gain_reference, bin_factor, eer_upsampling, eer_grouping);
 			int exp_frames = (imic < (long int)expected_frames_micrographs.size()) ? expected_frames_micrographs[imic] : expected_frames;
@@ -1974,6 +2038,7 @@ const MultidimArray<bool>& MotioncorrRunner::getDefectPremask(
 
 		MultidimArray<bool> new_premask(ny, nx);
 		new_premask.initZeros();
+		std::vector<int> new_indices;
 		if (text_defect)
 		{
 			std::istringstream snapshot(defect_bytes);
@@ -1985,19 +2050,24 @@ const MultidimArray<bool>& MotioncorrRunner::getDefectPremask(
 		}
 		if (fn_gain_reference != "")
 		{
+			const bool collect_inline = (fn_defect == "");
 			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Igain)
 			{
 				if (DIRECT_MULTIDIM_ELEM(Igain, n) == 0)
 				{
 					DIRECT_MULTIDIM_ELEM(new_premask, n) = true;
+					if (collect_inline) new_indices.push_back((int)n);
 				}
 			}
 		}
-		std::vector<int> new_indices;
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(new_premask)
-			if (DIRECT_MULTIDIM_ELEM(new_premask, n)) new_indices.push_back((int)n);
-		// Published only once the mask is complete.
-		defect_premask = new_premask;
+		if (fn_defect != "")
+		{
+			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(new_premask)
+				if (DIRECT_MULTIDIM_ELEM(new_premask, n)) new_indices.push_back((int)n);
+		}
+		// Published only once the mask is complete; transfer ownership without
+		// allocating and page-faulting a second full-frame mask.
+		defect_premask.takeBufferFrom(new_premask);
 		defect_premask_indices.swap(new_indices);
 		defect_premask_fn = fn_defect;
 		defect_premask_defect_bytes = std::move(defect_bytes);
@@ -2450,6 +2520,72 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		             "(mode 0, 1 or 6), or an EER whose grouped counts fit uint16. Refusing "
 		             "to continue "
 		             "on a different path under a pinned --ingest.");
+	// #226 D3: account for the streaming global aligner's Fourier stack, CCF
+	// buffers and actual cuFFT workspace before reading/widening the host movie.
+	// No empirical floor or extra margin: those could refuse a completing run.
+	if (use_gpu && !early_binning && !movie_session) {
+		size_t required = sizeof(cufftComplex);
+		for (const size_t dim : {(size_t)n_frames, (size_t)ny, (size_t)(nx / 2 + 1)}) {
+			if (dim == 0 || dim > std::numeric_limits<size_t>::max() / required)
+				REPORT_ERROR("Streaming Fourier stack size overflows address space for " + fn_mic);
+			required *= dim;
+		}
+		size_t available = 0, total = 0;
+		HANDLE_ERROR(cudaSetDevice(gpu_id));
+		HANDLE_ERROR(cudaMemGetInfo(&available, &total));
+		int wx = 0, wy = 0;
+		patchSpectrumWindow(nx, ny, bfactor, ccf_downsample, wx, wy);
+		const size_t window = (size_t)wy * (wx / 2 + 1);
+		auto add_bytes = [&](size_t bytes) {
+			if (bytes > std::numeric_limits<size_t>::max() - required)
+				REPORT_ERROR("Streaming alignment workspace size overflows address space for " + fn_mic);
+			required += bytes;
+		};
+		add_bytes((size_t)n_frames * window * sizeof(cufftComplex));
+		add_bytes(window * sizeof(cufftComplex));
+		add_bytes(window * sizeof(float));
+		add_bytes((size_t)n_frames * wx * wy * sizeof(float));
+		add_bytes((size_t)4 * n_frames * sizeof(float));
+		bool planning_oom = false;
+		if (required <= available) {
+			CudaFailureState failure;
+			mc_cuda::ScopedCufftPlan owner(&failure);
+			cufftHandle plan = 0;
+			cufftResult result = cufftCreate(&plan);
+			if (result == CUFFT_SUCCESS) { owner.take(plan); result = cufftSetAutoAllocation(plan, 0); }
+			size_t work = 0;
+			int n[2] = {wy, wx};
+			if (result == CUFFT_SUCCESS)
+				result = cufftMakePlanMany(plan, 2, n, nullptr, 1, wy * (wx / 2 + 1),
+				                           nullptr, 1, wy * wx, CUFFT_C2R, n_frames, &work);
+			failure.recordCufft(result, "streaming alignment admission", __LINE__);
+			// cuFFT cleanup may consume/replace the pending runtime status. Latch
+			// any fatal planning error before cleanup can obscure it with an OOM.
+			failure.record(cudaPeekAtLastError(), "streaming alignment admission", __LINE__);
+			const cufftResult cleanup = owner.releaseAll();
+			if (result == CUFFT_SUCCESS) result = cleanup;
+			const CudaRetryDecision decision = cudaRetryDecisionFor(failure, cudaPeekAtLastError());
+			if (decision.verdict == CUDA_RETRY_FATAL)
+				REPORT_ERROR("Fatal CUDA error while planning streaming alignment for " + fn_mic);
+			if (result != CUFFT_SUCCESS && result != CUFFT_ALLOC_FAILED)
+				REPORT_ERROR("cuFFT failed while planning streaming alignment for " + fn_mic);
+			(void)cudaGetLastError();
+			planning_oom = result == CUFFT_ALLOC_FAILED;
+			add_bytes(work);
+			HANDLE_ERROR(cudaMemGetInfo(&available, &total));
+		}
+		if (required > available || planning_oom) {
+			std::ostringstream message;
+			message << "ERROR: Out of GPU memory for " << fn_mic
+			        << ": streaming global alignment requires at least " << required
+			        << " bytes; available " << available
+			        << " bytes after CUDA context setup. Refusing before host preprocessing.";
+            if (planning_oom) message << " cuFFT workspace planning ran out of memory.";
+			logfile << message.str() << std::endl;
+			std::cerr << message.str() << std::endl;
+			return false;
+		}
+	}
 #endif
 
 	// Which path this movie actually took. Written only when asked for, to a file
@@ -2530,6 +2666,8 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		for (int iframe = 0; iframe < n_frames; iframe++) {
 			if (read_errors[iframe]) std::rethrow_exception(read_errors[iframe]);
 		}
+		if (isCompressedMRC && n_frames == nn)
+			compressedMRCreader.finish();
 	}
 	RCTOC(TIMING_READ_MOVIE);
 	MC_STAGE("allocate host sum");
@@ -2770,10 +2908,11 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		MC_STAGE("hot pixels");
 		RCTIC(TIMING_DETECT_HOT);
 		RFLOAT mean = 0, std = 0, threshold = 0;
-		// Every element is overwritten by the pre-mask copy below before any read,
+		// The mask is copied or zeroed before any element is read,
 		// so the zero fill of the sizing constructor is skipped.
 		MultidimArray<bool> bBad;
 		bBad.resizeNoCp(1, ny, nx);
+		adviseMovieHeap(bBad.data, bBad.nzyxdim * sizeof(bool));
 		int n_bad = 0;
 		const int NUM_MIN_OK = 6;
 		const int D_MAX = isEER ? 4 : 2;
@@ -2870,9 +3009,20 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 			mic.hotpixelX.clear();
 			mic.hotpixelY.clear();
 			std::vector<int> new_hits;
-			// Deep copy: detected hot pixels are added to this movie's mask below
-			// and must not reach the cached static premask.
-			bBad = getDefectPremask(nx, ny, fn_defect, fn_gain_reference, Igain, n_threads);
+			static const std::vector<int> empty_premask_indices;
+			const bool has_static_premask = (fn_defect != "" || fn_gain_reference != "");
+			if (has_static_premask)
+			{
+				// Deep copy: detected hot pixels are added to this movie's mask below
+				// and must not reach the cached static premask.
+				bBad = getDefectPremask(nx, ny, fn_defect, fn_gain_reference, Igain, n_threads);
+			}
+			else
+			{
+				// Without a defect file or gain reference, the static premask is
+				// identically zero; zero bBad directly without building a second mask.
+				bBad.initZeros();
+			}
 #ifdef DEBUG_HOTPIXELS
 			if (fn_defect != "")
 			{
@@ -2916,7 +3066,9 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 			// bBad is exactly the pre-mask plus new_hits, so merging the two sorted
 			// index lists gives the list a full-frame scan would. The scan stays as
 			// the path for any input the merge cannot certify.
-			if (!mc_defect::mergeBadIndices(defect_premask_indices, new_hits, nx, bad_xs, bad_ys))
+			const std::vector<int> &premask_indices =
+				has_static_premask ? defect_premask_indices : empty_premask_indices;
+			if (!mc_defect::mergeBadIndices(premask_indices, new_hits, nx, bad_xs, bad_ys))
 			{
 				bad_xs.clear();
 				bad_ys.clear();
@@ -3142,6 +3294,20 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 #ifdef _CUDA_ENABLED
 	if (movie_session && !movie_session->releasePreprocessingBuffers())
 		REPORT_ERROR("CUDA preprocessing cleanup failed for " + fn_mic);
+	// Preserve the pre-existing gain/sum fallback before testing local-stage
+	// headroom: the neighbouring low-memory global routes must not change (#226 D2).
+	if (movie_session && patch_x > 2 && patch_y > 2) {
+		const int pw = (nx / patch_x) / 2 * 2;
+		const int ph = (ny / patch_y) / 2 * 2;
+		if (!movie_session->admitLocalAlignment(pw, ph, n_groups,
+		                                      bfactor / (prescaling * prescaling), ccf_downsample)) {
+			refuse_fallback_if_fatal(movie_session->getFailureState(), "local alignment admission");
+			if (!movie_session->downloadRealFrames(Iframes))
+				REPORT_ERROR("Failed to preserve corrected frames after local alignment admission decline");
+			host_frames_are_raw = false;
+			discard_preprocessing_session("local alignment admission");
+		}
+	}
 #endif
 
 //#define WRITE_FRAMES
@@ -3358,26 +3524,35 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	logfile << std::endl << "Global alignment:" << std::endl;
 	MC_STAGE("global alignment");
 	RCTIC(TIMING_GLOBAL_ALIGNMENT);
+	bool global_converged;
 #ifdef _CUDA_ENABLED
 	if (movie_session) {
 		// The real-space movie is dead until the inverse FFT below rewrites it,
 		// so the alignment's scratch lives there (docs/vram_live_ranges.md).
 		size_t arena_bytes = 0;
 		void *arena = movie_session->borrowRealFramesForGlobalAlignment(arena_bytes);
-		alignPatchDevice(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true, arena, arena_bytes);
+		global_converged = alignPatchDevice(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true, arena, arena_bytes);
 	} else
 #endif
 	{
-		alignPatch(Fframes, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true);
+		global_converged = alignPatch(Fframes, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true);
 	}
 	RCTOC(TIMING_GLOBAL_ALIGNMENT);
+	if (!global_converged)
+	{
+		const std::string warning = "WARNING: global alignment did not converge for " +
+			fn_mic + " after " + integerToString(max_iter) +
+			(max_iter == 1 ? " iteration" : " iterations") + ". Continuing with the last estimate.";
+		logfile << warning << std::endl;
+		std::cerr << warning << std::endl;
+	}
 	MC_STAGE("allocate reconstruction");
 	for (int i = 0, ilim = xshifts.size(); i < ilim; i++) {
 		// Should be in the original pixel size
 		mic.setGlobalShift(frames[i] + 1, xshifts[i] * prescaling, yshifts[i] * prescaling); // 1-indexed
         }
 
-	// Iref, Iref_even and Iref_odd are acquired (pooled, then zeroed) at the
+	// Iref and any requested even/odd buffers are acquired at the
 	// reconstruction sites below; nothing reads them before that. The old
 	// reshape+initZeros here was a dead full-frame allocation and memset per
 	// movie (#162 review).
@@ -3689,11 +3864,33 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					// failure here (or a failed first preparation) takes the
 					// download path below.
 					bool resident_retry_prep_done = false;
+					if (movie_session && device_prep_ok &&
+					    !movie_session->admitPatchRetry(patch_w, patch_h, n_groups,
+					        bfactor / (prescaling * prescaling), ccf_downsample)) {
+						refuse_fallback_if_fatal(movie_session->getFailureState(), "patch retry admission");
+						// Preserve both globally aligned representations: patch preparation
+						// reads the real frames; dose weighting later reads the spectra.
+						if (!movie_session->downloadRealFrames(Iframes) ||
+						    !movie_session->downloadFourierFrames(Fframes))
+							REPORT_ERROR("Failed to preserve aligned frames after patch retry admission decline");
+						host_frames_are_raw = false;
+						discard_preprocessing_session("patch retry admission");
+						cufftComplex *stale = d_patch_fcomplex_buffer;
+						d_patch_fcomplex_buffer = nullptr;
+						sz_cached_patch_fcomplex = 0;
+						if (stale) HANDLE_ERROR(cudaFree(stale));
+					}
+					// Preserve the independent second attempt, including its full
+					// spectrum and fresh workspace. Only the PCIe round trip goes away.
+					mc_cuda::ScopedDeviceMemory<1> retry_owner(movie_session ? &movie_session->getFailureState() : nullptr);
+					cufftComplex *retry_spectra = nullptr;
 					if (movie_session && device_prep_ok) {
 						RCTIC(TIMING_PREP_PATCH);
-						resident_retry_prep_done = movie_session->downloadPatchSpectra(
+						resident_retry_prep_done = movie_session->prepareRetrySpectra(
 							x_start, y_start, patch_w, patch_h, n_groups,
-							group_start.data(), group_size.data(), Fpatches);
+							group_start.data(), group_size.data(), retry_spectra, retry_owner);
+						// The owner records any cleanup failure in the session.
+						if (!resident_retry_prep_done) (void)retry_owner.releaseAll();
 						RCTOC(TIMING_PREP_PATCH);
 						if (!resident_retry_prep_done) {
 							// Same rule as above: the preserved status and the pending
@@ -3806,7 +4003,15 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					RCTOC(TIMING_PREP_PATCH);
 
 					RCTIC(TIMING_PATCH_ALIGN);
-					converged = alignPatch(Fpatches, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, logfile);
+#ifdef _CUDA_ENABLED
+					if (resident_retry_prep_done) {
+						converged = cudaAlignPatchDevice(retry_spectra, n_groups, patch_w, patch_h,
+							bfactor / (prescaling * prescaling), local_xshifts, local_yshifts,
+							max_iter, ccf_downsample, gpu_id, logfile, false);
+						HANDLE_ERROR(retry_owner.releaseAll());
+					} else
+#endif
+						converged = alignPatch(Fpatches, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, logfile);
 					RCTOC(TIMING_PATCH_ALIGN);
 				}
 				if (!converged) continue;
@@ -4000,14 +4205,14 @@ skip_fitting:
 #endif
 	if (pre_dw_sum_needed) {
 		MC_STAGE("unweighted sums");
-		// Pooled full-frame buffers (src/frame_buffer_pool.h): same contents as
-		// reshape()+initZeros(), without a fresh mapping per movie.
+		// Pooled full-frame buffers (src/frame_buffer_pool.h). CUDA overwrites
+		// every pixel on D2H copy; the CPU/fallback block below zeroes before
+		// accumulating. Even/odd buffers are only needed when --even_odd_split is on.
 		FrameBufferPool::instance().acquire(Iref(), ny, nx);
-		Iref().initZeros();
-		FrameBufferPool::instance().acquire(Iref_odd(), ny, nx);
-		Iref_odd().initZeros();
-		FrameBufferPool::instance().acquire(Iref_even(), ny, nx);
-		Iref_even().initZeros();
+		if (even_odd_split) {
+			FrameBufferPool::instance().acquire(Iref_odd(), ny, nx);
+			FrameBufferPool::instance().acquire(Iref_even(), ny, nx);
+		}
 
 #ifdef _CUDA_ENABLED
 		bool cuda_unweighted_done = false;
@@ -4130,8 +4335,9 @@ skip_fitting:
 			}
 		}
 
+		// CUDA reconstructDoseWeighted overwrites every pixel on D2H copy, and
+		// the CPU/fallback block below always zeroes Iref() before accumulating.
 		FrameBufferPool::instance().acquire(Iref(), ny, nx);
-		Iref().initZeros();
 
 #ifdef _CUDA_ENABLED
 		bool cuda_dw_done = false;
@@ -4766,6 +4972,9 @@ bool MotioncorrRunner::alignPatch(std::vector<MultidimArray<fComplex> > &Fframes
 					                                    DIRECT_A2D_ELEM(Fframes[iframe], ly, x).conj() * DIRECT_A2D_ELEM(weight, y, x);
 				}
 			}
+			// Remove only the constant correlation offset before the float inverse.
+			// This preserves peak position and curvature in exact arithmetic (#262).
+			DIRECT_A2D_ELEM(Fccs[tid], 0, 0) = fComplex(0, 0);
 			RCTOC(TIMING_CCF_CALC);
 
 			RCTIC(TIMING_CCF_IFFT);
@@ -4786,6 +4995,20 @@ bool MotioncorrRunner::alignPatch(std::vector<MultidimArray<fComplex> > &Fframes
 						posx = x; posy = y;
 						maxval = val;
 					}
+				}
+			}
+
+			// Extend raster order to reflected near-ties. RELION uses the strict maximum.
+			const float *map = &DIRECT_A2D_ELEM(Iccs[tid](), 0, 0);
+			const int width = 2 * search_range + 1;
+			const int winner = (posy + search_range) * width + posx + search_range;
+			for (int i = 0; i < winner; ++i) {
+				const int x = i % width - search_range, y = i / width - search_range;
+				if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, posx, posy, maxval)) {
+					posx = x;
+					posy = y;
+					maxval = mc_ccf::sample(map, ccf_nx, ccf_ny, x, y);
+					break;
 				}
 			}
 

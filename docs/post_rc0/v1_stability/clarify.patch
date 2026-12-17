@@ -1,0 +1,5 @@
+--- a/src/motioncorr_runner.cpp
++++ b/src/motioncorr_runner.cpp
+@@ -4966 +4966 @@
+-			// Keep RELION's first-in-raster-order choice for reflected ties.
++			// Extend raster order to reflected near-ties. RELION uses the strict maximum.

@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -203,6 +205,58 @@ def spa(binary: Path, tmp: Path) -> None:
     shutil.rmtree(out)
 
 
+def native_gain(binary: Path, tmp: Path) -> None:
+    # Match the 512-square synthetic TIFFs. Rotation makes each worker
+    # persist a new reference instead of pointing at the original input.
+    header = bytearray(1024)
+    struct.pack_into('<4i', header, 0, 512, 512, 1, 2)
+    struct.pack_into('<3i', header, 28, 512, 512, 1)
+    struct.pack_into('<3f', header, 40, 512, 512, 1)
+    header[208:212] = b'MAP '
+    (tmp / 'input.mrc').write_bytes(header + struct.pack('<f', 1.) * (512 * 512))
+    subprocess.run([sys.executable, str(ROOT / 'tools/multi_gpu/run_dataset.py'),
+                    '--binary', str(binary), '--star', 'spa.star', '--out', 'native',
+                    '--native-output', '--launcher-args=--workers 2 --no-witness',
+                    '--', *ARGS, '--gainref', 'input.mrc', '--gain_rot', '1'],
+                   cwd=tmp, check=True)
+    subprocess.run([binary, '--i', 'spa.star', '--o', 'serial', *ARGS,
+                    '--gainref', 'input.mrc', '--gain_rot', '1'], cwd=tmp, check=True,
+                   stdout=subprocess.DEVNULL)
+    def names(folder):
+        joint = merge_workers.star_io.parse(tmp / folder / 'corrected_micrographs.star')
+        block = joint.block_with_label('rlnMicrographName')
+        return [tuple(row.values[block.column(label)] for label in
+                      ('rlnMicrographName', 'rlnMicrographMetadata')) for row in block.rows]
+    require(names('native') == [tuple(value.replace('serial/', 'native/', 1) for value in row)
+                                for row in names('serial')], 'native STAR path mismatch')
+    saved = tmp / 'saved'
+    (tmp / 'native.workers').rename(saved)
+    for movie in 'bdac':
+        rel = Path('Movies') / (movie + '.star')
+        published = (tmp / 'native' / rel).read_bytes()
+        line = next(line for line in published.splitlines()
+                    if line.startswith(b'_rlnMicrographGainName '))
+        gain = Path(os.fsdecode(line.split(None, 1)[1].strip().strip(b"'\"")))
+        require((tmp / gain).is_file() and Path('native') in gain.parents, str(gain))
+        worker = saved / 'workers' / gain.parent.name
+        original = (worker / rel).read_bytes()
+        old_gain = tmp / 'native.workers/workers' / gain.parent.name / 'gain.mrc'
+        require(os.fsencode(old_gain) in original and
+                original.replace(os.fsencode(old_gain), os.fsencode(gain)) == published,
+                'worker metadata changed beyond the generated gain path')
+        require((tmp / gain).read_bytes() == (worker / 'gain.mrc').read_bytes(), 'gain bytes changed')
+
+    # A spelling mismatch must never leave a worker-only path in a ready dataset.
+    result = {'dst_key': merge_workers.stat_key((tmp / 'native' / rel).stat()),
+              'sha256': hashlib.sha256(published).hexdigest()}
+    try:
+        merge_workers.relocate_gain(tmp / 'native' / rel, {b'wrong': b'new'}, result)
+    except merge_workers.FileChanged:
+        pass
+    else:
+        raise AssertionError('unexpected gain path accepted')
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--binary', type=Path, required=True)
@@ -232,6 +286,7 @@ def main() -> int:
         # tomography first: it is the defect under test, and the SPA case is its control
         tomography(binary, tmp)
         spa(binary, tmp)
+        native_gain(binary, tmp)
     return 0
 
 

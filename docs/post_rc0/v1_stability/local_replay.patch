@@ -1,0 +1,22 @@
+--- a/src/motioncorr_runner.cpp
++++ b/src/motioncorr_runner.cpp
+@@ -4162,0 +4163,19 @@
++	// Diagnostic only. Keep global alignment and the observed patch set.
++	if (const char *path = std::getenv("MC_CHECK_LOCAL"))
++	{
++		auto *model = dynamic_cast<ThirdOrderPolynomialModel *>(mic.model);
++		std::ifstream in(path);
++		int sx, sy, sf;
++		if (!model || !use_gpu || prescaling != 1 || !(in >> sx >> sy >> sf) ||
++		    sx != nx || sy != ny || sf != n_frames)
++			REPORT_ERROR("Invalid local replay geometry");
++		for (int i = 0; i < ThirdOrderPolynomialModel::NUM_COEFFS_PER_DIM; ++i)
++		{
++			double x, y;
++			if (!(in >> x >> y) || !std::isfinite(x) || !std::isfinite(y))
++				REPORT_ERROR("Invalid local replay coefficients");
++			model->coeffX(i) = x;
++			model->coeffY(i) = y;
++		}
++		if (!(in >> std::ws).eof()) REPORT_ERROR("Unexpected local replay data");
++	}

@@ -34,6 +34,31 @@ def main():
         require(status['tree_rss']['peak_simultaneous_sum_rss_kib'] is None
                 if status['tree_rss']['status']=='UNAVAILABLE' else True,'unavailable memory became zero')
         print('PASS worker completion followed by canonical dataset readiness/full report endpoint')
+        native=tmp/'new parent/native output'
+        cmd=[sys.executable,str(ROOT/'tools/multi_gpu/run_dataset.py'),'--native-output',
+             '--binary',str(ROOT/'tests/fake_worker.py'),'--star',str(star),
+             '--out',str(native),'--required-products','.mrc,.star',
+             '--launcher-args=--workers 2 --no-witness','--']
+        cp=subprocess.run(cmd,capture_output=True,text=True)
+        require(cp.returncode==0,cp.stderr)
+        require((native/'corrected_micrographs.star').is_file() and
+                (native/'logfile.pdf').is_file(),'native layout missing joint products')
+        receipt=tmp/'new parent/native output.workers/dataset_status.json'
+        require(json.loads(receipt.read_text())['dataset_ready'],'native receipt missing')
+        for path in (native, tmp/'new parent/native output.workers'):
+            require(subprocess.run(cmd,capture_output=True).returncode!=0,'reused existing directory')
+            path.rename(path.with_suffix('.saved'+path.suffix))
+        for flag in ('--fake_missing_report','--fake_reverse_aggregate'):
+            failed=tmp/flag[2:]
+            bad=cmd.copy()
+            bad[bad.index(str(native))]=str(failed)
+            cp=subprocess.run([*bad,flag],capture_output=True,text=True)
+            diagnostics=failed.with_name(failed.name+'.workers')
+            require(cp.returncode!=0 and not (failed/'corrected_micrographs.star').exists(),
+                    'failed native aggregate left a published dataset')
+            require((diagnostics/'failed-corrected_micrographs.star').is_file(),cp.stderr)
+            require(not json.loads((diagnostics/'dataset_status.json').read_text())['dataset_ready'],
+                    'native aggregate failure marked ready')
         cp,status,out=run('worker-fails',['--fake_fail_rc','7'])
         require(cp.returncode!=0 and not status['workers_complete'] and not status['dataset_ready'],str(status))
         require(not (out/'merged/corrected_micrographs.star').exists(),'failed worker published joint success')

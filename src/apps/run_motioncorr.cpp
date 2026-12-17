@@ -87,6 +87,48 @@ static std::string configureHostAllocator()
 #endif
 }
 
+#if defined(_CUDA_ENABLED) && defined(__linux__)
+#include <cuda_runtime_api.h>
+#include "src/apps/dataset_command.h"
+#include <array>
+#include <filesystem>
+#include <unistd.h>
+
+static void launchDataset(const MotioncorrRunner &prm, int argc, char **argv)
+{
+	namespace fs = std::filesystem;
+	const auto exe = fs::read_symlink("/proc/self/exe");
+	const auto script = exe.parent_path() / "motioncorr-tools/run_dataset.py";
+	if (!fs::is_regular_file(std::string(prm.fn_in)) || prm.fn_in.getExtension() != "star")
+		throw std::runtime_error("--gpu " + prm.gpu_ids + " requests " +
+		    std::to_string(1 + std::count(prm.gpu_ids.begin(), prm.gpu_ids.end(), ':')) +
+		    " device entries and requires an existing input STAR file");
+	if (!fs::is_regular_file(script))
+		throw std::runtime_error("Missing multi-GPU coordinator " + script.string());
+	int count = 0;
+	const auto status = cudaGetDeviceCount(&count);
+	if (status != cudaSuccess)
+		throw std::runtime_error(cudaGetErrorString(status));
+	auto uuid = [](int id) {
+		cudaDeviceProp prop;
+		const auto result = cudaGetDeviceProperties(&prop, id);
+		if (result != cudaSuccess)
+			throw std::runtime_error(cudaGetErrorString(result));
+		std::array<unsigned char, 16> bytes;
+		std::copy_n(prop.uuid.bytes, bytes.size(), bytes.begin());
+		return bytes;
+	};
+	auto args = mc_cli::datasetCommand(exe.string(), script.string(), prm.fn_in, prm.fn_out,
+	    prm.gpu_ids, count, uuid, std::vector<std::string>(argv + 1, argv + argc));
+	// Replace the parent so signals reach the existing process-tree owner.
+	std::vector<char *> command;
+	for (auto &arg : args) command.push_back(arg.data());
+	command.push_back(nullptr);
+	execvp(command.front(), command.data());
+	throw std::system_error(errno, std::generic_category(), "Cannot launch python3");
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 	const std::string allocator_mode = configureHostAllocator() + hostMemoryNote();
@@ -96,6 +138,10 @@ int main(int argc, char *argv[])
 	try
 	{
 		prm.read(argc, argv);
+#if defined(_CUDA_ENABLED) && defined(__linux__)
+		if (prm.do_own && prm.gpu_ids.find(':') != std::string::npos)
+			launchDataset(prm, argc, argv);
+#endif
 		prm.initialise();
 		prm.run();
 	}

@@ -2,9 +2,13 @@
 
 An experimental standalone build of RELION 5.1's CPU implementation of the MotionCor2-style motion correction algorithm. This repository contains the command-line motion correction entry point and its required RELION source files, without the full RELION application.
 
-> **Release status: EVALUATION RC0, not a stable release.** It is offered for evaluation and heavy testing. CUDA local alignment (`--patch_x`/`--patch_y` of 3 or more with `--gpu`) has **no unrestricted or stable support claim**: see known limitation **S1 (PROVISIONAL)** below and in [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md).
->
+> **v0.1.0-rc1 · Evaluation prerelease** — [Start with the bundled movie, then try your data](docs/release/RC1.md). CUDA local alignment remains experimental. Use a new output directory.
+
 > Coming from RELION? See [SUPPORT.md → Coming from RELION (#216)](docs/release/SUPPORT.md#0a-coming-from-relion-51-relion_run_motioncorr---use_own).
+
+### Changes since RC0
+
+This checkout removes the constant term from CPU and CUDA correlations before the inverse FFT. Both backends use signed raster order for exact ties and for distinct, reflected peaks that agree to single-precision roundoff. Expect some different shifts and pixels from RC0. It also warns on global non-convergence, preserves STAR polynomial precision and fixes rotated or flipped EPU gains. Use a fresh output directory. See the [release assessment](docs/post_rc0/v1_stability/release.md) for the 114-movie comparison and unresolved failures, and the [compatibility notes](docs/post_rc0/v1_stability/README.md#contract) for gain orientation. The historical validation results below describe earlier builds.
 
 ## Source and license
 
@@ -42,7 +46,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-The output binary is `build/motioncorr`. It has been compiled on macOS with AppleClang and Homebrew libraries, and on Ubuntu with GCC. **macOS arm64: builds and runs; not qualified; known CPU CTest differences.** `SyntheticRegression` fails there because libc `rand()` differs from glibc, so the same `--seed` gives different hot-pixel replacement and different output bytes on macOS and Linux ([#222](https://github.com/KingAlejandro/MotionCorr-standalone/issues/222)); `MultiGpuScheduling` failed from a test-harness `/var` symlink issue, fixed by [PR #223](https://github.com/KingAlejandro/MotionCorr-standalone/pull/223) (merged). See [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md). Linux builds and synthetic regression parity tests are continuously validated via GitHub Actions CI.
+The executable is `build/motioncorr`. Linux is the primary test platform. macOS arm64 CPU builds are available for evaluation. Results can vary across platforms even with the same seed. See [RC1 limitations](docs/release/RC1.md#limits-and-feedback).
 
 For a RELION-compatible movie STAR file, the command line follows RELION's CPU motion correction program:
 
@@ -50,7 +54,7 @@ For a RELION-compatible movie STAR file, the command line follows RELION's CPU m
 ./build/motioncorr --i movies.star --o MotionCorr --use_own --j 4
 ```
 
-The `--use_own` flag selects the native implementation. With a CUDA build (`-DCUDA=ON`), `--gpu <id>` runs the motion-correction pipeline on one device: movie ingest and gain, global and local alignment, and dose-weighted reconstruction, with CPU fallbacks. `--use_own` accepts exactly one device id and rejects a list. To use several GPUs, run `tools/multi_gpu/run_dataset.py` (one process per device).
+The `--use_own` flag selects the native implementation. With a CUDA build (`-DCUDA=ON`), `--gpu <id>` runs the motion-correction pipeline on one device: movie ingest and gain, global and local alignment, and dose-weighted reconstruction, with CPU fallbacks.
 
 ```sh
 # Build with CUDA support (optional nvCOMP device Deflate decoding: add -DUSE_NVCOMP=ON -DNVCOMP_ROOT=<prefix>)
@@ -60,18 +64,54 @@ cmake --build build-cuda --parallel
 # One GPU
 ./build-cuda/motioncorr --i movies.star --o MotionCorr --use_own --gpu 0 --j 4
 
-# Several GPUs: one worker process per device (Linux). Needs Ghostscript (`gs`); --out must NOT already exist
-python3 tools/multi_gpu/run_dataset.py \
-  --binary "$PWD/build-cuda/motioncorr" --star movies.star --out MotionCorr_4gpu \
-  --launcher-args="--devices 0,1,2,3" -- \
-  --use_own --j 8
+# Linux CUDA build, one worker per visible device and eight threads per worker
+./build-cuda/motioncorr --i movies.star --o MotionCorr_4gpu --use_own --gpu 0:1:2:3 --j 8
 ```
 
-`--devices` takes `nvidia-smi` indices or GPU UUID prefixes, and everything after `--` goes to every worker. The multi-GPU run is verified for 1, 2 and 4 workers at `1db86902` (PR #209, which selected devices by UUID with explicit CPU masks); this exact command line has not been run by the author of this README text, and on macOS it stops with "Native multi-GPU worker cleanup requires Linux child-subreaper support" (checked). `--bin_factor` other than 1 turns on early binning by default, which bypasses the GPU-resident path: add `--no_early_binning` to keep the GPU-resident path with late binning (see [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md) §3).
+A colon-separated list selects distinct ordinals in the caller's CUDA visibility order.
+The CLI resolves each ordinal to a GPU UUID and launches the existing Python coordinator.
+Workers process whole movies (whole tilt series for tomography). A single movie stays on one GPU.
+For single-particle datasets with multiple optics groups, the native CLI distributes
+each group across workers. This helps when acquisition settings predict movie cost.
+Rows stay in input order within each worker, and aggregation uses the original STAR
+order. Single-group inputs and tomography keep contiguous assignments. The Python
+launcher retains contiguous assignment by default and accepts `--balance-optics`.
+Keep `motioncorr-tools` beside the executable when copying a CUDA installation.
+The list form requires Linux, Python 3, `nvidia-smi`, Ghostscript and a STAR input.
+Use fresh paths for both `MotionCorr_4gpu` and `MotionCorr_4gpu.workers`.
+The former holds the final dataset and report. Movie STARs reference any transformed
+gains under its `_workers` directory. Keep that directory with the dataset.
+The sibling `.workers` directory keeps the original worker outputs, logs
+and `dataset_status.json`. Check for a successful exit and `dataset_ready` before
+using the dataset. A failed run may leave partial files. Resume, per-process diagnostic
+paths and job limits are unsupported in this mode. Use full GPUs. MIG instances and
+RELION GUI jobs that pre-create the output or pass `--pipeline_control` are unsupported.
+A failed final check moves any joint STAR into the diagnostics directory. For explicit CPU masks or worker
+arguments use [run_dataset.py](tools/multi_gpu/run_dataset.py) directly.
+
+For mixed datasets, the Python coordinator accepts e.g.
+`--launcher-args="--devices 0,1,2,3 --partition auto"`. Choose one of
+`--partition` and `--balance-optics`. The automatic policy estimates work from
+movie headers, encoding and file size. It can distribute expensive movies or
+whole tilt series across workers and group similar dimensions for buffer reuse.
+The manifest distinguishes `contiguous`, `contiguous-reordered` and `balanced`.
+Use `--partition balanced` to force cost-based assignment. These estimates
+depend on hardware and storage. Check dataset wall time on your own inputs.
+The joint STAR keeps input order even when execution order changes.
+
+With fixed CPU masks, hashing uses cores released by finished workers.
+Without masks, the launcher can hash closed MRCs while workers run and verifies
+their file identities again at exit. Each worker's `exit_digest` in
+`workers/status.json` counts files hashed at exit and hashes reused.
+Keep the worker directories private until publication completes.
+
+`--bin_factor` other than 1 turns on early binning by default, which bypasses the GPU-resident path: add `--no_early_binning` to keep the GPU-resident path with late binning (see [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md) §3).
 
 `./build/motioncorr --version` prints the version; `./build/motioncorr --use_own --help` lists the options.
 
-**Validation status.** The gates and what each one measures are defined in [`docs/gate_contract.md`](docs/gate_contract.md). The CPU build is checked byte for byte against recorded CPU output (Tier A) and against known injected motion (Tier C). CUDA output is not byte-identical to CPU output. The strict CUDA-versus-CPU relative-RMSE diagnostic (limit 0.001) still fails: 0/24 tutorial movies in the historical [CUDA validation report](docs/cuda_global_alignment_validation.md), with relative RMSE 0.002899-0.010082. The explicit backend profile records that failure as non-blocking; it is a CPU-agreement diagnostic, not a measure of signal loss. No downstream scientific gate (CTF/FSC/B-factor) exists yet, so no scientific equivalence is claimed. Supported and experimental configurations are listed in the [RC0 support draft](docs/release/SUPPORT.md); the release checklist is [`docs/release/RELEASE_CHECKLIST.md`](docs/release/RELEASE_CHECKLIST.md).
+### Historical validation and limitations
+
+**RC0 validation status.** The gates and what each one measures are defined in [`docs/gate_contract.md`](docs/gate_contract.md). The CPU build is checked byte for byte against recorded CPU output (Tier A) and against known injected motion (Tier C). CUDA output is not byte-identical to CPU output. The strict CUDA-versus-CPU relative-RMSE diagnostic (limit 0.001) still fails: 0/24 tutorial movies in the historical [CUDA validation report](docs/cuda_global_alignment_validation.md), with relative RMSE 0.002899-0.010082. The explicit backend profile records that failure as non-blocking; it is a CPU-agreement diagnostic, not a measure of signal loss. No downstream scientific gate (CTF/FSC/B-factor) exists yet, so no scientific equivalence is claimed. Supported and experimental configurations are listed in the [RC0 support draft](docs/release/SUPPORT.md); the release checklist is [`docs/release/RELEASE_CHECKLIST.md`](docs/release/RELEASE_CHECKLIST.md).
 
 **Known limitation S1 (PROVISIONAL, priority for heavy testing).** In the tested movies (EMPIAR-10216, 10474 Falcon 3 and 12963, 5×5 patches), CPU and CUDA local-alignment products differ substantially (relative RMSE 0.43–0.60). This was already present before RC0 (`116eb04a`). The difference is amplified by patch acceptance and the inherited unweighted polynomial fit. It also occurs among trajectories accepted on both backends; matching convergence status does not guarantee agreement. In the inspected cases the initiating events are frames where two cross-correlation peaks are within a few float ulps and the two backends order them differently. Making CUDA use the CPU tie rule (#70) changed two outputs slightly but did not explain the discrepancy. Whether the small map differences are pure rounding is not established. Other CUDA defects are not excluded, and no scientific equivalence or preference for either backend is established. Evidence: [PR #212](https://github.com/KingAlejandro/MotionCorr-standalone/pull/212) and [PR #209](https://github.com/KingAlejandro/MotionCorr-standalone/pull/209).
 
@@ -79,7 +119,7 @@ python3 tools/multi_gpu/run_dataset.py \
 
 **Truncated raw MRC inputs fail.** A truncated raw MRC movie, gain reference or defect map now fails with "is truncated or unreadable" instead of publishing products (#205); compressed MRC is not covered by this.
 
-**Compressed MRC inputs must be validated first.** `.bz2`/`.xz`/`.zst` MRC movies are read without checking the decompressor's exit status after a complete read, so some end-of-stream corruption is accepted. Run `xz -t`, `zstd -t` or `bzip2 -t`/`pbzip2 -t` on every file before processing (fix scheduled: [#214](https://github.com/KingAlejandro/MotionCorr-standalone/issues/214)). For EER, supply `--expected_frames <grouped_frames>` (or per-movie STAR frame counts), where grouped frames = raw fractions ÷ `--eer_grouping` with integer division (for example 2331 or 2330 fractions at `--eer_grouping 40` both give 58): a truncated EER file is otherwise processed as a shorter movie, and a fraction with a wrong pixel count is skipped with a warning. The check detects a mismatch in the grouped count only, not every shortened or damaged file. EER damaged input has three separate behaviours ([#221](https://github.com/KingAlejandro/MotionCorr-standalone/issues/221), fixed in #231): a damaged EER container or MRC header now fails that movie instead of crashing the process; a fraction whose decoding would run past its own bytes is skipped with the warning above and the movie publishes; and a file cut cleanly after fewer fractions is still a shorter movie unless `--expected_frames` is supplied. These are bounded tests, not a general safety claim for arbitrary damaged input, so keep EER inputs complete and unmodified. See [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md) §2 and §6.
+**Compressed MRC integrity (#214, post-RC0).** Full-movie `.bz2`/`.xz`/`.zst` reads now drain to EOF and require a successful decompressor exit before processing; decoder failure rejects the movie. Header-only and frame-subset reads retain early-close behavior and do not validate whole-stream integrity, including subsets that reach the last frame. Validate inputs independently with `xz -t`, `zstd -t` or `bzip2 -t`/`pbzip2 -t` before subset processing. RC0 itself retains the unchecked-exit limitation. Re-entry evidence and outstanding native/timing checks: [`docs/rc0/compressed_exit_status/`](docs/rc0/compressed_exit_status/). For EER, supply `--expected_frames <grouped_frames>` (or per-movie STAR frame counts), where grouped frames = raw fractions ÷ `--eer_grouping` with integer division (for example 2331 or 2330 fractions at `--eer_grouping 40` both give 58): a truncated EER file is otherwise processed as a shorter movie, and a fraction with a wrong pixel count is skipped with a warning. The check detects a mismatch in the grouped count only, not every shortened or damaged file. EER damaged input has three separate behaviours ([#221](https://github.com/KingAlejandro/MotionCorr-standalone/issues/221), fixed in #231): a damaged EER container or MRC header now fails that movie instead of crashing the process; a fraction whose decoding would run past its own bytes is skipped with the warning above and the movie publishes; and a file cut cleanly after fewer fractions is still a shorter movie unless `--expected_frames` is supplied. These are bounded tests, not a general safety claim for arbitrary damaged input, so keep EER inputs complete and unmodified. See [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md) §2 and §6.
 
 ## Optional proprietary dependencies
 

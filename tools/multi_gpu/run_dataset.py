@@ -7,6 +7,7 @@ records observations, not a speedup claim; timed comparisons require isolation.
 """
 from __future__ import annotations
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -29,21 +30,57 @@ def cleanup(owned, ownership):
     return 'Owned PID/birth groups reaped; observed descendants absent or zombies'
 
 
+class _RestorationFailed(Exception):
+    """Preserve the finalization override without returning from finally."""
+
+
 def main(argv=None) -> int:
+    try:
+        with ExitStack() as rollback:
+            rc = _main(argv, rollback)
+            if rc == 0:
+                rollback.pop_all()
+            return rc
+    except _RestorationFailed:
+        return 3
+
+
+def quarantine_joint_stars(publish, diagnostics):
+    # A successful aggregate binary is still subject to row-order, report,
+    # process cleanup and final status checks. Hide any failed joint product.
+    for name in ('corrected_micrographs.star', 'corrected_tilt_series.star'):
+        joint = publish / name
+        if joint.is_file():
+            joint.rename(diagnostics / ('failed-' + name))
+
+
+def _main(argv, rollback) -> int:
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--binary',required=True)
     ap.add_argument('--star',required=True)
     ap.add_argument('--out',required=True)
+    ap.add_argument('--native-output',action='store_true',
+                    help='Publish directly to --out and keep diagnostics in --out.workers')
     ap.add_argument('--launcher-args',default='',help='quoted launcher options, such as devices/cpuset; not worker options')
     ap.add_argument('--required-products',default='.mrc,.star,_shifts.eps')
     ap.add_argument('--sample-interval',type=float,default=0.1)
     ap.add_argument('worker_args',nargs=argparse.REMAINDER)
     a=ap.parse_args(argv)
-    out=Path(a.out).resolve()
-    if out.exists():
+    target=Path(a.out).absolute()
+    if target.exists() or target.is_symlink():
         ap.error('--out already exists; use a fresh dataset run directory')
+    out=target.with_name(target.name+'.workers') if a.native_output else target
+    if out.is_symlink() or out.exists():
+        ap.error('--out already exists; use a fresh dataset run directory')
+    out=out.resolve()
+    publish=Path(a.out) if a.native_output else out/'merged'
+    if a.native_output:
+        print(f'Multi-GPU logs and status in {out}',file=sys.stderr,flush=True)
     worker_args=a.worker_args[1:] if a.worker_args[:1]==['--'] else a.worker_args
     launcher_extra=shlex.split(a.launcher_args)
+    if a.native_output and not any(arg.split('=', 1)[0] in ('--partition', '--balance-optics')
+                                   for arg in launcher_extra):
+        launcher_extra.append('--balance-optics')
     if {arg.split('=',1)[0] for arg in launcher_extra} & {'--out','--binary','--star'}:
         ap.error('coordinator owns --out, --binary and --star')
     def option(key):
@@ -111,10 +148,15 @@ def main(argv=None) -> int:
         cmd=aggregate_prefix+[sys.executable,str(Path(__file__).with_name('merge_workers.py')),
              '--manifest',str(out/'workers/shards/shard_manifest.json'),
              '--workers',*[str(out/'workers'/f'w{k}') for k in range(n)],
-             '--out',str(out/'merged'),'--status',str(out/'workers/status.json'),
+             '--out',str(publish),'--status',str(out/'workers/status.json'),
              '--products',a.required_products,'--aggregate-with',a.binary,
              '--input-star',str(Path(a.star).resolve()),
              '--aggregate-args='+shlex.join(worker_args),'--report',str(out/'aggregate.json')]
+        if a.native_output:
+            # Claim the fresh directory exclusively before registering cleanup.
+            publish.mkdir(parents=True)
+            rollback.callback(quarantine_joint_stars, publish, out)
+            cmd.append('--native-output')
         rc=child(cmd,'aggregate')
         status['aggregate_phase_wall_s']=time.monotonic()-begin
         if rc:
@@ -169,7 +211,7 @@ def main(argv=None) -> int:
             status['dataset_ready']=False;status['verdict']='FAIL'
         (out/'dataset_status.json').write_text(json.dumps(status,indent=2)+'\n')
         run_multi_gpu._restore_signal_handlers(old)
-        if restoration_failed:return 3
+        if restoration_failed:raise _RestorationFailed
 
 if __name__=='__main__':
     raise SystemExit(main())

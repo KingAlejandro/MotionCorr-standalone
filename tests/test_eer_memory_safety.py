@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 import random
 import struct
+import sys
 import subprocess
 import tempfile
 
@@ -163,6 +164,23 @@ def main():
                     assert 'This frame is skipped' not in log, log
                     groups = [list(range(g, g + grouping)) for g in range(0, 3, grouping)]
                     assert dest.read_bytes() == expected_image(width, up, groups, electrons)
+            if comp == 65001:
+                # Dense bursts straddle both 128 KiB band sizes. Include a
+                # complete terminal run and a damaged last fraction so replay
+                # must discard contributions already made by the whole group.
+                positions = [p for edge in (32768, 65536, width * width - 1024)
+                             for p in range(edge - 700, edge + 700, 3)]
+                burst = [(p, p % 16) for p in positions]
+                raw = encode(comp, width, burst)
+                for last, expected, skipped in ((raw, burst, 0), (raw[:-16], [], 1)):
+                    write_eer(root/'bands.eer', comp, [raw, raw, last], width)
+                    for mode in ('render_eer_groups', 'render_eer_groups_u16'):
+                        log = run([helper, mode, 'bands.eer', 'render.bin', 1, 3, 2], root)
+                        assert log.count('This frame is skipped') == skipped, log
+                        if sys.byteorder == 'little':
+                            assert log.count('native EER group') == 1 - skipped, log
+                        assert (root/'render.bin').read_bytes() == expected_image(
+                            width, 1, [[0, 1, 2]], [burst, burst, expected])
             # A short first fraction must never borrow bits from its neighbour.
             # Grouping 3 tests a corrupt fraction after a larger vector as well.
             for where in (0, 1, 2):

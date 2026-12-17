@@ -185,12 +185,11 @@ public:
 
 	// Gain reference file
 	FileName fn_gain_reference;
+	// A mixed movie list may need both an MRC and an EER detector-oriented TIFF.
+	FileName fn_eer_gain_reference;
 
-	// The gain reference is fixed for a whole run (prepareGainReference resolves
-	// fn_gain_reference once, before the movie loop), so it is read from disk on
-	// the first movie and reused afterwards. Keyed on the geometry as well as the
-	// path: a movie of different dimensions, or a different EER upsampling, must
-	// miss and reload rather than silently reuse a wrongly sized array.
+	// Cache the last gain by resolved path, geometry, EER status and upsampling.
+	// Mixed runs may switch between two transformed references.
 	// A member rather than a file-static: the movie loop is serial, so this needs
 	// no synchronisation, and that reasoning stays checkable.
 	Image<float> gain_cache;

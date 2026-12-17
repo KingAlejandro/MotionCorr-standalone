@@ -144,20 +144,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	n_threads = textToInteger(parser.getOption("--j", "Number of threads per movie (= process)", "1"));
 	max_io_threads = textToInteger(parser.getOption("--max_io_threads", "Limit the number of IO threads.", "-1"));
 	fn_profile = parser.getOption("--profile", "Write a per-movie, per-stage wall/CPU/page-fault profile to this JSON-lines file (docs/stage_profile.md). Diagnostic; products are unchanged.", "");
-	// Opened here so an unwritable path fails before any processing.
-	StageProfile::instance().enable(fn_profile);
-	{
-		// Without device timing the profile keeps its stage records and NVTX
-		// ranges but the CUDA code takes its production shape: no per-step
-		// event waits, so a trace's synchronisation counts match an unprofiled run.
-		const std::string device_timing_arg = parser.getOption("--profile_device_timing", "With --profile: 1 (default) also times CUDA steps with events, which adds host waits; 0 records the stage profile and NVTX ranges with production device synchronisation.", "1");
-		if (device_timing_arg != "0" && device_timing_arg != "1")
-			REPORT_ERROR("--profile_device_timing must be 0 or 1. Got: " + device_timing_arg);
-		if (StageProfile::instance().enabled()) {
-			StageProfile::instance().setDeviceTiming(device_timing_arg == "1");
-			StageProfile::instance().setNote("device_timing", device_timing_arg == "1" ? "on" : "off");
-		}
-	}
+	const std::string device_timing_arg = parser.getOption("--profile_device_timing", "With --profile: 1 (default) also times CUDA steps with events, which adds host waits; 0 records the stage profile and NVTX ranges with production device synchronisation.", "1");
 	sync_output = parser.checkOption("--sync_output", "Write output products on the main thread instead of a background writer thread (same products, same order).");
 	const std::string ingest_arg = parser.getOption("--ingest", "Movie ingest path: auto (default), nvcomp, compact or float. Anything but auto fails a movie that cannot use that path, instead of silently using another.", "auto");
 	fn_ingest_witness = parser.getOption("--ingest_witness", "Append one \"movie path\" line per movie to this file. Diagnostic; writes nothing when unset.", "");
@@ -196,7 +183,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	fn_archive = parser.getOption("--archive","Location of the directory for archiving movies in 4-byte MRC format","");
  	even_odd_split = parser.checkOption("--even_odd_split", "Generate two images summed from odd and even movie frames. Later used for denoising in tomography.");
 	fn_other_motioncor2_args = parser.getOption("--other_motioncor2_args", "Additional arguments to MOTIONCOR2", "");
-	gpu_ids = parser.getOption("--gpu", "Device ids. --use_motioncor2 passes the MotionCor2 list syntax through (e.g 0:1:2:3); --use_own supports exactly one device id (e.g 0) and rejects a list", "");
+	gpu_ids = parser.getOption("--gpu", "Device ids. --use_motioncor2 passes the MotionCor2 list syntax through (e.g 0:1:2:3); --use_own accepts one id or, on Linux CUDA builds, a colon-separated list for STAR datasets (e.g. 0:1)", "");
 
 	int doseweight_section = parser.addSection("Dose-weighting options");
 	do_dose_weighting = parser.checkOption("--dose_weighting", "Use dose-weighting scheme");
@@ -207,6 +194,21 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 
 	parser.addSection("Own motion correction options");
 	do_own = parser.checkOption("--use_own", "Use our own implementation of motion correction");
+	if (do_own && gpu_ids.find(':') != std::string::npos && !fn_profile.empty())
+		REPORT_ERROR("--profile cannot be shared by multiple GPU workers");
+	// Opened here so an unwritable path fails before any processing.
+	StageProfile::instance().enable(fn_profile);
+	{
+		// Without device timing the profile keeps its stage records and NVTX
+		// ranges but the CUDA code takes its production shape: no per-step
+		// event waits, so a trace's synchronisation counts match an unprofiled run.
+		if (device_timing_arg != "0" && device_timing_arg != "1")
+			REPORT_ERROR("--profile_device_timing must be 0 or 1. Got: " + device_timing_arg);
+		if (StageProfile::instance().enabled()) {
+			StageProfile::instance().setDeviceTiming(device_timing_arg == "1");
+			StageProfile::instance().setNote("device_timing", device_timing_arg == "1" ? "on" : "off");
+		}
+	}
 	write_float16  = parser.checkOption("--float16", "Write in half-precision 16 bit floating point numbers (MRC mode 12), instead of 32 bit (MRC mode 0).");
 	skip_defect = parser.checkOption("--skip_defect", "Skip hot pixel detection");
 	random_seed = textToInteger(parser.getOption("--seed", "Random seed for defect correction (default: 1 for reproducible runs)", "1"));
@@ -366,10 +368,8 @@ void MotioncorrRunner::initialise()
 		if (allThreadIDs.size() != 1 || n_requested != 1)
 		{
 			REPORT_ERROR("ERROR: --gpu " + gpu_ids + " requests " + integerToString((int)n_requested) +
-			             " device entries, but --use_own supports exactly one device id (e.g. --gpu 0). "
-			             "This repository has no MPI runner, so the ':'-separated per-rank syntax has no "
-			             "meaning here. To use several GPUs, run one process per device over disjoint "
-			             "subsets of the input STAR; see tools/multi_gpu/.");
+			             " device entries. Each native worker accepts one ordinal. "
+			             "For a STAR dataset on Linux CUDA builds use --gpu 0:1");
 		}
 
 		const std::string &requested_id = allThreadIDs[0][0];

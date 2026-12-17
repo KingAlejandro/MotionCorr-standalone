@@ -54,7 +54,7 @@ For a RELION-compatible movie STAR file, the command line follows RELION's CPU m
 ./build/motioncorr --i movies.star --o MotionCorr --use_own --j 4
 ```
 
-The `--use_own` flag selects the native implementation. With a CUDA build (`-DCUDA=ON`), `--gpu <id>` runs the motion-correction pipeline on one device: movie ingest and gain, global and local alignment, and dose-weighted reconstruction, with CPU fallbacks. `--use_own` accepts exactly one device id and rejects a list. To use several GPUs, run `tools/multi_gpu/run_dataset.py` (one process per device).
+The `--use_own` flag selects the native implementation. With a CUDA build (`-DCUDA=ON`), `--gpu <id>` runs the motion-correction pipeline on one device: movie ingest and gain, global and local alignment, and dose-weighted reconstruction, with CPU fallbacks.
 
 ```sh
 # Build with CUDA support (optional nvCOMP device Deflate decoding: add -DUSE_NVCOMP=ON -DNVCOMP_ROOT=<prefix>)
@@ -64,14 +64,27 @@ cmake --build build-cuda --parallel
 # One GPU
 ./build-cuda/motioncorr --i movies.star --o MotionCorr --use_own --gpu 0 --j 4
 
-# Several GPUs: one worker process per device (Linux). Needs Ghostscript (`gs`); --out must NOT already exist
-python3 tools/multi_gpu/run_dataset.py \
-  --binary "$PWD/build-cuda/motioncorr" --star movies.star --out MotionCorr_4gpu \
-  --launcher-args="--devices 0,1,2,3" -- \
-  --use_own --j 8
+# Linux CUDA build, one worker per visible device and eight threads per worker
+./build-cuda/motioncorr --i movies.star --o MotionCorr_4gpu --use_own --gpu 0:1:2:3 --j 8
 ```
 
-`--devices` takes `nvidia-smi` indices or GPU UUID prefixes, and everything after `--` goes to every worker. The multi-GPU run is verified for 1, 2 and 4 workers at `1db86902` (PR #209, which selected devices by UUID with explicit CPU masks); this exact command line has not been run by the author of this README text, and on macOS it stops with "Native multi-GPU worker cleanup requires Linux child-subreaper support" (checked). `--bin_factor` other than 1 turns on early binning by default, which bypasses the GPU-resident path: add `--no_early_binning` to keep the GPU-resident path with late binning (see [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md) §3).
+A colon-separated list selects distinct ordinals in the caller's CUDA visibility order.
+The CLI resolves each ordinal to a GPU UUID and launches the existing Python coordinator.
+Workers process whole movies (whole tilt series for tomography). A single movie stays on one GPU.
+Keep `motioncorr-tools` beside the executable when copying a CUDA installation.
+The list form requires Linux, Python 3, `nvidia-smi`, Ghostscript and a STAR input.
+Use fresh paths for both `MotionCorr_4gpu` and `MotionCorr_4gpu.workers`.
+The former holds the final dataset and report. Movie STARs reference any transformed
+gains under its `_workers` directory. Keep that directory with the dataset.
+The sibling `.workers` directory keeps the original worker outputs, logs
+and `dataset_status.json`. Check for a successful exit and `dataset_ready` before
+using the dataset. A failed run may leave partial files. Resume, per-process diagnostic
+paths and job limits are unsupported in this mode. Use full GPUs. MIG instances and
+RELION GUI jobs that pre-create the output or pass `--pipeline_control` are unsupported.
+A failed final check moves any joint STAR into the diagnostics directory. For explicit CPU masks or worker
+arguments use [run_dataset.py](tools/multi_gpu/run_dataset.py) directly.
+
+`--bin_factor` other than 1 turns on early binning by default, which bypasses the GPU-resident path: add `--no_early_binning` to keep the GPU-resident path with late binning (see [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md) §3).
 
 `./build/motioncorr --version` prints the version; `./build/motioncorr --use_own --help` lists the options.
 

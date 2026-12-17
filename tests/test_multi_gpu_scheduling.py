@@ -558,8 +558,8 @@ def case_gpu_witness_logic(tmp: Path) -> None:
     assert shared["distinct_devices_witnessed"] == 1
 
 
-def case_device_list_rejected(tmp: Path, binary: str) -> None:
-    """--use_own rejects a device list instead of silently using the first entry."""
+def case_device_argument_validation(tmp: Path, binary: str) -> None:
+    """Lists require an existing STAR on Linux CUDA builds and are refused elsewhere."""
     missing = tmp / "no_such_input.star"
     for spec, needle in (("0:1:2:3", "4 device entries"),
                          ("0,1", "2 device entries"),
@@ -3153,8 +3153,8 @@ def main(argv: list[str] | None = None) -> int:
 
     cases = list(CASES)
     if a.binary:
-        cases.append(lambda tmp: case_device_list_rejected(tmp, a.binary))
-        cases[-1].__name__ = "case_device_list_rejected"  # type: ignore[attr-defined]
+        cases.append(lambda tmp: case_device_argument_validation(tmp, a.binary))
+        cases[-1].__name__ = "case_device_argument_validation"  # type: ignore[attr-defined]
         def aggregate_control(_tmp):
             result = subprocess.run([PY, str(ROOT / "tests/test_aggregate_only.py"),
                                      "--binary", a.binary, "--fake-gs"], text=True, capture_output=True)
@@ -3168,7 +3168,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise AssertionError(result.stdout + result.stderr)
         cases.append(tomography_endpoint)
     else:
-        print("NOTE: --binary not given; the --gpu device-list rejection case is "
+        print("NOTE: --binary not given; the --gpu argument validation case is "
               "NOT run and is not claimed to pass.")
 
     failures = []

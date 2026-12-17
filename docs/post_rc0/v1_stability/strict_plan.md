@@ -1,0 +1,6 @@
+12 December 2026. Supplemental replication of the 160 K/N #289 controls on SCARF. Keep the fully recorded baseline, existing time-only comparator and all thresholds. Three original pinned binaries with only the two experiment builds relinked to use candidate reflected-peak selection where and only where DC is conditioned. Unchanged inputs, arm-none logic, control plan, truth scorer, witnesses, rounding and stop conditions. Primary prediction is both isotropic vel0-N9 arms with DC removed converge inside five iterations and meet existing truth limits without losing any arm-none PASS. Secondary prediction is production vel0-N9 moves to approximately 0.21 A on both backends, still above 0.20 A as in both unconditioned baselines but losing the earlier DC-only CUDA pass. Keep that distinction. Do not tune selection against that observation. Record the new binary and overlay hashes per attempt. This supplement does not grant a release, an accuracy claim, a gate waiver or a historical change.
+
+Second replication after review. A flat shoulder one ULP below a unique peak
+could pass the initial non-strict neighbourhood check. Require both centres
+to be strict local maxima, excluding the centres themselves. Retain the
+same numerical envelope, comparisons, predictions and complete first run.

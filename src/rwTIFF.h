@@ -192,7 +192,11 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 	// frame is read. setDimensions still runs, so XSIZE/YSIZE/NSIZE callers are
 	// unaffected. readMRC already allocates inside its own readdata guard.
 	if (readdata)
+	{
+		const bool fresh = !data.mmapOn && (!data.data || data.nzyxdim > data.nzyxdimAlloc);
 		data.coreAllocateReuse();
+		if (fresh) adviseMovieHeap(data.data, data.nzyxdim * sizeof(T));
+	}
 	
 	/*
 	if ( header->mx && header->a!=0)//ux
@@ -206,6 +210,8 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 	if (readdata)
 	{
 		if (img_select == -1) img_select = 0; // img_select starts from 0
+
+		TiffLzwFast::Workspace lzw_ws;
 
 		for (int i = 0; i < _nDim; i++)
 		{
@@ -237,14 +243,6 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 			tstrip_t numberOfStrips = TIFFNumberOfStrips(ftiff);
 			if (stripSize <= 0)
 				REPORT_ERROR(name + ": Invalid TIFF strip size.");
-			// Local ownership also frees the strip when REPORT_ERROR throws.
-			struct StripBuffer {
-				tdata_t ptr;
-				~StripBuffer() { _TIFFfree(ptr); }
-			} strip_buffer{_TIFFmalloc(stripSize)};
-			tdata_t buf = strip_buffer.ptr;
-			if (!buf)
-				REPORT_ERROR(name + ": Failed to allocate TIFF strip buffer.");
 #ifdef DEBUG_TIFF
 			size_t readsize_n = stripSize * 8 / bitsPerSample;
 			std::cout << "TIFF stripSize=" << stripSize << " numberOfStrips=" << numberOfStrips << " readsize_n=" << readsize_n << std::endl;
@@ -255,11 +253,45 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 			const size_t row_bytes = packed_4bit ? (size_t)_xDim / 2
 			                                     : (size_t)_xDim * bitsPerSample / 8;
 			const size_t frame_base = (size_t)i * _xDim * _yDim;
+			const bool native_row = !packed_4bit &&
+			                        row_bytes == (size_t)_xDim * sizeof(T) &&
+			                        checkMmapT(datatype);
+			// A one-row strip already has the final representation. Let
+			// LibTIFF write that row directly at its Y-reversed position.
+			const bool direct_row = native_row && (size_t)stripSize == row_bytes &&
+			                        numberOfStrips == (size_t)_yDim;
+			const auto spec = TiffLzwFast::probeFrame(ftiff, width, length, bitsPerSample,
+			                                         packed_4bit, row_bytes, stripSize, numberOfStrips);
+			bool fast = spec.eligible && !(err_ctx && err_ctx->has_error);
+			struct StripBuffer {
+				tdata_t ptr = nullptr;
+				~StripBuffer() { if (ptr) _TIFFfree(ptr); }
+			} strip_buffer;
 			size_t rows_read = 0;
 			for (tstrip_t strip = 0; strip < numberOfStrips; strip++)
 			{
-				if (err_ctx) err_ctx->clear();
-				tsize_t actually_read = TIFFReadEncodedStrip(ftiff, strip, buf, stripSize);
+				const size_t first_row = rows_read;
+				tdata_t buf = nullptr;
+				tsize_t actually_read = 0;
+				if (fast) {
+					const size_t remaining = (size_t)_yDim - first_row;
+					const size_t n = std::min<size_t>(spec.rows_per_strip, remaining);
+					actually_read = n * row_bytes;
+					buf = TiffLzwFast::readAndDecodeStrip(ftiff, strip, actually_read, lzw_ws);
+					// Replay any declined strip through the original decoder and
+					// keep it in charge of diagnostics for the rest of the frame.
+					fast = buf && !(err_ctx && err_ctx->has_error);
+				}
+				if (!fast) {
+					if (!strip_buffer.ptr) strip_buffer.ptr = _TIFFmalloc(stripSize);
+					buf = strip_buffer.ptr;
+					if (!buf) REPORT_ERROR(name + ": Failed to allocate TIFF strip buffer.");
+					if (err_ctx) err_ctx->clear();
+					void *dest = buf;
+					if (direct_row)
+						dest = MULTIDIM_ARRAY(data) + frame_base + (_yDim - 1 - strip) * (size_t)_xDim;
+					actually_read = TIFFReadEncodedStrip(ftiff, strip, dest, stripSize);
+				}
 				if (actually_read <= 0 || actually_read > stripSize || row_bytes == 0 ||
 				    (size_t)actually_read % row_bytes != 0 || (err_ctx && err_ctx->has_error))
 				{
@@ -274,13 +306,12 @@ int readTIFF(TIFF* ftiff, long int img_select, bool readdata=false, bool isStack
 					actually_read_n *= 2; // convert physical size to logical size
 				// A strip always holds whole rows, so convert each one directly
 				// into its Y-flipped destination (see the axis note below).
-				const size_t first_row = rows_read;
 				const size_t n_rows = (size_t)actually_read / row_bytes;
 				if (first_row > (size_t)_yDim || n_rows > (size_t)_yDim - first_row)
 				{
 					REPORT_ERROR(name + ": Decoded TIFF strips exceed the frame height.");
 				}
-				for (size_t r = 0; r < n_rows; r++)
+				for (size_t r = 0; (fast || !direct_row) && r < n_rows; r++)
 				{
 					const size_t dest_row = _yDim - 1 - (first_row + r);
 					castPage2T((char*)buf + r * row_bytes,

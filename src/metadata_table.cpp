@@ -43,6 +43,8 @@
  ***************************************************************************/
 
 #include <random>
+#include <cstdlib>
+#include <limits>
 #include "src/metadata_table.h"
 #include "src/metadata_label.h"
 
@@ -254,6 +256,16 @@ bool MetaDataTable::getValueToString(EMDLabel label, std::string &value, long ob
 			double v;
 			if(!getValue(label, v, objectID)) return false;
 
+			// A rounded cubic coefficient can change late-frame shifts by a
+			// fraction of a pixel. Leave every other STAR column unchanged.
+			if (label == EMDL_MICROGRAPH_MOTION_COEFF)
+			{
+				char coefficient[32];
+				std::snprintf(coefficient, sizeof(coefficient), "%.*g",
+				              std::numeric_limits<double>::max_digits10, v);
+				value = coefficient;
+				return true;
+			}
 			if ((ABS(v) > 0. && ABS(v) < 0.001) || ABS(v) > 100000.)
 			{
 				if (v < 0.)
@@ -439,7 +451,19 @@ bool MetaDataTable::setValueFromString(
 		{
 			double v;
 			if (!(i >> v) || !(i >> std::ws).eof())
+			{
+				// libc++ sets failbit for representable subnormals. Accept only
+				// a complete decimal coefficient that round-trips to a nonzero subnormal.
+				if (label == EMDL_MICROGRAPH_MOTION_COEFF &&
+				    value.find_first_not_of("0123456789+-.eE") == std::string::npos)
+				{
+					char *end;
+					double small = std::strtod(value.c_str(), &end);
+					if (*end == '\0' && std::fpclassify(small) == FP_SUBNORMAL)
+						return setValue(label, small, objectID);
+				}
 				REPORT_ERROR("Invalid floating-point STAR value: " + value);
+			}
 			return setValue(label, v, objectID);
 		}
 		else if (EMDL::isInt(label))

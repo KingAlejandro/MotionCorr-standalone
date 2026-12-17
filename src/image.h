@@ -65,6 +65,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <tiffio.h>
+#include "src/tiff_lzw_fast.h"
 #if defined(__has_include)
 #if __has_include(<tiffvers.h>)
 #include <tiffvers.h>
@@ -148,6 +149,7 @@ inline void initTiffErrorHandlersOnce()
 #include "src/memory.h"
 #include "src/filename.h"
 #include "src/multidim_array.h"
+#include "src/movie_pages.h"
 #include "src/transformations.h"
 #include "src/metadata_table.h"
 #include "src/fftw.h"
@@ -1236,7 +1238,9 @@ public:
 
 			// Allocate memory for image data (Assume xdim, ydim, zdim and ndim are already set
 			// if memory already allocated use it (no resize allowed)
+			const bool fresh = !data.mmapOn && (!data.data || data.nzyxdim > data.nzyxdimAlloc);
 			data.coreAllocateReuse();
+			if (fresh) adviseMovieHeap(data.data, data.nzyxdim * sizeof(T));
 			myoffset = offset + select_img*(pagesize + pad);
 			//#define DEBUG
 
@@ -1247,10 +1251,14 @@ public:
 			printf("DEBUG: myoffset = %d select_img= %d \n", myoffset, select_img);
 #endif
 
-			if (pagesize > pagemax)
-				page = (char *) askMemory(pagemax*sizeof(char));
-			else
-				page = (char *) askMemory(pagesize*sizeof(char));
+			// Native samples need no conversion buffer. Keep packed, half,
+			// swapped and widening reads on a bounded scratch page.
+			const bool direct = !swap && datatype != UHalf && datatype != Float16 &&
+			                    datatypesize == sizeof(T) && checkMmapT(datatype);
+			if (!direct) {
+				pagemax = 1024 * 1024;
+				page = askMemory(std::min(pagesize, pagemax));
+			}
 
 			// Because we requested XYSIZE to be even for UHalf, this is always safe.
 			int error_fseek;
@@ -1259,7 +1267,7 @@ public:
 				error_fseek = fseek(fimg, myoffset, SEEK_SET);
 				if (error_fseek != 0)
 				{
-					// A failed read is routine for a truncated movie; do not keep the page (up to 1 GiB).
+					// Do not keep the conversion buffer after a failed seek.
 					freeMemory(page, pagesize*sizeof(char));
 					return -1;
 				}
@@ -1284,8 +1292,9 @@ public:
 					std::cout << "pagemax = " << pagemax << " pagesize = " << pagesize  << " readsize = " << readsize << " readsize_n = " << readsize_n << std::endl;
 #endif
 
-					//Read page from disc
-					size_t result = fread( page, readsize, 1, fimg );
+					T *dest = MULTIDIM_ARRAY(data) + haveread_n;
+					void *target = direct ? static_cast<void *>(dest) : static_cast<void *>(page);
+					size_t result = fread(target, readsize, 1, fimg);
 					if (result != 1)
 					{
 						freeMemory(page, pagesize*sizeof(char));
@@ -1296,7 +1305,7 @@ public:
 					if (swap)
 						swapPage(page, readsize, datatype);
 					// cast to T per page
-					castPage2T(page, MULTIDIM_ARRAY(data) + haveread_n, datatype, readsize_n);
+					if (!direct) castPage2T(page, dest, datatype, readsize_n);
 					haveread_n += readsize_n;
 				}
 				if ( pad > 0 )
@@ -1949,6 +1958,22 @@ class CompressedMRCReader
 		const int ret = image.readData(pipe, -1 /* select_img*/, datatype, 0 /* pad */, true /* dont_seek*/);
 		if (ret == -2)
 			REPORT_ERROR((std::string)"CompressedMRCReader::readFrameInto() failed to read data from the pipe.\n" + \
+			             "Command line for the pipe: " + commandline);
+	}
+
+	// Call before processing a complete movie, on the serial error-handling path.
+	// Partial/header reads deliberately retain early-close semantics instead.
+	void finish()
+	{
+		if (pipe == NULL)
+			REPORT_ERROR("CompressedMRCReader::finish() called without an open pipe.");
+		char buffer[65536];
+		while (fread(buffer, 1, sizeof(buffer), pipe) > 0) {}
+		const bool read_error = ferror(pipe) != 0;
+		const int status = pclose(pipe);
+		pipe = NULL; // Never close the stream twice, including on failure.
+		if (read_error || status != 0)
+			REPORT_ERROR("CompressedMRCReader: decompression failed after reading the movie.\n"
 			             "Command line for the pipe: " + commandline);
 	}
 

@@ -54,6 +54,45 @@ def main():
         broken.snapshot=fail;broken.start();broken.join(timeout=2)
         require(not broken.is_alive() and broken.report()['status']=='INCOMPLETE','thread death became PASS')
         print('PASS sampler death is fail-closed evidence')
+
+        # Bounded task/*/children walk control: ignores unrelated processes,
+        # follows owned children, preserves reparented known child, rejects
+        # recycled PID, and falls back cleanly when task/children is absent.
+        walk_proc=proc/'walk';walk_proc.mkdir()
+        put(walk_proc,10,1,100,50);put(walk_proc,11,10,101,1000)
+        (walk_proc/'10/task/10').mkdir(parents=True)
+        (walk_proc/'10/task/10/children').write_text('11\n')
+        (walk_proc/'11/task/11').mkdir(parents=True)
+        (walk_proc/'11/task/11/children').write_text('')
+        # Unrelated process whose stat is intentionally unreadable/broken to
+        # prove the bounded walk never touches it.
+        (walk_proc/'999').mkdir()
+        (walk_proc/'999/stat').write_text('corrupt-unrelated')
+        ws=OwnedTreeSampler(proc=walk_proc);ws._use_children_walk=True;ws.watch(10)
+        reads=[]
+        orig_stat=ws.stat
+        def spy_stat(pid):
+            reads.append(pid)
+            return orig_stat(pid)
+        ws.stat=spy_stat
+        snap=ws.snapshot()
+        require(snap['rss_sum_kib']==1050 and {p['pid'] for p in snap['processes']}=={10,11},str(snap))
+        require(999 not in reads,'bounded walk scanned unrelated host PID')
+        require(ws._use_children_walk,'bounded walk unexpectedly disabled itself')
+        # Reparented known child stays tracked; recycled PID is rejected
+        put(walk_proc,11,1,101,2000)
+        (walk_proc/'10/task/10/children').write_text('')
+        snap2=ws.snapshot()
+        require(snap2['rss_sum_kib']==2050,str(snap2))
+        put(walk_proc,11,1,999,99999)
+        snap3=ws.snapshot()
+        require(snap3['rss_sum_kib']==50,str(snap3))
+        # Missing task/children on a live process triggers safe full-scan fallback
+        (walk_proc/'10/task/10/children').unlink()
+        (walk_proc/'999/stat').unlink()
+        snap4=ws.snapshot()
+        require(snap4['rss_sum_kib']==50 and not ws._use_children_walk,str(snap4))
+        print('PASS bounded task/children walk skips unrelated PIDs and falls back safely')
     return 0
 
 if __name__=='__main__':raise SystemExit(main())

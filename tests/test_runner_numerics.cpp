@@ -1,3 +1,4 @@
+#include "src/ccf_peak.h"
 #include "src/motioncorr_runner.h"
 #include "src/renderEER.h"
 #include "src/jaz/single_particle/new_ft.h"
@@ -394,6 +395,79 @@ int main(int argc, char **argv)
             std::cout << "PASS float plan cache\n";
             return 0;
         }
+        if (std::string(argv[1]) == "reflected_peak") {
+            float map[32 * 32] = {};
+            const float eps = std::numeric_limits<float>::epsilon();
+            // Signed (-7,-8) and (-7,7) with opposite slopes.
+            auto at = [&](int x, int y) -> float& {
+                return map[((y + 32) % 32) * 32 + (x + 32) % 32];
+            };
+            auto reflected = [&]() {
+                return mc_ccf::reflectedPeak(map, 32, 32, -7, -8, -7, 7, at(-7, 7));
+            };
+            at(-7, -8) = 1 - 2 * eps;
+            at(-7, 7) = 1;
+            at(-6, -8) = at(-8, 7) = 0.9375f;
+            require(reflected(), "missed a reflected pair");
+            at(-8, 7) = 0.5f;
+            require(!reflected(), "unrelated close peaks treated as tied");
+            at(-8, 7) = 0.9375f;
+            at(-7, -8) = 1 - 8 * eps;
+            require(!reflected(), "resolved height difference ignored");
+            std::fill_n(map, 32 * 32, 1.f);
+            at(-7, 7) += eps;
+            require(!reflected(), "flat shoulder mistaken for second maximum");
+            return 0;
+        }
+        if (std::string(argv[1]) == "motion_roundtrip") {
+            require(argc == 3, "motion_roundtrip file.star");
+            ThirdOrderPolynomialModel model, loaded;
+            const int n = ThirdOrderPolynomialModel::NUM_COEFFS_PER_DIM;
+            model.coeffX.resize(n); model.coeffY.resize(n);
+            for (int i = 0; i < n; ++i) {
+                model.coeffX(i) = -0.00122271287007 / (i + 1);
+                model.coeffY(i) = 0.002453291284443 / (i + 1);
+            }
+            model.coeffX(2) = -0.00122271287007;
+            model.coeffY(17) = std::numeric_limits<RFLOAT>::denorm_min();
+            std::ofstream output(argv[2]);
+            model.write(output, "local_motion_model");
+            output.close();
+            require(output.good(), "Could not write motion model");
+            std::ifstream input(argv[2]);
+            loaded.read(input, "local_motion_model");
+            for (int i = 0; i < n; ++i)
+                require(model.coeffX(i) == loaded.coeffX(i) && model.coeffY(i) == loaded.coeffY(i),
+                        "STAR changed coefficient " + std::to_string(i));
+            RFLOAT x, y, u, v;
+            model.getShiftAt(59, -0.375, 0.25, x, y);
+            loaded.getShiftAt(59, -0.375, 0.25, u, v);
+            require(x == u && y == v, "late-frame shift changed on reload");
+            return 0;
+        }
+        if (std::string(argv[1]) == "effective_eer_gain") {
+            require(argc == 7, "effective_eer_gain movie gain rot flip upsampling");
+            MotioncorrRunner runner;
+            runner.fn_out = "./";
+            runner.do_own = true;
+            runner.fn_micrographs.push_back(argv[2]);
+            runner.fn_ori_micrographs = runner.fn_micrographs;
+            runner.fn_gain_reference = argv[3];
+            runner.gain_rotation = textToInteger(argv[4]);
+            runner.gain_flip = textToInteger(argv[5]);
+            runner.eer_upsampling = textToInteger(argv[6]);
+            runner.prepareGainReference(true);
+            EERRenderer renderer;
+            renderer.read(argv[2], runner.eer_upsampling);
+            const auto &gain = runner.gainReferenceFor(true, renderer, renderer.getWidth(), renderer.getHeight());
+            std::ofstream output("effective.bin", std::ios::binary);
+            output.write(reinterpret_cast<const char *>(MULTIDIM_ARRAY(gain)),
+                         MULTIDIM_SIZE(gain) * sizeof(float));
+            output.close();
+            require(output.good(), "Could not dump effective gain");
+            std::cout << runner.fn_gain_reference << std::endl;
+            return 0;
+        }
         if (std::string(argv[1]) == "render_eer") {
             // Render EER groups exactly as MotioncorrRunner does (frames g*G+1 .. (g+1)*G,
             // trailing fractions dropped) and dump the non-zero counts sparsely: one
@@ -479,7 +553,8 @@ int main(int argc, char **argv)
             return 0;
         }
 
-        if (std::string(argv[1]) == "render_eer_groups") {
+        if (std::string(argv[1]) == "render_eer_groups" ||
+            std::string(argv[1]) == "render_eer_groups_u16") {
             // Render every group of an EER movie the way the runner does: one
             // renderFrames call per group from an OpenMP team, errors captured per
             // group and rethrown on the serial path (#221). Writes, per group, the
@@ -495,36 +570,47 @@ int main(int argc, char **argv)
             EERRenderer renderer;
             renderer.read(argv[2], upsampling);
             const int groups = renderer.getNFrames() / grouping;
-            std::vector<MultidimArray<float> > images(groups);
-            std::vector<std::exception_ptr> errors(groups);
-            #pragma omp parallel for num_threads(threads)
-            for (int g = 0; g < groups; g++) {
-                try {
-                    renderer.renderFrames(g * grouping + 1, (g + 1) * grouping, images[g]);
-                } catch (...) {
-                    errors[g] = std::current_exception();
+            auto render = [&](auto sample) {
+                std::vector<MultidimArray<decltype(sample)> > images(groups);
+                std::vector<std::exception_ptr> errors(groups);
+                #pragma omp parallel for num_threads(threads)
+                for (int g = 0; g < groups; g++) {
+                    try {
+                        // Reused frame storage must be cleared on both native and replay paths.
+                        images[g].reshape(renderer.getHeight(), renderer.getWidth());
+                        std::fill_n(images[g].data, images[g].nzyxdim, sample + 1);
+                        bool native = false;
+                        renderer.renderFrames(g * grouping + 1, (g + 1) * grouping, images[g], &native);
+                        if (native) std::cout << "native EER group\n";
+                    } catch (...) {
+                        errors[g] = std::current_exception();
+                    }
                 }
-            }
-            for (int g = 0; g < groups; g++)
-                if (errors[g]) std::rethrow_exception(errors[g]);
-            std::ofstream out(argv[3], std::ios::binary);
-            require(out.good(), "Cannot open render output");
-            const int64_t head[3] = {renderer.getWidth(), renderer.getHeight(), groups};
-            out.write(reinterpret_cast<const char*>(head), sizeof(head));
-            for (int g = 0; g < groups; g++) {
-                std::vector<std::pair<int64_t, float> > nonzero;
-                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(images[g])
-                    if (DIRECT_MULTIDIM_ELEM(images[g], n) != 0)
-                        nonzero.emplace_back((int64_t)n, DIRECT_MULTIDIM_ELEM(images[g], n));
-                const int64_t count = nonzero.size();
-                out.write(reinterpret_cast<const char*>(&count), sizeof(count));
-                for (const auto &p : nonzero) {
-                    out.write(reinterpret_cast<const char*>(&p.first), sizeof(p.first));
-                    out.write(reinterpret_cast<const char*>(&p.second), sizeof(p.second));
+                for (int g = 0; g < groups; g++)
+                    if (errors[g]) std::rethrow_exception(errors[g]);
+                std::ofstream out(argv[3], std::ios::binary);
+                require(out.good(), "Cannot open render output");
+                const int64_t head[3] = {renderer.getWidth(), renderer.getHeight(), groups};
+                out.write(reinterpret_cast<const char*>(head), sizeof(head));
+                for (int g = 0; g < groups; g++) {
+                    std::vector<std::pair<int64_t, float> > nonzero;
+                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(images[g])
+                        if (DIRECT_MULTIDIM_ELEM(images[g], n) != 0)
+                            nonzero.emplace_back((int64_t)n, DIRECT_MULTIDIM_ELEM(images[g], n));
+                    const int64_t count = nonzero.size();
+                    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+                    for (const auto &p : nonzero) {
+                        out.write(reinterpret_cast<const char*>(&p.first), sizeof(p.first));
+                        out.write(reinterpret_cast<const char*>(&p.second), sizeof(p.second));
+                    }
                 }
-            }
-            out.close(); // flush before judging success: ~ofstream would swallow it
-            require(out.good(), "Failed writing render output");
+                out.close(); // flush before judging success: ~ofstream would swallow it
+                require(out.good(), "Failed writing render output");
+            };
+            if (std::string(argv[1]) == "render_eer_groups_u16")
+                render(static_cast<unsigned short>(0));
+            else
+                render(0.0f);
             return 0;
         }
         if (std::string(argv[1]) == "integer_to_string") {

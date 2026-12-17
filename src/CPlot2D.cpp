@@ -25,7 +25,58 @@
 #include <iomanip>
 #include <filesystem>
 
+#ifdef __APPLE__
+#include <cerrno>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <crt_externs.h>
+#endif
+
 #include "CPlot2D.h"
+
+#ifdef __APPLE__
+// macOS serialises concurrent system() calls. Let the existing report
+// threads wait independently for their own Ghostscript processes.
+namespace
+{
+bool runGhostscript(std::vector<std::string> args)
+{
+	std::vector<char *> argv;
+	argv.reserve(args.size() + 2);
+	char gs_name[] = "gs";
+	argv.push_back(gs_name);
+	for (auto &arg : args)
+		argv.push_back(arg.data());
+	argv.push_back(nullptr);
+
+	posix_spawn_file_actions_t actions;
+	if (posix_spawn_file_actions_init(&actions) != 0)
+		return false;
+	if (posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0)
+	{
+		posix_spawn_file_actions_destroy(&actions);
+		return false;
+	}
+
+	pid_t pid = -1;
+	const int spawn_rc = posix_spawnp(&pid, "gs", &actions, nullptr, argv.data(), *_NSGetEnviron());
+	posix_spawn_file_actions_destroy(&actions);
+	if (spawn_rc != 0)
+		return false;
+
+	int status = 0;
+	pid_t wait_rc;
+	do
+	{
+		wait_rc = waitpid(pid, &status, 0);
+	} while (wait_rc < 0 && errno == EINTR);
+
+	return wait_rc == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+}
+#endif
 
 void removeRegularFileIfPresent(const FileName &fn)
 {
@@ -75,7 +126,13 @@ void joinMultipleEPSIntoSinglePDF(FileName fn_pdf, std::vector<FileName> fn_eps,
     {
 		command += " > /dev/null";
 
+#ifdef __APPLE__
+		if (!runGhostscript({"-sDEVICE=pdfwrite", "-dNOPAUSE", "-dBATCH", "-dSAFER",
+		                     "-dDEVICEWIDTHPOINTS=800", "-dDEVICEHEIGHTPOINTS=800",
+		                     "-sOutputFile=" + std::string(fn_pdf), "@" + std::string(fn_list)}))
+#else
 		if (system(command.c_str()))
+#endif
 		{
 			std::cerr << " ERROR in executing: " << command << "\n";
 			have_error_in_gs = true;

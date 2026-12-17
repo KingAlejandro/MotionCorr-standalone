@@ -1,6 +1,8 @@
+#include "src/acc/cuda/cuda_hermitian.cuh"
 #ifdef _CUDA_ENABLED
 
 #include "src/acc/cuda/cuda_alignpatch.h"
+#include "src/ccf_peak.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/error.h"
 #include "src/acc/cuda/cuda_scoped_resources.h"
@@ -163,6 +165,12 @@ __global__ void computeCCFKernel(
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     int iframe = blockIdx.z;
     if (x < ccf_nfx && y < ccf_nfy && iframe < n_frames) {
+        // Same scratch-only DC removal as the CPU, for every global or local
+        // frame. Both CUDA entry points use this kernel (#262).
+        if (x == 0 && y == 0) {
+            d_Fccs[(size_t)iframe * ccf_nfy * ccf_nfx] = make_float2(0.f, 0.f);
+            return;
+        }
         int ly = (y > ccf_nfy_half) ? (y - ccf_nfy + nfy) : y;
         float2 fref = d_Fref[y * ccf_nfx + x];
         float2 fframe = d_Fframes[iframe * ((size_t)nfy * nfx) + ly * nfx + x];
@@ -197,46 +205,55 @@ __global__ void findPeakAndInterpolateKernel(
     int total_pts = range_len * range_len;
 
     float local_max = -1e30f;
-    int local_posx = 0;
-    int local_posy = 0;
-
+    int local_idx = search_range * range_len + search_range;
+    const float *map = d_Iccs + frame_offset;
     for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
         int sy = idx / range_len - search_range;
         int sx = idx % range_len - search_range;
-        int iy = (sy < 0) ? ccf_ny + sy : sy;
-        int ix = (sx < 0) ? ccf_nx + sx : sx;
-        float val = d_Iccs[frame_offset + iy * ccf_nx + ix];
+        float val = mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
         if (val > local_max) {
             local_max = val;
-            local_posx = sx;
-            local_posy = sy;
+            local_idx = idx;
         }
     }
 
     __shared__ float s_max[256];
-    __shared__ int s_posx[256];
-    __shared__ int s_posy[256];
-
+    __shared__ int s_idx[256];
+    __shared__ int first;
     s_max[threadIdx.x] = local_max;
-    s_posx[threadIdx.x] = local_posx;
-    s_posy[threadIdx.x] = local_posy;
+    s_idx[threadIdx.x] = local_idx;
     __syncthreads();
 
+    // An exact tie belongs to the first signed raster index, not the first lane.
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
-            if (s_max[threadIdx.x + stride] > s_max[threadIdx.x]) {
-                s_max[threadIdx.x] = s_max[threadIdx.x + stride];
-                s_posx[threadIdx.x] = s_posx[threadIdx.x + stride];
-                s_posy[threadIdx.x] = s_posy[threadIdx.x + stride];
+            int other = threadIdx.x + stride;
+            if (s_max[other] > s_max[threadIdx.x] ||
+                (s_max[other] == s_max[threadIdx.x] && s_idx[other] < s_idx[threadIdx.x])) {
+                s_max[threadIdx.x] = s_max[other];
+                s_idx[threadIdx.x] = s_idx[other];
             }
         }
         __syncthreads();
     }
 
+    const int winner = s_idx[0];
+    const int mx = winner % range_len - search_range, my = winner / range_len - search_range;
+    if (threadIdx.x == 0) first = winner;
+    __syncthreads();
+    for (int i = threadIdx.x; i < winner; i += blockDim.x) {
+        int x = i % range_len - search_range, y = i / range_len - search_range;
+        if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, mx, my, s_max[0])) {
+            atomicMin(&first, i);
+            break;
+        }
+    }
+    __syncthreads();
+
     if (threadIdx.x == 0) {
-        float maxval = s_max[0];
-        int posx = s_posx[0];
-        int posy = s_posy[0];
+        int posx = first % range_len - search_range;
+        int posy = first / range_len - search_range;
+        const double maxval = first == winner ? s_max[0] : mc_ccf::sample(map, ccf_nx, ccf_ny, posx, posy);
 
         int ipx_n = posx - 1; if (ipx_n < 0) ipx_n = ccf_nx + ipx_n;
         int ipx   = posx;     if (ipx < 0)   ipx   = ccf_nx + ipx;
@@ -245,16 +262,18 @@ __global__ void findPeakAndInterpolateKernel(
         int ipy   = posy;     if (ipy < 0)   ipy   = ccf_ny + ipy;
         int ipy_p = posy + 1; if (ipy_p < 0) ipy_p = ccf_ny + ipy_p;
 
+        // Promote before arithmetic: the float CCF can carry a large DC pedestal.
+        // Keep the existing guard threshold; only its curvature evaluation changes.
         const float EPS = 1e-15f;
-        float vp_x = d_Iccs[frame_offset + ipy * ccf_nx + ipx_p];
-        float vn_x = d_Iccs[frame_offset + ipy * ccf_nx + ipx_n];
-        float denom_x = vp_x + vn_x - 2.0f * maxval;
-        float cur_x = (fabsf(denom_x) > EPS) ? (posx - 0.5f * (vp_x - vn_x) / denom_x) : posx;
+        double vp_x = d_Iccs[frame_offset + ipy * ccf_nx + ipx_p];
+        double vn_x = d_Iccs[frame_offset + ipy * ccf_nx + ipx_n];
+        double denom_x = vp_x + vn_x - 2.0 * maxval;
+        double cur_x = (fabs(denom_x) > EPS) ? (posx - 0.5 * (vp_x - vn_x) / denom_x) : posx;
 
-        float vp_y = d_Iccs[frame_offset + ipy_p * ccf_nx + ipx];
-        float vn_y = d_Iccs[frame_offset + ipy_n * ccf_nx + ipx];
-        float denom_y = vp_y + vn_y - 2.0f * maxval;
-        float cur_y = (fabsf(denom_y) > EPS) ? (posy - 0.5f * (vp_y - vn_y) / denom_y) : posy;
+        double vp_y = d_Iccs[frame_offset + ipy_p * ccf_nx + ipx];
+        double vn_y = d_Iccs[frame_offset + ipy_n * ccf_nx + ipx];
+        double denom_y = vp_y + vn_y - 2.0 * maxval;
+        double cur_y = (fabs(denom_y) > EPS) ? (posy - 0.5 * (vp_y - vn_y) / denom_y) : posy;
 
         d_cur_xshifts[iframe] = cur_x * ccf_scale_x;
         d_cur_yshifts[iframe] = cur_y * ccf_scale_y;
@@ -622,6 +641,7 @@ bool cudaAlignPatchDeviceWithWorkspace(
 
         // 3. Batched cuFFT C2R
         if (timed) ALIGN_CUDA(cudaEventRecord(ev_start_cufft));
+        ALIGN_LAUNCH(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_frames));
         ALIGN_CUFFT(cufftExecC2R(plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs));
         if (timed) {
             ALIGN_CUDA(cudaEventRecord(ev_stop_cufft));
@@ -985,6 +1005,7 @@ void cudaAlignPatchBatchDevice(
             ALIGN_LAUNCH(cudaGetLastError());
             computeCCFKernel<<<gridCCF, blockCCF>>>(d_Fframes, d_Fref, w.d_weight, d_Fccs, ccf_nfx, ccf_nfy, ccf_nfy_half, ccf_nfx, ccf_nfy, n_frames);
             ALIGN_LAUNCH(cudaGetLastError());
+            ALIGN_LAUNCH(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_frames));
             ALIGN_CUFFT(cufftExecC2R(w.plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs));
             findPeakAndInterpolateKernel<<<n_frames, 256>>>(
                 d_Iccs, d_cur_x + p * n, d_cur_y + p * n,

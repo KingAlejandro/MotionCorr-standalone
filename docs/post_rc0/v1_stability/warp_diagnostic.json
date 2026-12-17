@@ -1,0 +1,104 @@
+[
+ {
+  "movie": "e10216-08",
+  "grid": 3,
+  "arm": "native",
+  "cpu_reproduced": true,
+  "cuda_star_model_reproduced": true,
+  "field_sha256": "f1e7287aa52f54cd43a7069e50179304188a7f855e1ee0478e0b645aa5e387e3",
+  "backend": "FAIL",
+  "field_A": 6.385871389072165e-06,
+  "image": 0.00032584056522091205,
+  "max_error": 19.809326171875,
+  "pixels_over_5": 3,
+  "peak_yx": [
+   2222,
+   4091
+  ]
+ },
+ {
+  "movie": "e10216-08",
+  "grid": 3,
+  "arm": "fixed",
+  "cpu_reproduced": true,
+  "cuda_star_model_reproduced": true,
+  "field_sha256": "f1e7287aa52f54cd43a7069e50179304188a7f855e1ee0478e0b645aa5e387e3",
+  "backend": "PASS",
+  "field_A": 0.0,
+  "image": 6.883736885627287e-05,
+  "max_error": 0.012969970703125,
+  "pixels_over_5": 0,
+  "peak_yx": [
+   4089,
+   3011
+  ]
+ },
+ {
+  "movie": "e10216-08",
+  "grid": 5,
+  "arm": "native",
+  "cpu_reproduced": true,
+  "cuda_star_model_reproduced": true,
+  "field_sha256": "30b3cda7fb5509d477f96c05ed2528edd5d689df6a074f156b6e57b0f42af0a7",
+  "backend": "FAIL",
+  "field_A": 1.611603887052773e-05,
+  "image": 0.00023824953839024827,
+  "max_error": 8.194610595703125,
+  "pixels_over_5": 4,
+  "peak_yx": [
+   13,
+   47
+  ]
+ },
+ {
+  "movie": "e10216-08",
+  "grid": 5,
+  "arm": "fixed",
+  "cpu_reproduced": true,
+  "cuda_star_model_reproduced": true,
+  "field_sha256": "30b3cda7fb5509d477f96c05ed2528edd5d689df6a074f156b6e57b0f42af0a7",
+  "backend": "PASS",
+  "field_A": 0.0,
+  "image": 6.921740949404026e-05,
+  "max_error": 0.0118865966796875,
+  "pixels_over_5": 0,
+  "peak_yx": [
+   2774,
+   2964
+  ]
+ },
+ {
+  "movie": "e12963-05",
+  "grid": 5,
+  "arm": "native",
+  "cpu_reproduced": true,
+  "cuda_star_model_reproduced": true,
+  "field_sha256": "64307a9ec9dd5a6ab3ecf538924f73cb8ec741a266692b34e1043fc66c37d755",
+  "backend": "PASS",
+  "field_A": 0.0003182075852809671,
+  "image": 0.001333635274046329,
+  "max_error": 1.64436674118042,
+  "pixels_over_5": 0,
+  "peak_yx": [
+   3423,
+   4088
+  ]
+ },
+ {
+  "movie": "e12963-05",
+  "grid": 5,
+  "arm": "fixed",
+  "cpu_reproduced": true,
+  "cuda_star_model_reproduced": true,
+  "field_sha256": "64307a9ec9dd5a6ab3ecf538924f73cb8ec741a266692b34e1043fc66c37d755",
+  "backend": "PASS",
+  "field_A": 0.0,
+  "image": 0.00025171452197291584,
+  "max_error": 0.006053924560546875,
+  "pixels_over_5": 0,
+  "peak_yx": [
+   3464,
+   915
+  ]
+ }
+]

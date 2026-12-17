@@ -1,5 +1,5 @@
 // Test-only linker interposition at the production runner's alignment boundary.
-// Inject one completed-but-nonconverged resident estimate; the actual host retry
+// Inject one completed-but-nonconverged resident estimate; the actual retry
 // must enter with zero shifts, run native alignment and converge. No src/ switch.
 // Covers the per-patch entry points (MOTIONCORR_PATCH_BATCH=0) and the batched one.
 #include "src/acc/cuda/cuda_alignpatch.h"
@@ -37,6 +37,22 @@ void wrapBatch(BatchedPatchAlignmentWorkspace&, int, int, int, int, RFLOAT,
                std::vector<RFLOAT>*, std::vector<RFLOAT>*, int, RFLOAT, int,
                PatchBatchLog*) asm("__wrap_" BATCH_SYMBOL);
 namespace { bool pending = false, injected = false; }
+static bool checkRetry(const std::vector<RFLOAT>& x, const std::vector<RFLOAT>& y) {
+    const bool check = pending;
+    if (check) {
+        for (size_t i = 0; i < x.size(); ++i)
+            if (x[i] != 0 || y[i] != 0) REPORT_ERROR("retry-caller: stale first-attempt shift");
+        pending = false;
+        std::fprintf(stderr, "[retry-caller] actual runner reset both vectors\n");
+    }
+    return check;
+}
+static void finishRetry(bool check, bool ok) {
+    if (check) {
+        if (!ok) REPORT_ERROR("retry-caller: second native attempt did not converge");
+        std::fprintf(stderr, "[retry-caller] second native alignment succeeded\n");
+    }
+}
 // The batched path is the default: mark its first patch as a completed but
 // nonconverged estimate, which the runner must retry exactly as above.
 void wrapBatch(BatchedPatchAlignmentWorkspace& workspace, int n_patches, int n, int nx,
@@ -59,7 +75,11 @@ bool wrapDevice(cufftComplex* f, int n, int nx, int ny, RFLOAT b,
         std::fprintf(stderr, "[retry-caller] injected nonconvergence with nonzero shifts\n");
         return false;
     }
-    return realDevice(f, n, nx, ny, b, x, y, iter, down, dev, log, global);
+    const bool check = !global && checkRetry(x, y);
+    if (check) std::fprintf(stderr, "[retry-caller] resident retry groups=%d\n", n);
+    const bool ok = realDevice(f, n, nx, ny, b, x, y, iter, down, dev, log, global);
+    finishRetry(check, ok);
+    return ok;
 }
 bool wrapWorkspace(PatchAlignmentWorkspace& workspace, cufftComplex* f, int n,
                    int nx, int ny, RFLOAT b, std::vector<RFLOAT>& x,
@@ -76,17 +96,8 @@ bool wrapWorkspace(PatchAlignmentWorkspace& workspace, cufftComplex* f, int n,
 bool wrapHost(std::vector<MultidimArray<fComplex>>& f, int nx, int ny, RFLOAT b,
               std::vector<RFLOAT>& x, std::vector<RFLOAT>& y, int iter,
               RFLOAT down, int dev, std::ostream& log, bool global) {
-    const bool check = pending;
-    if (check) {
-        for (size_t i = 0; i < x.size(); ++i)
-            if (x[i] != 0 || y[i] != 0) REPORT_ERROR("retry-caller: stale first-attempt shift");
-        pending = false;
-        std::fprintf(stderr, "[retry-caller] actual runner reset both vectors\n");
-    }
+    const bool check = checkRetry(x, y);
     const bool ok = realHost(f, nx, ny, b, x, y, iter, down, dev, log, global);
-    if (check) {
-        if (!ok) REPORT_ERROR("retry-caller: second native attempt did not converge");
-        std::fprintf(stderr, "[retry-caller] second native alignment succeeded\n");
-    }
+    finishRetry(check, ok);
     return ok;
 }

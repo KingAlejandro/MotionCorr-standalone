@@ -59,15 +59,12 @@ namespace {
 std::set<void*> g_owned;
 size_t g_stale = 0;
 // MC_RESIDENT_RETRY_COUNT: witnesses for the resident retry preparation (#197).
-// One downloadPatchSpectra invocation is recognised at its own cudaFree of the spectra
-// buffer, which the nested preparePatchInVram frees do not match. It counts as
-// successful only if every device-to-host spectrum copy it issued returned success;
-// g_resident_spectra_copied is the number of such copies.
+// The successful default-stream fence witnesses a complete preparation.
+// Count any unnecessary spectrum downloads separately.
 bool g_count_resident_retry = false;
 long g_resident_retry_preps = 0;
 long g_resident_retry_failed = 0;
 long g_resident_spectra_copied = 0;
-bool g_resident_copy_failed = false;
 void report_owned() {
     std::fprintf(stderr, "[faultinject] remaining-owned=%zu stale-releases=%zu\n", g_owned.size(), g_stale);
     if (g_count_resident_retry)
@@ -172,7 +169,14 @@ extern "C" cudaError_t __wrap_cudaMemGetInfo(size_t *free, size_t *total) {
 extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
 extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t s) {
     init_once();
-    const cudaError_t result = __real_cudaStreamSynchronize(s);
+    cudaError_t result = __real_cudaStreamSynchronize(s);
+    if (g_count_resident_retry && !s && called_from("prepareRetrySpectra") &&
+        !called_from("preparePatchInVram")) {
+        if (result == cudaSuccess && !g_preprocess_injected &&
+            (preprocess_mode("retry-sync-recoverable") || preprocess_mode("retry-sync-fatal")))
+            result = inject_preprocess(preprocess_mode("retry-sync-fatal"), "retry sync");
+        ++(result == cudaSuccess ? g_resident_retry_preps : g_resident_retry_failed);
+    }
     // The ingest scratch scope synchronises and destroys its stream in a
     // destructor, i.e. AFTER ingestCompressedTiffStrips has already chosen
     // true. Failing here is the only way to reach the case where the decode
@@ -247,16 +251,16 @@ extern "C" cudaError_t __wrap_cudaMalloc(void **ptr, size_t size) {
         if (!g_preprocess_injected && preprocess_mode("patch-prep-recoverable") &&
             called_from("preparePatchInVram"))
             return inject_preprocess(false, "preparePatchInVram");
-        // The resident retry (#197) builds its input in downloadPatchSpectra, which
+        // The resident retry (#197) builds its input in prepareRetrySpectra, which
         // is reached only after a completed, non-converged resident attempt. Failing
         // its first allocation exercises the runner's classification of that step.
         if (!g_preprocess_injected &&
             (preprocess_mode("resident-retry-recoverable") ||
              preprocess_mode("resident-retry-fatal")) &&
-            called_from("downloadPatchSpectra")) {
+            called_from("prepareRetrySpectra")) {
             if (ptr) *ptr = nullptr;
             return inject_preprocess(preprocess_mode("resident-retry-fatal"),
-                                     "downloadPatchSpectra");
+                                     "prepareRetrySpectra");
         }
         if (sparse || initialize) {
             if (ptr) *ptr = nullptr;
@@ -313,9 +317,8 @@ extern "C" cudaError_t __wrap_cudaMemcpy(void *dst, const void *src, size_t coun
     }
     const cudaError_t result = __real_cudaMemcpy(dst, src, count, kind);
     if (g_count_resident_retry && kind == cudaMemcpyDeviceToHost &&
-        called_from("downloadPatchSpectra") && !called_from("preparePatchInVram")) {
-        if (result == cudaSuccess) ++g_resident_spectra_copied;
-        else g_resident_copy_failed = true;
+        called_from("prepareRetrySpectra") && !called_from("preparePatchInVram")) {
+        ++g_resident_spectra_copied;
     }
     if (stage_upload && result == cudaSuccess) {
         g_u16_stage_upload_seen = true;
@@ -326,11 +329,6 @@ extern "C" cudaError_t __wrap_cudaMemcpy(void *dst, const void *src, size_t coun
 
 extern "C" cudaError_t __wrap_cudaFree(void *ptr) {
     init_once();
-    if (ptr && g_count_resident_retry && called_from("downloadPatchSpectra") &&
-        !called_from("preparePatchInVram")) {
-        ++(g_resident_copy_failed ? g_resident_retry_failed : g_resident_retry_preps);
-        g_resident_copy_failed = false;
-    }
     if (ptr && !g_owned.count(ptr)) ++g_stale;
     const bool stage_free = ptr && ptr == g_u16_stage_ptr;
     if (stage_free) std::fprintf(stderr, "[u16fault] stage-free-request ptr=%p\n", ptr);

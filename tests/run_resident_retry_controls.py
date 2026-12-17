@@ -4,8 +4,8 @@
 Drives the real runner linked with two test-only shims: cuda_retry_caller_shim.cpp
 reports the first patch as a completed, non-converged resident attempt, and
 cuda_fault_inject_shim.cpp (MC_PREPROCESS_FAULT=resident-retry-*) fails the first
-cudaMalloc inside CudaMovieSession::downloadPatchSpectra, which builds the retry input.
-No GPU is poisoned; the fault is an injected error code at that allocation.
+cudaMalloc or the final stream synchronisation in CudaMovieSession::prepareRetrySpectra.
+The shim injects a return code without poisoning the GPU.
 
   healthy      resident retry preparation runs and succeeds; reference products
   recoverable  WARNING, the movie is re-read from the device, products identical
@@ -208,12 +208,12 @@ def run_controls(binary, work):
         return out, r.returncode, text, tuple(int(v) for v in witness[0])
 
     healthy, rc, text, (prepared, failed, copied) = run("healthy", "none")
-    # Positive witness, checked first so that a silent failure of the preparation is named
-    # as such: a downloadPatchSpectra invocation finished with every one of its NFRAMES
-    # spectrum copies (one group per frame) returning success.
-    require((prepared, failed, copied) == (1, 0, NFRAMES),
-            f"healthy: resident retry preparation did not succeed once (prepared={prepared} "
-            f"failed={failed} spectra copied={copied}, expected 1, 0, {NFRAMES}; exit {rc})")
+    # One successful preparation fence, no host spectrum copies, and the
+    # native retry actually consumes the full group count.
+    require((prepared, failed, copied) == (1, 0, 0),
+            f"healthy: resident retry preparations={prepared}, failed={failed}, copies={copied}")
+    require(f"[retry-caller] resident retry groups={NFRAMES}" in text,
+            "healthy: missing full device retry")
     require(rc == 0, f"healthy run failed:\n{text[-2000:]}")
     require("second native alignment succeeded" in text, "healthy run did not converge on the retry")
     require("WARNING:" not in text and "[preprocessfault]" not in text and "CUDA Error in" not in text,
@@ -224,29 +224,33 @@ def run_controls(binary, work):
     print("PASS healthy: resident retry preparation succeeded, retry converged, comparison rejects "
           "header, pixel and STAR differences")
 
-    out, rc, text, (prepared, failed, copied) = run("recoverable", "resident-retry-recoverable")
-    require("injected cudaErrorMemoryAllocation at downloadPatchSpectra; pending slot cleared" in text,
-            "recoverable: injection did not reach downloadPatchSpectra")
-    require(rc == 0, f"recoverable: movie was lost:\n{text[-2000:]}")
-    require("WARNING: resident retry preparation did not complete for patch" in text and
-            "retrying from the downloaded frames" in text, "recoverable: missing runner WARNING")
-    require("Refusing to retry" not in text, "recoverable: classified as fatal")
-    require((prepared, failed, copied) == (0, 0, 0),
-            f"recoverable: a resident retry preparation ran past the fault ({prepared}, {failed}, {copied})")
-    require(products(out) == products(healthy), f"recoverable inventory: {products(out)}")
-    found = differences(healthy, out)
-    require(not found, f"recoverable: products differ from the resident-retry products: {found}")
-    print("PASS recoverable: WARNING, download path taken, MRC header and pixels and STAR identical")
+    for prefix, boundary, failed_fences in (("resident-retry", "prepareRetrySpectra", 0),
+                                             ("retry-sync", "retry sync", 1)):
+        out, rc, text, (prepared, failed, copied) = run(prefix + "-recoverable", prefix + "-recoverable")
+        require(f"injected cudaErrorMemoryAllocation at {boundary}; pending slot cleared" in text,
+                "recoverable: injection did not reach the requested boundary")
+        require(rc == 0, f"recoverable: movie was lost:\n{text[-2000:]}")
+        require("WARNING: resident retry preparation did not complete for patch" in text and
+                "retrying from the downloaded frames" in text, "recoverable: missing runner WARNING")
+        require("Refusing to retry" not in text, "recoverable: classified as fatal")
+        require((prepared, failed, copied) == (0, failed_fences, 0),
+                f"recoverable: a resident retry preparation ran past the fault ({prepared}, {failed}, {copied})")
+        require("[retry-caller] resident retry groups=" not in text and
+                "second native alignment succeeded" in text, "recoverable: missing host retry")
+        require(products(out) == products(healthy), f"recoverable inventory: {products(out)}")
+        found = differences(healthy, out)
+        require(not found, f"recoverable: products differ from the resident-retry products: {found}")
+        print("PASS recoverable: WARNING, download path taken, MRC header and pixels and STAR identical")
 
-    out, rc, text, _ = run("fatal", "resident-retry-fatal")
-    require("injected cudaErrorIllegalAddress at downloadPatchSpectra; pending slot cleared" in text,
-            "fatal: injection did not reach downloadPatchSpectra")
-    require(rc != 0, "fatal: a poisoned context was reported as success")
-    require("Refusing to retry alignment on a poisoned context" in text, "fatal: refusal missing")
-    require(not products(out), f"fatal: failed movie published {products(out)}")
-    require("[preprocessfault] later cudaMalloc" not in text,
-            "fatal: CUDA allocation redispatch occurred after the fatal operation")
-    print("PASS fatal: refused, non-zero exit, no products")
+        out, rc, text, _ = run(prefix + "-fatal", prefix + "-fatal")
+        require(f"injected cudaErrorIllegalAddress at {boundary}; pending slot cleared" in text,
+                "fatal: injection did not reach the requested boundary")
+        require(rc != 0, "fatal: a poisoned context was reported as success")
+        require("Refusing to retry alignment on a poisoned context" in text, "fatal: refusal missing")
+        require(not products(out), f"fatal: failed movie published {products(out)}")
+        require("[preprocessfault] later cudaMalloc" not in text,
+                "fatal: CUDA allocation redispatch occurred after the fatal operation")
+        print("PASS fatal: refused, non-zero exit, no products")
     print("RESIDENT_RETRY_PASS")
     return 0
 

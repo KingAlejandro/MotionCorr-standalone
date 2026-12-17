@@ -1015,7 +1015,7 @@ if(BUILD_TESTING AND CUDA)
             # and some not is the state that used to deadlock the OpenMP team.
             "LINKER:--wrap=cudaStreamSynchronize" "LINKER:--wrap=TIFFOpen")
         # Resident retry preparation (#197): the retry-caller shim forces a completed
-        # non-converged attempt, and the fault shim fails downloadPatchSpectra, the step
+        # non-converged attempt, and the fault shim fails prepareRetrySpectra, the step
         # that builds the retry input. Both shims are test-only; src/ has no switch.
         add_executable(motioncorr_resident_retry_fault
             src/apps/run_motioncorr.cpp tests/cuda_retry_caller_shim.cpp tests/cuda_fault_inject_shim.cpp)

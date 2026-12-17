@@ -242,6 +242,8 @@ class Lifecycle(unittest.TestCase):
 
 
 class FailureAttribution(unittest.TestCase):
+    # These immutable control logs predate the device-resident retry.
+    site = "downloadPatchSpectra"
     evidence = Path(__file__).resolve().parents[1] / "docs/issue213/evidence"
 
     def test_retained_native_failure_records(self):
@@ -250,7 +252,7 @@ class FailureAttribution(unittest.TestCase):
                 for arm, count in (("single", 1), ("multi", 3)):
                     with self.subTest(backend=backend, arm=arm):
                         console = (self.evidence / f"control-{backend}-final/{arm}.txt").read_text()
-                        driver.fault_verdict(1, console, Path(tmp), count)
+                        driver.fault_verdict(1, console, Path(tmp), count, site=self.site)
 
     def test_corrupt_final_records_rejected_despite_startup_names(self):
         console = (self.evidence / "control-cuda-final/multi.txt").read_text()
@@ -274,10 +276,10 @@ class FailureAttribution(unittest.TestCase):
                     # The unmodified startup still contains every expected name.
                     self.assertTrue(all(f"  * {name}" in bad for name in names.split()))
                     with self.assertRaisesRegex(RuntimeError, "final.*failure record"):
-                        driver.fault_verdict(1, bad, Path(tmp), 3)
+                        driver.fault_verdict(1, bad, Path(tmp), 3, site=self.site)
             # A valid first copy must not hide a corrupt repeated error record.
             with self.assertRaisesRegex(RuntimeError, "final.*failure record"):
-                driver.fault_verdict(1, console.replace(record, corrupt[1], 1), Path(tmp), 3)
+                driver.fault_verdict(1, console.replace(record, corrupt[1], 1), Path(tmp), 3, site=self.site)
 
 
 if __name__ == "__main__":

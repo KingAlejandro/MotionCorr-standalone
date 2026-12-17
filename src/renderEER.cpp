@@ -479,7 +479,10 @@ long long renderNativeCounts(const unsigned char *buf,
 
 	long long count = 0;
 	constexpr unsigned band = 128 * 1024 / sizeof(T);
+	if (pixels % band != 0) return -1;
 	for (unsigned end = band; end <= pixels; end += band) {
+		// Clear each band just before accumulation while it fits in cache.
+		memset(out + (end - band), 0, band * sizeof(T));
 		for (Fraction &f : group) {
 			unsigned pixel = f.pixel;
 			size_t bit = f.bit;
@@ -555,24 +558,25 @@ long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArra
 
 	std::vector<unsigned int> positions;
 	std::vector<unsigned char> symbols;
-	image.initZeros(getHeight(), getWidth());
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 	if constexpr (std::is_same_v<T, unsigned short> || std::is_same_v<T, float>) {
 		if (width == EER_4K && eer_upsampling == 1 && rle_bits == 7 && subpixel_bits == 4 &&
 		    (preread_start <= 0 || frame_start >= preread_start) &&
 		    (preread_end <= 0 || frame_end <= preread_end)) {
+			image.reshape(getHeight(), getWidth());
 			const long long count = renderNativeCounts(buf, frame_starts, frame_sizes,
 			                                          frame_start, frame_end, total_pixels, image.data);
 			if (count >= 0) {
 				if (used_native) *used_native = true;
 				return count;
 			}
-			image.initZeros(); // Discard the speculative counts before replay.
 		}
 	}
 #endif
 
+	// Also discard any speculative counts before replay.
+	image.initZeros(getHeight(), getWidth());
 	for (int iframe = frame_start; iframe <= frame_end; iframe++)
 	{
 		RCTIC(TIMING_UNPACK_RLE);

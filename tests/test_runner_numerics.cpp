@@ -576,6 +576,9 @@ int main(int argc, char **argv)
                 #pragma omp parallel for num_threads(threads)
                 for (int g = 0; g < groups; g++) {
                     try {
+                        // Reused frame storage must be cleared on both native and replay paths.
+                        images[g].reshape(renderer.getHeight(), renderer.getWidth());
+                        std::fill_n(images[g].data, images[g].nzyxdim, sample + 1);
                         bool native = false;
                         renderer.renderFrames(g * grouping + 1, (g + 1) * grouping, images[g], &native);
                         if (native) std::cout << "native EER group\n";

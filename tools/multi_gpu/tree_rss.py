@@ -26,6 +26,8 @@ class OwnedTreeSampler(threading.Thread):
         self.unavailable = None if proc.is_dir() else 'No /proc: owned tree RSS unavailable'
         self._finish = threading.Event()
         self._lock = threading.Lock()
+        self._walks = 0
+        self._use_children_walk = (proc == Path('/proc'))
 
     def stat(self, pid: int):
         raw = (self.proc / str(pid) / 'stat').read_text()
@@ -45,33 +47,99 @@ class OwnedTreeSampler(threading.Thread):
             self.roots[pid] = start
             self.identities[pid] = start
 
-    def snapshot(self) -> dict:
-        records = {}
-        with self._lock:
-            known = dict(self.identities)
-        unreadable = []
-        for entry in self.proc.iterdir():
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
+    def _walk_owned(self, known: dict[int, int]):
+        """Bounded walk via /proc/<pid>/task/*/children; returns None on fallback."""
+        records: dict[int, dict] = {}
+        owned: set[int] = set()
+        unreadable: list[str] = []
+        frontier: list[int] = []
+        for pid, start in known.items():
+            entry = self.proc / str(pid)
             try:
-                records[pid] = self.stat(pid)
+                rec = self.stat(pid)
             except (OSError, ValueError, IndexError) as exc:
-                if pid in known and entry.exists():
+                if entry.exists():
                     unreadable.append(f"Owned PID {pid} identity unreadable: {exc}")
-                # Process directories race with exit; ownership is never inferred
-                # from an unreadable record. Root failures remain explicit above.
                 continue
+            records[pid] = rec
+            if rec['start_ticks'] == start:
+                owned.add(pid)
+                frontier.append(pid)
+
+        seen = set(owned)
+        while frontier:
+            pid = frontier.pop()
+            task_dir = self.proc / str(pid) / 'task'
+            try:
+                tasks = list(task_dir.iterdir())
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return None
+            if not tasks:
+                return None
+            for task in tasks:
+                try:
+                    child_text = (task / 'children').read_text()
+                except (FileNotFoundError, ProcessLookupError):
+                    try:
+                        self.stat(int(task.name))
+                    except (OSError, ValueError, IndexError):
+                        continue
+                    return None
+                except OSError:
+                    return None
+                for tok in child_text.split():
+                    child = int(tok)
+                    if child in seen:
+                        continue
+                    seen.add(child)
+                    try:
+                        crec = self.stat(child)
+                    except (OSError, ValueError, IndexError):
+                        continue
+                    if crec['ppid'] in owned:
+                        records[child] = crec
+                        owned.add(child)
+                        frontier.append(child)
+        return records, owned, unreadable
+
+    def snapshot(self) -> dict:
         with self._lock:
             known = dict(self.identities)
-        owned = {pid for pid, rec in records.items()
-                 if known.get(pid) == rec['start_ticks']}
-        while True:
-            children = {pid for pid, rec in records.items() if rec['ppid'] in owned}
-            new = children - owned
-            if not new:
-                break
-            owned |= new
+            self._walks += 1
+            # The Linux children list can miss descendants during concurrent exits.
+            fast = self._use_children_walk and known and self._walks % 20 != 0
+        walked = self._walk_owned(known) if fast else None
+        if walked is not None:
+            records, owned, unreadable = walked
+        else:
+            if fast:
+                self._use_children_walk = False
+            records = {}
+            unreadable = []
+            for entry in self.proc.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                try:
+                    records[pid] = self.stat(pid)
+                except (OSError, ValueError, IndexError) as exc:
+                    if pid in known and entry.exists():
+                        unreadable.append(f"Owned PID {pid} identity unreadable: {exc}")
+                    # Process directories race with exit; ownership is never inferred
+                    # from an unreadable record. Root failures remain explicit above.
+                    continue
+            with self._lock:
+                known = dict(self.identities)
+            owned = {pid for pid, rec in records.items()
+                     if known.get(pid) == rec['start_ticks']}
+            while True:
+                children = {pid for pid, rec in records.items() if rec['ppid'] in owned}
+                new = children - owned
+                if not new:
+                    break
+                owned |= new
         readings, problems = [], unreadable
         for pid in sorted(owned):
             rec = records[pid]
@@ -91,13 +159,19 @@ class OwnedTreeSampler(threading.Thread):
                     rec['pss_kib'] = None
                 readings.append(rec)
             except (OSError, StopIteration, ValueError, IndexError) as exc:
-                # A vanished/zombie member has no live resident allocation. If it
-                # is still live and readable identity matches, retain an error;
-                # missing readings cannot become a fabricated zero measurement.
+                # A vanished/zombie member has no live resident allocation. On
+                # Linux, do_exit() runs exit_mm() (tearing down /proc/<pid>/exe
+                # and VmRSS) microseconds before setting EXIT_ZOMBIE/EXIT_DEAD;
+                # one brief liveness re-check classifies a transient exit
+                # without hiding a genuinely live unreadable process.
                 try:
                     live = self.stat(pid)
-                    if live['start_ticks'] == rec['start_ticks'] and live['state'] != 'Z':
-                        problems.append(f'Owned PID {pid} RSS unavailable: {exc}')
+                    if live['start_ticks'] == rec['start_ticks'] and live['state'] not in ('Z', 'X'):
+                        if self.proc == Path('/proc'):
+                            time.sleep(0.005)
+                            live = self.stat(pid)
+                        if live['start_ticks'] == rec['start_ticks'] and live['state'] not in ('Z', 'X'):
+                            problems.append(f'Owned PID {pid} RSS unavailable: {exc}')
                 except (OSError, ValueError, IndexError):
                     pass
         with self._lock:

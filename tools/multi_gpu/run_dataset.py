@@ -78,7 +78,8 @@ def _main(argv, rollback) -> int:
         print(f'Multi-GPU logs and status in {out}',file=sys.stderr,flush=True)
     worker_args=a.worker_args[1:] if a.worker_args[:1]==['--'] else a.worker_args
     launcher_extra=shlex.split(a.launcher_args)
-    if a.native_output:
+    if a.native_output and not any(arg.split('=', 1)[0] in ('--partition', '--balance-optics')
+                                   for arg in launcher_extra):
         launcher_extra.append('--balance-optics')
     if {arg.split('=',1)[0] for arg in launcher_extra} & {'--out','--binary','--star'}:
         ap.error('coordinator owns --out, --binary and --star')

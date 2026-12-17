@@ -265,6 +265,57 @@ def confirm_affinity(pid: int, requested: str, deadline_seconds: float = 5.0
         time.sleep(0.005)
 
 
+def confirm_affinities(targets: dict[int, tuple[int, str]],
+                       deadline_seconds: float = 5.0
+                       ) -> dict[int, tuple[str | None, str]]:
+    """Concurrently confirm CPU affinity masks for multiple launched workers."""
+    if not targets:
+        return {}
+    if not Path("/proc").is_dir():
+        return {k: (None, "NO_PROC") for k in targets}
+    want = {k: parse_cpu_list(req) for k, (_, req) in targets.items()}
+    last: dict[int, str | None] = {k: None for k in targets}
+    results: dict[int, tuple[str | None, str]] = {}
+    pending = set(targets)
+    deadline = time.monotonic() + deadline_seconds
+    while pending:
+        for k in list(pending):
+            pid, _ = targets[k]
+            status_path = Path(f"/proc/{pid}/status")
+            try:
+                cur = None
+                for line in status_path.read_text().splitlines():
+                    if line.startswith("Cpus_allowed_list:"):
+                        cur = line.split(":", 1)[1].strip()
+                        break
+                if cur is not None:
+                    last[k] = cur
+            except (OSError, ValueError):
+                results[k] = (last[k], "MISMATCH" if last[k] is not None
+                              else "EXITED_BEFORE_WITNESS")
+                pending.remove(k)
+                continue
+            if last[k] is not None:
+                try:
+                    if parse_cpu_list(last[k]) == want[k]:
+                        results[k] = (last[k], "MATCH")
+                        pending.remove(k)
+                        continue
+                except ValueError:
+                    results[k] = (last[k], "MISMATCH")
+                    pending.remove(k)
+                    continue
+        if not pending:
+            break
+        if time.monotonic() >= deadline:
+            for k in pending:
+                results[k] = (last[k], "MISMATCH" if last[k] is not None
+                              else "EXITED_BEFORE_WITNESS")
+            break
+        time.sleep(0.005)
+    return results
+
+
 class Sampler(threading.Thread):
     """Poll nvidia-smi compute-apps while the workers run."""
 
@@ -406,29 +457,38 @@ class ProductSampler(threading.Thread):
     Polling records marker appearance up to one interval late.
     """
 
-    def __init__(self, interval: float = 0.05):
+    def __init__(self, interval: float = 0.05, on_seen=None):
         super().__init__(daemon=True)
         self.interval = interval
         self.expect: dict[int, list[tuple[str, Path]]] = {}
+        self.wdirs: dict[int, Path] = {}
         self.seen: dict[int, dict[str, float]] = {}
+        self._on_seen = on_seen
         self._stop_event = threading.Event()
 
     def watch(self, index: int, wdir: Path, roots: list[str]) -> None:
+        self.wdirs[index] = wdir
         self.expect[index] = [(r, wdir / (r + ".star")) for r in roots]
         self.seen[index] = {}
 
     def run(self) -> None:
-        while not self._stop_event.is_set():
+        while True:
+            final = self._stop_event.is_set()
             for k, items in list(self.expect.items()):
                 got = self.seen[k]
+                wdir = self.wdirs.get(k)
                 for name, path in items:
                     if name in got:
                         continue
                     try:
                         if path.exists():
                             got[name] = time.time()
+                            if self._on_seen is not None and wdir is not None:
+                                self._on_seen(k, wdir, name)
                     except OSError:
                         pass
+            if final:
+                return
             self._stop_event.wait(self.interval)
 
     def stop(self) -> None:
@@ -533,6 +593,11 @@ def main(argv: list[str] | None = None) -> int:
                          "--sample-interval because at four workers a movie lands "
                          "roughly every 0.5 s and a coarse poll would quantise exactly "
                          "the intervals being measured.")
+    ap.add_argument("--partition", choices=("auto", "contiguous", "balanced"),
+                    default=None,
+                    help="shard partitioning strategy forwarded to partition_star.py "
+                         "(default contiguous, auto uses cost-balanced LPT + geometry grouping on "
+                         "heterogeneous inputs, contiguous otherwise)")
     ap.add_argument("--no-witness", action="store_true",
                     help="skip GPU witnessing; only valid with CPU workers")
     ap.add_argument("worker_args", nargs=argparse.REMAINDER,
@@ -653,7 +718,8 @@ def main(argv: list[str] | None = None) -> int:
     shard_dir = out / "shards"
     rc = partition_star.main(["--star", a.star, "--n", str(n),
                               "--outdir", str(shard_dir), "--prefix", "shard",
-                              *(["--balance-optics"] if a.balance_optics else [])])
+                              *(["--balance-optics"] if a.balance_optics else []),
+                              *(["--partition", a.partition] if a.partition else [])])
     if rc != 0:
         print(f"FAIL: partitioning exited {rc}", file=sys.stderr)
         return rc
@@ -706,7 +772,9 @@ def main(argv: list[str] | None = None) -> int:
     # interpretable measurement additionally requires.
     ownership = ProcessOwnership()
     resources = ResourceSampler(a.sample_interval)
-    products = ProductSampler(a.product_interval)
+    # Fixed masks reserve the full allocation for workers until they exit.
+    pre_digester = output_digests.IncrementalDigester(out)
+    products = ProductSampler(a.product_interval, on_seen=None if mask_sets else pre_digester.enqueue_movie)
     procs: list[tuple[int, subprocess.Popen, Path]] = []
     confirmed: dict[int, tuple[str | None, str]] = {}
     stamps: dict[int, dict[str, float]] = {}
@@ -714,10 +782,14 @@ def main(argv: list[str] | None = None) -> int:
     waiters: list[threading.Thread] = []
     exit_digests: dict[int, dict] = {}
     stop_digests = threading.Event()
+    reap_lock = threading.Lock()
+    exited_workers = 0
+    exited_cpus: set[int] = set()
     previous_handlers: dict[int, object] = {}
     sampler_started = False
     resources_started = False
     products_started = False
+    pre_digester_started = False
     interrupted_signal: int | None = None
     cleanup_error: str | None = None
     cleanup_observed: list[dict] = []
@@ -743,9 +815,14 @@ def main(argv: list[str] | None = None) -> int:
             resources.start()
             resources_started = True
         with _defer_launcher_signals():
+            if not mask_sets:
+                pre_digester.start()
+                pre_digester_started = True
+        with _defer_launcher_signals():
             products.start()
             products_started = True
 
+        affinity_targets: dict[int, tuple[int, str]] = {}
         for k in range(n):
             wdir = out / f"w{k}"
             wdir.mkdir()
@@ -788,7 +865,7 @@ def main(argv: list[str] | None = None) -> int:
                 procs.append((k, p, wdir))
                 ownership.watch(p.pid)
             if masks[k]:
-                confirmed[k] = confirm_affinity(p.pid, masks[k])
+                affinity_targets[k] = (p.pid, masks[k])
             (wdir / "command.json").write_text(json.dumps({
                 "index": k, "command": cmd, "pid": p.pid,
                 "cuda_visible_devices": env.get("CUDA_VISIBLE_DEVICES"),
@@ -798,6 +875,8 @@ def main(argv: list[str] | None = None) -> int:
                 "omp": omp_env,
                 "worker_extra": per_worker_extra[k],
             }, indent=2) + "\n")
+        if affinity_targets:
+            confirmed.update(confirm_affinities(affinity_targets))
 
         # One waiter per child. Waiting sequentially would record worker 1's end
         # as the moment worker 0 was reaped, so the final-worker tail -- the whole
@@ -805,22 +884,43 @@ def main(argv: list[str] | None = None) -> int:
         # reaped in finishing order.
         #
         # A worker that exits 0 has its outputs digested straight away, on its
-        # own now-idle CPU mask, while the others are still running. The merge
-        # reuses these digests instead of hashing the products itself, and uses
-        # them to detect any change between worker exit and publication.
+        # own (plus any already-exited workers') idle CPU mask, while the others
+        # are still running. Any per-movie outputs already pre-digested after a
+        # ctime barrier with matching exit-time stat keys are reused directly.
         def reap(index: int, proc: subprocess.Popen, wdir: Path) -> None:
+            nonlocal exited_workers
             rc = proc.wait()
             stamps[index]["ended"] = time.time()
             codes[index] = rc
+            pre_digester.mark_worker_exited(index)
+            with reap_lock:
+                exited_workers += 1
+                if mask_sets:
+                    exited_cpus.update(mask_sets[index])
+                digest_cpus = set(exited_cpus) if mask_sets else None
+                all_done = exited_workers == len(procs)
+            if all_done:
+                # All workers have been reaped; stop periodic pollers now so any
+                # in-flight nvidia-smi or /proc read finishes in parallel with
+                # the final worker's exit digest instead of after it.
+                pre_digester.stop()
+                resources.stop()
+                if sampler is not None:
+                    sampler.stop()
             if rc != 0:
                 return
             t0 = time.monotonic()
             try:
-                exit_digests[index] = {"status": "complete", "outputs":
-                    output_digests.digest_tree(
+                pre_map = pre_digester.snapshot(index)
+                outputs = output_digests.digest_tree(
                         wdir, wdir.parent, skip=output_digests.LAUNCHER_FILES,
-                        cpus=mask_sets[index] if mask_sets else None,
-                        stop=stop_digests)}
+                        cpus=digest_cpus,
+                        stop=stop_digests,
+                        pre_digests=pre_map)
+                reused = sum(v.get("reused", False) for v in outputs.values())
+                exit_digests[index] = {"status": "complete", "outputs": outputs,
+                                       "reused": reused,
+                                       "hashed": sum("sha256" in v for v in outputs.values()) - reused}
             except Exception as exc:
                 exit_digests[index] = {"status": "error",
                                        "error": f"{type(exc).__name__}: {exc}"}
@@ -849,6 +949,8 @@ def main(argv: list[str] | None = None) -> int:
         # Abandon any exit digest still running so the bounded waiter join below
         # is not spent hashing.
         stop_digests.set()
+        if pre_digester_started:
+            pre_digester.stop()
         try:
             ownership.refresh()
             cleanup_observed = ownership.known_live()
@@ -869,6 +971,10 @@ def main(argv: list[str] | None = None) -> int:
         ownership.stop()
         if ownership.ident is not None:
             ownership.join(timeout=10)
+        if pre_digester_started:
+            pre_digester.join(timeout=10)
+            if pre_digester.is_alive():
+                cleanup_complete = False
         if resources_started:
             resources.stop()
             resources.join(timeout=10)
@@ -1011,6 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
         "input_star": a.star,
         "binary": a.binary,
         "n_workers": n,
+        "partition": manifest.get("partition"),
         "worker_args": extra,
         "cpus": a.cpus,
         "cpu_masks": masks,

@@ -89,6 +89,22 @@ RELION GUI jobs that pre-create the output or pass `--pipeline_control` are unsu
 A failed final check moves any joint STAR into the diagnostics directory. For explicit CPU masks or worker
 arguments use [run_dataset.py](tools/multi_gpu/run_dataset.py) directly.
 
+For mixed datasets, the Python coordinator accepts e.g.
+`--launcher-args="--devices 0,1,2,3 --partition auto"`. Choose one of
+`--partition` and `--balance-optics`. The automatic policy estimates work from
+movie headers, encoding and file size. It can distribute expensive movies or
+whole tilt series across workers and group similar dimensions for buffer reuse.
+The manifest distinguishes `contiguous`, `contiguous-reordered` and `balanced`.
+Use `--partition balanced` to force cost-based assignment. These estimates
+depend on hardware and storage. Check dataset wall time on your own inputs.
+The joint STAR keeps input order even when execution order changes.
+
+With fixed CPU masks, hashing uses cores released by finished workers.
+Without masks, the launcher can hash closed MRCs while workers run and verifies
+their file identities again at exit. Each worker's `exit_digest` in
+`workers/status.json` counts files hashed at exit and hashes reused.
+Keep the worker directories private until publication completes.
+
 `--bin_factor` other than 1 turns on early binning by default, which bypasses the GPU-resident path: add `--no_early_binning` to keep the GPU-resident path with late binning (see [`docs/release/SUPPORT.md`](docs/release/SUPPORT.md) §3).
 
 `./build/motioncorr --version` prints the version; `./build/motioncorr --use_own --help` lists the options.

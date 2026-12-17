@@ -203,6 +203,28 @@ def case_empty_required_products_refused(tmp: Path) -> None:
             assert not aggregate_marker.exists(), "invalid product list launched aggregation"
 
 
+def case_optics_assignment(tmp: Path) -> None:
+    star = tmp / "movies.star"
+    rows = [(f"Movies/{i}.mrc", group, i / 2)
+            for i, group in enumerate([1, 1, 1, 1, 1, 2, 2, 2])]
+    build_star(star, rows)
+    out = tmp / "balanced"
+    cp = partition(star, 3, out, ["--balance-optics"])
+    assert cp.returncode == 0, cp.stderr
+    manifest = json.loads((out / "shard_manifest.json").read_text())
+    assert manifest["partition"] == "balanced-optics"
+    assert manifest["canonical_movies"] == [r[0] for r in rows]
+    source = star_io.movie_block(star_io.parse(star)).rows
+    for shard, expected in zip(manifest["shards"], [[0, 3, 6], [1, 4, 7], [2, 5]]):
+        assert shard["input_rows"] == expected
+        actual = star_io.movie_block(star_io.parse(Path(shard["path"]))).rows
+        assert [r.raw for r in actual] == [source[i].raw for i in expected]
+    build_star(star, rows[:5])
+    same = tmp / "same"
+    assert partition(star, 3, same, ["--balance-optics"]).returncode == 0
+    assert json.loads((same / "shard_manifest.json").read_text())["partition"] == "contiguous"
+
+
 def case_roundtrip_and_metadata(tmp: Path) -> None:
     """Shards preserve optics, exposure and quoted paths byte for byte."""
     star = tmp / "movies.star"
@@ -3070,6 +3092,7 @@ def case_owned_tree_rss(_tmp: Path) -> None:
     if result.returncode != 0: raise AssertionError(result.stdout + result.stderr)
 
 CASES = [
+    case_optics_assignment,
     case_roundtrip_and_metadata,
     case_empty_required_products_refused,
     case_empty_shard_rejected,

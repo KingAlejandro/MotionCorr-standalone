@@ -483,6 +483,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--star", required=True, help="full input movies STAR")
     ap.add_argument("--out", required=True, help="run root; must not already exist")
     ap.add_argument("--binary", required=True)
+    ap.add_argument("--balance-optics", action="store_true",
+                    help="Spread each SPA optics group across workers")
     ap.add_argument("--devices", default=None,
                     help="comma-separated nvidia-smi indices or GPU UUID prefixes; "
                          "one worker per entry. Omit for CPU workers.")
@@ -650,7 +652,8 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True)
     shard_dir = out / "shards"
     rc = partition_star.main(["--star", a.star, "--n", str(n),
-                              "--outdir", str(shard_dir), "--prefix", "shard"])
+                              "--outdir", str(shard_dir), "--prefix", "shard",
+                              *(["--balance-optics"] if a.balance_optics else [])])
     if rc != 0:
         print(f"FAIL: partitioning exited {rc}", file=sys.stderr)
         return rc

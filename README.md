@@ -71,6 +71,11 @@ cmake --build build-cuda --parallel
 A colon-separated list selects distinct ordinals in the caller's CUDA visibility order.
 The CLI resolves each ordinal to a GPU UUID and launches the existing Python coordinator.
 Workers process whole movies (whole tilt series for tomography). A single movie stays on one GPU.
+For single-particle datasets with multiple optics groups, the native CLI distributes
+each group across workers. This helps when acquisition settings predict movie cost.
+Rows stay in input order within each worker, and aggregation uses the original STAR
+order. Single-group inputs and tomography keep contiguous assignments. The Python
+launcher retains contiguous assignment by default and accepts `--balance-optics`.
 Keep `motioncorr-tools` beside the executable when copying a CUDA installation.
 The list form requires Linux, Python 3, `nvidia-smi`, Ghostscript and a STAR input.
 Use fresh paths for both `MotionCorr_4gpu` and `MotionCorr_4gpu.workers`.

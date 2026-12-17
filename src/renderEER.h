@@ -109,7 +109,7 @@ class EERRenderer {
 	// This function is thread-safe (except for timing).
 	// It is caller's responsibility to make sure type T does not overflow.
 	template <typename T>
-	long long renderFrames(int frame_start, int frame_end, MultidimArray<T> &image);
+	long long renderFrames(int frame_start, int frame_end, MultidimArray<T> &image, bool *used_native = nullptr);
 
 	// The generic TIFF reader reverses Y. EER rendering uses detector rows.
 	template <typename T>

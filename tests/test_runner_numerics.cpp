@@ -553,7 +553,8 @@ int main(int argc, char **argv)
             return 0;
         }
 
-        if (std::string(argv[1]) == "render_eer_groups") {
+        if (std::string(argv[1]) == "render_eer_groups" ||
+            std::string(argv[1]) == "render_eer_groups_u16") {
             // Render every group of an EER movie the way the runner does: one
             // renderFrames call per group from an OpenMP team, errors captured per
             // group and rethrown on the serial path (#221). Writes, per group, the
@@ -569,36 +570,44 @@ int main(int argc, char **argv)
             EERRenderer renderer;
             renderer.read(argv[2], upsampling);
             const int groups = renderer.getNFrames() / grouping;
-            std::vector<MultidimArray<float> > images(groups);
-            std::vector<std::exception_ptr> errors(groups);
-            #pragma omp parallel for num_threads(threads)
-            for (int g = 0; g < groups; g++) {
-                try {
-                    renderer.renderFrames(g * grouping + 1, (g + 1) * grouping, images[g]);
-                } catch (...) {
-                    errors[g] = std::current_exception();
+            auto render = [&](auto sample) {
+                std::vector<MultidimArray<decltype(sample)> > images(groups);
+                std::vector<std::exception_ptr> errors(groups);
+                #pragma omp parallel for num_threads(threads)
+                for (int g = 0; g < groups; g++) {
+                    try {
+                        bool native = false;
+                        renderer.renderFrames(g * grouping + 1, (g + 1) * grouping, images[g], &native);
+                        if (native) std::cout << "native EER group\n";
+                    } catch (...) {
+                        errors[g] = std::current_exception();
+                    }
                 }
-            }
-            for (int g = 0; g < groups; g++)
-                if (errors[g]) std::rethrow_exception(errors[g]);
-            std::ofstream out(argv[3], std::ios::binary);
-            require(out.good(), "Cannot open render output");
-            const int64_t head[3] = {renderer.getWidth(), renderer.getHeight(), groups};
-            out.write(reinterpret_cast<const char*>(head), sizeof(head));
-            for (int g = 0; g < groups; g++) {
-                std::vector<std::pair<int64_t, float> > nonzero;
-                FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(images[g])
-                    if (DIRECT_MULTIDIM_ELEM(images[g], n) != 0)
-                        nonzero.emplace_back((int64_t)n, DIRECT_MULTIDIM_ELEM(images[g], n));
-                const int64_t count = nonzero.size();
-                out.write(reinterpret_cast<const char*>(&count), sizeof(count));
-                for (const auto &p : nonzero) {
-                    out.write(reinterpret_cast<const char*>(&p.first), sizeof(p.first));
-                    out.write(reinterpret_cast<const char*>(&p.second), sizeof(p.second));
+                for (int g = 0; g < groups; g++)
+                    if (errors[g]) std::rethrow_exception(errors[g]);
+                std::ofstream out(argv[3], std::ios::binary);
+                require(out.good(), "Cannot open render output");
+                const int64_t head[3] = {renderer.getWidth(), renderer.getHeight(), groups};
+                out.write(reinterpret_cast<const char*>(head), sizeof(head));
+                for (int g = 0; g < groups; g++) {
+                    std::vector<std::pair<int64_t, float> > nonzero;
+                    FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(images[g])
+                        if (DIRECT_MULTIDIM_ELEM(images[g], n) != 0)
+                            nonzero.emplace_back((int64_t)n, DIRECT_MULTIDIM_ELEM(images[g], n));
+                    const int64_t count = nonzero.size();
+                    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+                    for (const auto &p : nonzero) {
+                        out.write(reinterpret_cast<const char*>(&p.first), sizeof(p.first));
+                        out.write(reinterpret_cast<const char*>(&p.second), sizeof(p.second));
+                    }
                 }
-            }
-            out.close(); // flush before judging success: ~ofstream would swallow it
-            require(out.good(), "Failed writing render output");
+                out.close(); // flush before judging success: ~ofstream would swallow it
+                require(out.good(), "Failed writing render output");
+            };
+            if (std::string(argv[1]) == "render_eer_groups_u16")
+                render(static_cast<unsigned short>(0));
+            else
+                render(0.0f);
             return 0;
         }
         if (std::string(argv[1]) == "integer_to_string") {

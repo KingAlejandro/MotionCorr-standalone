@@ -12,6 +12,9 @@
 #include <src/metadata_table.h>
 #include <src/image.h>
 #include <src/renderEER.h>
+#include "src/movie_pages.h"
+#include <type_traits>
+#include <cstdint>
 
 //#define DEBUG_EER
 
@@ -375,6 +378,7 @@ std::string EERRenderer::readFramesLocked()
 	buf = (unsigned char*)calloc(file_size + EER_READ_PADDING, 1);
 	if (buf == NULL)
 		return "Failed to allocate the buffer for " + fn_movie;
+	adviseMoviePages(buf, file_size);
 	long long pos = 0;
 
 	// Read everything
@@ -449,8 +453,86 @@ int EERRenderer::getHeight()
 	return height << (eer_upsampling - 1);
 }
 
+namespace {
+// Standard 7+4 EER at native resolution needs only counts, not subpixels.
+// Interleave fractions in cache-sized bands so the same output rows stay
+// hot. On a questionable endpoint, replay the whole group with the original
+// decoder: only it decides which damaged fractions to skip and warn about.
+template <class T>
+long long renderNativeCounts(const unsigned char *buf,
+                            const std::vector<long long> &starts,
+                            const std::vector<long long> &sizes,
+                            int first, int last, unsigned pixels, T *out)
+{
+	struct Fraction {
+		const unsigned char *bytes;
+		size_t limit;
+		size_t bit = 0;
+		unsigned pixel = 0;
+	};
+	std::vector<Fraction> group;
+	group.reserve(last - first + 1);
+	for (int i = first; i <= last; ++i) {
+		if (sizes[i] <= 0 || (unsigned long long)sizes[i] > SIZE_MAX / 8) return -1;
+		group.push_back({buf + starts[i], (size_t)sizes[i] * 8});
+	}
+
+	long long count = 0;
+	constexpr unsigned band = 128 * 1024 / sizeof(T);
+	for (unsigned end = band; end <= pixels; end += band) {
+		for (Fraction &f : group) {
+			unsigned pixel = f.pixel;
+			size_t bit = f.bit;
+			// Up to five codes consume 55 bits and advance at most 635
+			// pixels. The last seven bytes of a load may lie in the
+			// existing EER_READ_PADDING, but no code borrows their bits.
+			while (pixel + 5 * 127 < end && f.limit - bit >= 55) {
+				uint64_t word;
+				memcpy(&word, f.bytes + (bit >> 3), sizeof(word));
+				word >>= bit & 7;
+				unsigned events = 0;
+				for (int n = 0; n < 5; ++n) {
+					const unsigned run = word & 127;
+					const unsigned hit = run != 127;
+					pixel += run;
+					out[pixel] += hit;
+					pixel += hit;
+					events += hit;
+					word = hit ? word >> 11 : word >> 7;
+				}
+				count += events;
+				bit += 35 + 4 * events;
+			}
+			f.pixel = pixel;
+			f.bit = bit;
+		}
+	}
+	for (Fraction &f : group) {
+		// Require an explicit complete terminal run. This also routes
+		// ambiguous byte-boundary endings through the original pair logic.
+		for (;;) {
+			if (f.limit - f.bit < 7) return -1;
+			uint16_t word;
+			memcpy(&word, f.bytes + (f.bit >> 3), sizeof(word));
+			const unsigned run = (word >> (f.bit & 7)) & 127;
+			f.bit += 7;
+			f.pixel += run;
+			if (f.pixel == pixels) break;
+			if (f.pixel > pixels) return -1;
+			if (run == 127) continue;
+			if (f.limit - f.bit < 4) return -1;
+			f.bit += 4;
+			++out[f.pixel++];
+			++count;
+		}
+	}
+	return count;
+}
+}
+
+
 template <typename T>
-long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArray<T> &image)
+long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArray<T> &image, bool *used_native)
 {
 	if (!ready)
 		REPORT_ERROR("EERRenderer::renderNFrames called before ready.");
@@ -468,11 +550,28 @@ long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArra
 	frame_start--;
 	frame_end--;
 
+	if (used_native) *used_native = false;
 	long long total_n_electron = 0;
 
 	std::vector<unsigned int> positions;
 	std::vector<unsigned char> symbols;
 	image.initZeros(getHeight(), getWidth());
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	if constexpr (std::is_same_v<T, unsigned short> || std::is_same_v<T, float>) {
+		if (width == EER_4K && eer_upsampling == 1 && rle_bits == 7 && subpixel_bits == 4 &&
+		    (preread_start <= 0 || frame_start >= preread_start) &&
+		    (preread_end <= 0 || frame_end <= preread_end)) {
+			const long long count = renderNativeCounts(buf, frame_starts, frame_sizes,
+			                                          frame_start, frame_end, total_pixels, image.data);
+			if (count >= 0) {
+				if (used_native) *used_native = true;
+				return count;
+			}
+			image.initZeros(); // Discard the speculative counts before replay.
+		}
+	}
+#endif
 
 	for (int iframe = frame_start; iframe <= frame_end; iframe++)
 	{
@@ -709,9 +808,9 @@ long long EERRenderer::renderFrames(int frame_start, int frame_end, MultidimArra
 }
 
 // Instantiate for Polishing
-template long long EERRenderer::renderFrames<float>(int frame_start, int frame_end, MultidimArray<float> &image);
-template long long EERRenderer::renderFrames<short>(int frame_start, int frame_end, MultidimArray<short> &image);
-template long long EERRenderer::renderFrames<unsigned short>(int frame_start, int frame_end, MultidimArray<unsigned short> &image);
-template long long EERRenderer::renderFrames<char>(int frame_start, int frame_end, MultidimArray<char> &image);
-template long long EERRenderer::renderFrames<signed char>(int frame_start, int frame_end, MultidimArray<signed char> &image);
-template long long EERRenderer::renderFrames<unsigned char>(int frame_start, int frame_end, MultidimArray<unsigned char> &image);
+template long long EERRenderer::renderFrames<float>(int frame_start, int frame_end, MultidimArray<float> &image, bool *used_native);
+template long long EERRenderer::renderFrames<short>(int frame_start, int frame_end, MultidimArray<short> &image, bool *used_native);
+template long long EERRenderer::renderFrames<unsigned short>(int frame_start, int frame_end, MultidimArray<unsigned short> &image, bool *used_native);
+template long long EERRenderer::renderFrames<char>(int frame_start, int frame_end, MultidimArray<char> &image, bool *used_native);
+template long long EERRenderer::renderFrames<signed char>(int frame_start, int frame_end, MultidimArray<signed char> &image, bool *used_native);
+template long long EERRenderer::renderFrames<unsigned char>(int frame_start, int frame_end, MultidimArray<unsigned char> &image, bool *used_native);

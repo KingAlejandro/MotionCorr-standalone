@@ -2,7 +2,7 @@
 
 An experimental standalone build of RELION 5.1's CPU implementation of the MotionCor2-style motion correction algorithm. This repository contains the command-line motion correction entry point and its required RELION source files, without the full RELION application.
 
-> **v0.1.0-rc1 · Evaluation prerelease** — [Start with the bundled movie, then try your data](docs/release/RC1.md). CUDA local alignment remains experimental. Use a new output directory.
+> **v0.1.0-rc2 · Evaluation prerelease** — [Start with the bundled movie, then try your data](docs/release/RC2.md). CUDA local alignment remains experimental. Use a new output directory.
 
 > Coming from RELION? See [SUPPORT.md → Coming from RELION (#216)](docs/release/SUPPORT.md#0a-coming-from-relion-51-relion_run_motioncorr---use_own).
 
@@ -46,7 +46,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-The executable is `build/motioncorr`. Linux is the primary test platform. macOS arm64 CPU builds are available for evaluation. Results can vary across platforms even with the same seed. See [RC1 limitations](docs/release/RC1.md#limits-and-feedback).
+The executable is `build/motioncorr`. Linux is the primary test platform. macOS arm64 CPU builds are available for evaluation. Results can vary across platforms even with the same seed. See [RC2 limitations](docs/release/RC2.md#limits-and-feedback).
 
 For a RELION-compatible movie STAR file, the command line follows RELION's CPU motion correction program:
 

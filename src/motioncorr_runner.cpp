@@ -2038,6 +2038,7 @@ const MultidimArray<bool>& MotioncorrRunner::getDefectPremask(
 
 		MultidimArray<bool> new_premask(ny, nx);
 		new_premask.initZeros();
+		std::vector<int> new_indices;
 		if (text_defect)
 		{
 			std::istringstream snapshot(defect_bytes);
@@ -2049,19 +2050,24 @@ const MultidimArray<bool>& MotioncorrRunner::getDefectPremask(
 		}
 		if (fn_gain_reference != "")
 		{
+			const bool collect_inline = (fn_defect == "");
 			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(Igain)
 			{
 				if (DIRECT_MULTIDIM_ELEM(Igain, n) == 0)
 				{
 					DIRECT_MULTIDIM_ELEM(new_premask, n) = true;
+					if (collect_inline) new_indices.push_back((int)n);
 				}
 			}
 		}
-		std::vector<int> new_indices;
-		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(new_premask)
-			if (DIRECT_MULTIDIM_ELEM(new_premask, n)) new_indices.push_back((int)n);
-		// Published only once the mask is complete.
-		defect_premask = new_premask;
+		if (fn_defect != "")
+		{
+			FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(new_premask)
+				if (DIRECT_MULTIDIM_ELEM(new_premask, n)) new_indices.push_back((int)n);
+		}
+		// Published only once the mask is complete; transfer ownership without
+		// allocating and page-faulting a second full-frame mask.
+		defect_premask.takeBufferFrom(new_premask);
 		defect_premask_indices.swap(new_indices);
 		defect_premask_fn = fn_defect;
 		defect_premask_defect_bytes = std::move(defect_bytes);
@@ -2902,10 +2908,11 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		MC_STAGE("hot pixels");
 		RCTIC(TIMING_DETECT_HOT);
 		RFLOAT mean = 0, std = 0, threshold = 0;
-		// Every element is overwritten by the pre-mask copy below before any read,
+		// The mask is copied or zeroed before any element is read,
 		// so the zero fill of the sizing constructor is skipped.
 		MultidimArray<bool> bBad;
 		bBad.resizeNoCp(1, ny, nx);
+		adviseMovieHeap(bBad.data, bBad.nzyxdim * sizeof(bool));
 		int n_bad = 0;
 		const int NUM_MIN_OK = 6;
 		const int D_MAX = isEER ? 4 : 2;
@@ -3002,9 +3009,20 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 			mic.hotpixelX.clear();
 			mic.hotpixelY.clear();
 			std::vector<int> new_hits;
-			// Deep copy: detected hot pixels are added to this movie's mask below
-			// and must not reach the cached static premask.
-			bBad = getDefectPremask(nx, ny, fn_defect, fn_gain_reference, Igain, n_threads);
+			static const std::vector<int> empty_premask_indices;
+			const bool has_static_premask = (fn_defect != "" || fn_gain_reference != "");
+			if (has_static_premask)
+			{
+				// Deep copy: detected hot pixels are added to this movie's mask below
+				// and must not reach the cached static premask.
+				bBad = getDefectPremask(nx, ny, fn_defect, fn_gain_reference, Igain, n_threads);
+			}
+			else
+			{
+				// Without a defect file or gain reference, the static premask is
+				// identically zero; zero bBad directly without building a second mask.
+				bBad.initZeros();
+			}
 #ifdef DEBUG_HOTPIXELS
 			if (fn_defect != "")
 			{
@@ -3048,7 +3066,9 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 			// bBad is exactly the pre-mask plus new_hits, so merging the two sorted
 			// index lists gives the list a full-frame scan would. The scan stays as
 			// the path for any input the merge cannot certify.
-			if (!mc_defect::mergeBadIndices(defect_premask_indices, new_hits, nx, bad_xs, bad_ys))
+			const std::vector<int> &premask_indices =
+				has_static_premask ? defect_premask_indices : empty_premask_indices;
+			if (!mc_defect::mergeBadIndices(premask_indices, new_hits, nx, bad_xs, bad_ys))
 			{
 				bad_xs.clear();
 				bad_ys.clear();
@@ -3532,7 +3552,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		mic.setGlobalShift(frames[i] + 1, xshifts[i] * prescaling, yshifts[i] * prescaling); // 1-indexed
         }
 
-	// Iref, Iref_even and Iref_odd are acquired (pooled, then zeroed) at the
+	// Iref and any requested even/odd buffers are acquired at the
 	// reconstruction sites below; nothing reads them before that. The old
 	// reshape+initZeros here was a dead full-frame allocation and memset per
 	// movie (#162 review).
@@ -4185,14 +4205,14 @@ skip_fitting:
 #endif
 	if (pre_dw_sum_needed) {
 		MC_STAGE("unweighted sums");
-		// Pooled full-frame buffers (src/frame_buffer_pool.h): same contents as
-		// reshape()+initZeros(), without a fresh mapping per movie.
+		// Pooled full-frame buffers (src/frame_buffer_pool.h). CUDA overwrites
+		// every pixel on D2H copy; the CPU/fallback block below zeroes before
+		// accumulating. Even/odd buffers are only needed when --even_odd_split is on.
 		FrameBufferPool::instance().acquire(Iref(), ny, nx);
-		Iref().initZeros();
-		FrameBufferPool::instance().acquire(Iref_odd(), ny, nx);
-		Iref_odd().initZeros();
-		FrameBufferPool::instance().acquire(Iref_even(), ny, nx);
-		Iref_even().initZeros();
+		if (even_odd_split) {
+			FrameBufferPool::instance().acquire(Iref_odd(), ny, nx);
+			FrameBufferPool::instance().acquire(Iref_even(), ny, nx);
+		}
 
 #ifdef _CUDA_ENABLED
 		bool cuda_unweighted_done = false;
@@ -4315,8 +4335,9 @@ skip_fitting:
 			}
 		}
 
+		// CUDA reconstructDoseWeighted overwrites every pixel on D2H copy, and
+		// the CPU/fallback block below always zeroes Iref() before accumulating.
 		FrameBufferPool::instance().acquire(Iref(), ny, nx);
-		Iref().initZeros();
 
 #ifdef _CUDA_ENABLED
 		bool cuda_dw_done = false;

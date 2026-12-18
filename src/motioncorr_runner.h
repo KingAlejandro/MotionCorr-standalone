@@ -133,6 +133,12 @@ public:
 	bool do_own;
 	bool interpolate_shifts;
 
+	// MotionCorr v2 engine (opt-in; default "v1" preserves existing behavior bit-for-bit)
+	int motion_engine = 1; // 1 = v1 (default), 2 = v2 (isotropic CCF + B2/IRLS + large-drift + per-axis clamp)
+	bool do_blur_weighting = false; // Grant-Grigorieff * anisotropic intra-frame velocity sinc
+	bool blur_signed = false; // true: signed sinc (phase flip); false: clamp max(sinc, 0)
+	bool v2_tukey_window = false; // optional 2D Tukey taper on v2 local patches
+
 	// Write in float16 (MRC mode 12)?
 	bool write_float16;
 
@@ -407,6 +413,13 @@ private:
 	void realSpaceInterpolation_withoutsum(std::vector<Image<float> > &Ialignedframes, std::vector<Image<float> > &Iframes, MotionModel *model, std::ostream &logfile, int frame_offset = 0);
 
 	void realSpaceInterpolation_ThirdOrderPolynomial_withoutsum(std::vector<Image<float> > &Ialignedframes, std::vector<Image<float> > &Iframes, ThirdOrderPolynomialModel &model, std::ostream &logfile, int frame_offset = 0);
+
+	// MotionCorr v2 helpers (never called when motion_engine == 1 and !do_blur_weighting)
+	bool alignPatchV2(std::vector<MultidimArray<fComplex> > &Fframes, const int pnx, const int pny, const RFLOAT scaled_B, std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts, std::vector<double> *confidences, std::ostream &logfile, bool is_global = false);
+	bool alignGlobalConsecutiveV2(std::vector<MultidimArray<fComplex> > &Fframes, const int pnx, const int pny, const RFLOAT scaled_B, std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts, std::ostream &logfile);
+	void doseWeightingBlurAware(std::vector<MultidimArray<fComplex> > &Fframes, std::vector<RFLOAT> doses, RFLOAT apix, const std::vector<double> &vel_x, const std::vector<double> &vel_y, bool blur_signed_mode);
+	void realSpaceInterpolation_ThirdOrderPolynomial_V2(Image <float> &Isum, std::vector<Image<float> > &Iframes, ThirdOrderPolynomialModel &model, std::ostream &logfile);
+	void realSpaceInterpolation_ThirdOrderPolynomial_withoutsum_V2(std::vector<Image<float> > &Ialignedframes, std::vector<Image<float> > &Iframes, ThirdOrderPolynomialModel &model, std::ostream &logfile, int frame_offset = 0);
 
 };
 

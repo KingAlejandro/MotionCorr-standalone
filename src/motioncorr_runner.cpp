@@ -33,6 +33,7 @@
 #include <sstream>
 #include <cstdio>
 #include <memory>
+#include "src/motion_engine_v2.h"
 
 // Process-wide, so a generation minted by one runner can never collide with a
 // generation minted by another runner on the same worker thread. Starts at 1;
@@ -217,6 +218,19 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	if (max_iter != 5 && !do_own)
 		REPORT_ERROR("--max_iter is valid only with --do_own");
 	interpolate_shifts = parser.checkOption("--interpolate_shifts", "(EXPERIMENTAL) Interpolate shifts");
+	const std::string engine_arg = parser.getOption("--motion_engine", "Motion estimation engine for --use_own: v1 (default, RELION-compatible) or v2 (isotropic CCF, B2+IRLS local fit, large-drift capture, per-axis border clamping)", "v1");
+	if (engine_arg == "v1") motion_engine = MotionEngineV2::ENGINE_V1;
+	else if (engine_arg == "v2") motion_engine = MotionEngineV2::ENGINE_V2;
+	else REPORT_ERROR("--motion_engine must be v1 or v2. Got: " + engine_arg);
+	do_blur_weighting = parser.checkOption("--blur_weighting", "Multiply Grant-Grigorieff dose weights by directional intra-frame motion-blur sinc transfer (requires --use_own --dose_weighting)");
+	const std::string blur_sign_arg = parser.getOption("--blur_sign_mode", "With --blur_weighting: positive (default, clamp sinc >= 0) or signed (allow phase inversion past first zero)", "positive");
+	if (blur_sign_arg == "positive") blur_signed = false;
+	else if (blur_sign_arg == "signed") blur_signed = true;
+	else REPORT_ERROR("--blur_sign_mode must be positive or signed. Got: " + blur_sign_arg);
+	const std::string patch_win_arg = parser.getOption("--v2_patch_window", "With --motion_engine v2: local patch edge window (none [default] or tukey [alpha=0.1])", "none");
+	if (patch_win_arg == "none") v2_tukey_window = false;
+	else if (patch_win_arg == "tukey") v2_tukey_window = true;
+	else REPORT_ERROR("--v2_patch_window must be none or tukey. Got: " + patch_win_arg);
 	ccf_downsample = textToFloat(parser.getOption("--ccf_downsample", "(EXPERT) Downsampling rate of CC map. default = 0 = automatic based on B factor", "0"));
 	if (parser.checkOption("--early_binning", "Do binning before alignment to reduce memory usage. This might dampen signal near Nyquist. (ON by default)"))
 		std::cerr << "Since RELION 3.1, --early_binning is on by default. Use --no_early_binning to disable it." << std::endl;
@@ -242,6 +256,12 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 		REPORT_ERROR("--max_io_threads must be positive or -1 (no limit).");
 	if (ingest_mode != INGEST_AUTO && !do_own)
 		REPORT_ERROR("--ingest is valid only for --use_own.");
+	if (motion_engine != MotionEngineV2::ENGINE_V1 && !do_own)
+		REPORT_ERROR("--motion_engine v2 is valid only with --use_own.");
+	if (do_blur_weighting && (!do_own || !do_dose_weighting))
+		REPORT_ERROR("--blur_weighting requires --use_own and --dose_weighting.");
+	if (v2_tukey_window && motion_engine != MotionEngineV2::ENGINE_V2)
+		REPORT_ERROR("--v2_patch_window tukey requires --motion_engine v2.");
 	// Refuse here, not per movie: on a build without the backend the per-movie
 	// guard below is inside #ifdef _CUDA_ENABLED and would never be compiled, so
 	// the flag would be accepted and ignored -- the same silent no-op IOParser
@@ -3525,17 +3545,29 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	MC_STAGE("global alignment");
 	RCTIC(TIMING_GLOBAL_ALIGNMENT);
 	bool global_converged;
+	const bool is_v2 = (motion_engine == MotionEngineV2::ENGINE_V2);
+	if (is_v2) {
+		logfile << "Motion engine: v2 (isotropic CCF + B2/IRLS + large-drift capture + per-axis border clamp)" << std::endl;
+	}
 #ifdef _CUDA_ENABLED
 	if (movie_session) {
 		// The real-space movie is dead until the inverse FFT below rewrites it,
 		// so the alignment's scratch lives there (docs/vram_live_ranges.md).
 		size_t arena_bytes = 0;
 		void *arena = movie_session->borrowRealFramesForGlobalAlignment(arena_bytes);
-		global_converged = alignPatchDevice(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true, arena, arena_bytes);
+		if (is_v2) {
+			global_converged = cudaAlignPatchDeviceV2(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, nullptr, max_iter, ccf_downsample, gpu_id, logfile, true, arena, arena_bytes);
+		} else {
+			global_converged = alignPatchDevice(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true, arena, arena_bytes);
+		}
 	} else
 #endif
 	{
-		global_converged = alignPatch(Fframes, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true);
+		if (is_v2) {
+			global_converged = alignPatchV2(Fframes, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, nullptr, logfile, true);
+		} else {
+			global_converged = alignPatch(Fframes, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true);
+		}
 	}
 	RCTOC(TIMING_GLOBAL_ALIGNMENT);
 	if (!global_converged)
@@ -3628,6 +3660,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	if (do_local) {
 		const int patch_nx = nx / patch_x, patch_ny = ny / patch_y, n_patches = patch_x * patch_y;
 		std::vector<RFLOAT> patch_xshifts, patch_yshifts, patch_frames, patch_xs, patch_ys;
+		std::vector<double> patch_confs;
 		std::vector<MultidimArray<fComplex> > Fpatches(n_groups);
 
 #ifdef _CUDA_ENABLED
@@ -3669,7 +3702,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		// other per-patch decision unchanged. Patches it did not align take the
 		// per-patch device path.
 		std::vector<CudaMovieSession::PatchBatchOutcome> batched;
-		if (movie_session) {
+		if (movie_session && !is_v2) {
 			std::vector<CudaMovieSession::PatchBox> boxes;
 			for (int iy = 0; iy < patch_y; iy++) {
 				for (int ix = 0; ix < patch_x; ix++) {
@@ -3698,6 +3731,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 				ipatch++;
 
 				std::vector<RFLOAT> local_xshifts(n_groups), local_yshifts(n_groups);
+				std::vector<double> local_confs(n_groups, 1.0);
 				const int patch_w = x_end - x_start;
 				const int patch_h = y_end - y_start;
 				const int patch_nfx = patch_w / 2 + 1;
@@ -3720,12 +3754,17 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					converged = batch_outcome->log.converged;
 					local_xshifts = batch_outcome->xshifts;
 					local_yshifts = batch_outcome->yshifts;
-				} else if (movie_session) {
+				} else if (movie_session && !(is_v2 && v2_tukey_window)) {
 					RCTIC(TIMING_PREP_PATCH);
-					// Only each group's CCF window is kept (cudaExtractPatchWindow).
+					// Only each group's CCF window is kept (cudaExtractPatchWindow) in v1.
+					// v2 uses full patch spectrum so isotropic crop geometry matches CPU.
 					int window_nx = 0, window_ny = 0;
-					patchSpectrumWindow(patch_w, patch_h, bfactor / (prescaling * prescaling), ccf_downsample, window_nx, window_ny);
-					size_t sz_fpatches = (size_t)n_groups * window_ny * (window_nx / 2 + 1) * sizeof(cufftComplex);
+					if (!is_v2) {
+						patchSpectrumWindow(patch_w, patch_h, bfactor / (prescaling * prescaling), ccf_downsample, window_nx, window_ny);
+					}
+					const int alloc_nx = is_v2 ? patch_w : window_nx;
+					const int alloc_ny = is_v2 ? patch_h : window_ny;
+					size_t sz_fpatches = (size_t)n_groups * alloc_ny * (alloc_nx / 2 + 1) * sizeof(cufftComplex);
 					if (!d_patch_fcomplex_buffer || sz_cached_patch_fcomplex < sz_fpatches) {
 						cufftComplex *stale = d_patch_fcomplex_buffer;
                         d_patch_fcomplex_buffer = nullptr;
@@ -3749,8 +3788,12 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 
 					if (device_prep_ok) {
 						RCTIC(TIMING_PATCH_ALIGN);
-						movie_session->getPatchAlignmentWorkspace().setSpectrumWindowed(true);
-						converged = cudaAlignPatchDeviceWithWorkspace(movie_session->getPatchAlignmentWorkspace(), d_patch_fcomplex_buffer, n_groups, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, max_iter, ccf_downsample, gpu_id, logfile, false);
+						if (is_v2) {
+							converged = cudaAlignPatchDeviceV2(d_patch_fcomplex_buffer, n_groups, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, &local_confs, max_iter, ccf_downsample, gpu_id, logfile, false);
+						} else {
+							movie_session->getPatchAlignmentWorkspace().setSpectrumWindowed(true);
+							converged = cudaAlignPatchDeviceWithWorkspace(movie_session->getPatchAlignmentWorkspace(), d_patch_fcomplex_buffer, n_groups, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, max_iter, ccf_downsample, gpu_id, logfile, false);
+						}
 						RCTOC(TIMING_PATCH_ALIGN);
 					}
 				}
@@ -3947,7 +3990,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					// Peeking at the cleared slot afterwards is not sufficient; the
 					// status has to be carried out of the helper.
 					CudaFailureState fallback_prep_failure;
-					if (use_gpu && !cuda_patch_prep_done) {
+					if (use_gpu && !cuda_patch_prep_done && !(is_v2 && v2_tukey_window)) {
 						cuda_patch_prep_done = cudaPreparePatch(
 							Iframes, x_start, x_end, y_start, y_end,
 							n_groups, group_start, group_size, Fpatches,
@@ -3983,13 +4026,29 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					#pragma omp parallel for num_threads(n_threads)
 					for (int igroup = 0; igroup < n_groups; igroup++) {
 						const int tid = omp_get_thread_num();
-						Ipatches[tid].reshape(y_end - y_start, x_end - x_start); // end is not included
+						const int ph = y_end - y_start, pw = x_end - x_start;
+						Ipatches[tid].reshape(ph, pw); // end is not included
 						Ipatches[tid].initZeros();
 						RCTIC(TIMING_CLIP_PATCH);
 						for (int iframe = group_start[igroup]; iframe < group_start[igroup] + group_size[igroup]; iframe++) {
 							for (int ipy = y_start; ipy < y_end; ipy++) {
 								for (int ipx = x_start; ipx < x_end; ipx++) {
 									DIRECT_A2D_ELEM(Ipatches[tid], ipy - y_start, ipx - x_start) += DIRECT_A2D_ELEM(Iframes[iframe](), ipy, ipx);
+								}
+							}
+						}
+						if (is_v2 && v2_tukey_window) {
+							double mean_val = 0.0;
+							const size_t n_pix = (size_t)ph * pw;
+							for (int ipy = 0; ipy < ph; ipy++)
+								for (int ipx = 0; ipx < pw; ipx++)
+									mean_val += DIRECT_A2D_ELEM(Ipatches[tid], ipy, ipx);
+							mean_val = n_pix > 0 ? mean_val / (double)n_pix : 0.0;
+							for (int ipy = 0; ipy < ph; ipy++) {
+								const double wy = MotionEngineV2::tukeyValue(ipy, ph, 0.1);
+								for (int ipx = 0; ipx < pw; ipx++) {
+									const double wx = MotionEngineV2::tukeyValue(ipx, pw, 0.1);
+									DIRECT_A2D_ELEM(Ipatches[tid], ipy, ipx) = (float)((DIRECT_A2D_ELEM(Ipatches[tid], ipy, ipx) - mean_val) * wx * wy);
 								}
 							}
 						}
@@ -4005,13 +4064,25 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					RCTIC(TIMING_PATCH_ALIGN);
 #ifdef _CUDA_ENABLED
 					if (resident_retry_prep_done) {
-						converged = cudaAlignPatchDevice(retry_spectra, n_groups, patch_w, patch_h,
-							bfactor / (prescaling * prescaling), local_xshifts, local_yshifts,
-							max_iter, ccf_downsample, gpu_id, logfile, false);
+						if (is_v2) {
+							converged = cudaAlignPatchDeviceV2(retry_spectra, n_groups, patch_w, patch_h,
+								bfactor / (prescaling * prescaling), local_xshifts, local_yshifts,
+								&local_confs, max_iter, ccf_downsample, gpu_id, logfile, false);
+						} else {
+							converged = cudaAlignPatchDevice(retry_spectra, n_groups, patch_w, patch_h,
+								bfactor / (prescaling * prescaling), local_xshifts, local_yshifts,
+								max_iter, ccf_downsample, gpu_id, logfile, false);
+						}
 						HANDLE_ERROR(retry_owner.releaseAll());
 					} else
 #endif
-						converged = alignPatch(Fpatches, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, logfile);
+					{
+						if (is_v2) {
+							converged = alignPatchV2(Fpatches, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, &local_confs, logfile, false);
+						} else {
+							converged = alignPatch(Fpatches, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, logfile);
+						}
+					}
 					RCTOC(TIMING_PATCH_ALIGN);
 				}
 				if (!converged) continue;
@@ -4028,15 +4099,19 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 						patch_frames.push_back(iframe);
 						patch_xs.push_back(x_center);
 						patch_ys.push_back(y_center);
+						patch_confs.push_back(1.0);
 					}
 				} else { // only recenter to the center
 					for (int igroup = 0; igroup < n_groups; igroup++) {
 						patch_xshifts.push_back(local_xshifts[igroup] - interpolated_xshifts[0]);
 						patch_yshifts.push_back(local_yshifts[igroup] - interpolated_yshifts[0]);
-						RFLOAT middle_frame = group_start[igroup] + group_size[igroup] / 2.0;
+						RFLOAT middle_frame = is_v2
+							? (RFLOAT)(group_start[igroup] + (group_size[igroup] - 1) / 2.0)
+							: (RFLOAT)(group_start[igroup] + group_size[igroup] / 2.0);
 						patch_frames.push_back(middle_frame);
 						patch_xs.push_back(x_center);
 						patch_ys.push_back(y_center);
+						patch_confs.push_back(igroup < (int)local_confs.size() ? local_confs[igroup] : 1.0);
 					}
 				}
 			}
@@ -4063,45 +4138,84 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 			goto skip_fitting; // TODO: Refactor!
 		}
 
-		Matrix2D <RFLOAT> matA(n_obs, n_params);
-		Matrix1D <RFLOAT> vecX(n_obs), vecY(n_obs), coeffX(n_params), coeffY(n_params);
-		for (int i = 0; i < n_obs; i++) {
-			VEC_ELEM(vecX, i) = patch_xshifts[i]; VEC_ELEM(vecY, i) = patch_yshifts[i];
+		Matrix1D <RFLOAT> coeffX(n_params), coeffY(n_params);
+		bool v2_fit_used = false;
+		double v2_rms_check_x = 0.0, v2_rms_check_y = 0.0;
+		if (is_v2) {
+			std::vector<MotionEngineV2::LocalObsV2> v2_obs(n_obs);
+			for (int i = 0; i < n_obs; i++) {
+				v2_obs[i].u = patch_xs[i] / nx - 0.5;
+				v2_obs[i].v = patch_ys[i] / ny - 0.5;
+				v2_obs[i].z = patch_frames[i];
+				v2_obs[i].x = patch_xshifts[i];
+				v2_obs[i].y = patch_yshifts[i];
+				v2_obs[i].conf = (i < (int)patch_confs.size()) ? patch_confs[i] : 1.0;
+			}
+			const MotionEngineV2::LocalFitResultV2 fit = MotionEngineV2::fitLocalModelB2IRLS(v2_obs, n_frames);
+			if (fit.ok) {
+				for (int j = 0; j < n_params; j++) {
+					VEC_ELEM(coeffX, j) = fit.coeff_x[j];
+					VEC_ELEM(coeffY, j) = fit.coeff_y[j];
+				}
+				v2_fit_used = true;
+				v2_rms_check_x = fit.rms_weighted_x * prescaling;
+				v2_rms_check_y = fit.rms_weighted_y * prescaling;
+				logfile << " [v2 B2+IRLS] patches=" << fit.n_patches
+				        << " obs=" << fit.n_obs_used
+				        << " iters=" << fit.irls_iters
+				        << " outliers_downweighted=" << fit.n_outliers_downweighted
+				        << " ridge_cubic=" << fit.ridge_cubic
+				        << " sigma=" << fit.robust_sigma_px * prescaling << " px"
+				        << " rms_raw=(" << fit.rms_raw_x * prescaling << ", " << fit.rms_raw_y * prescaling << ")"
+				        << " rms_nuisance=(" << fit.rms_nuisance_x * prescaling << ", " << fit.rms_nuisance_y * prescaling << ")"
+				        << " rms_weighted=(" << v2_rms_check_x << ", " << v2_rms_check_y << ") px" << std::endl;
+			} else {
+				logfile << " [v2 B2+IRLS] declined (" << fit.reason << "); falling back to global-only." << std::endl;
+				std::cerr << fn_mic << ": v2 B2+IRLS could not fit local motion model (" << fit.reason << "). Global trajectory alone is used." << std::endl;
+				mic.model = NULL;
+				goto skip_fitting;
+			}
+		} else {
+			Matrix2D <RFLOAT> matA(n_obs, n_params);
+			Matrix1D <RFLOAT> vecX(n_obs), vecY(n_obs);
+			for (int i = 0; i < n_obs; i++) {
+				VEC_ELEM(vecX, i) = patch_xshifts[i]; VEC_ELEM(vecY, i) = patch_yshifts[i];
 
-			const RFLOAT x = patch_xs[i] / nx - 0.5;
-			const RFLOAT y = patch_ys[i] / ny - 0.5;
-			const RFLOAT z = patch_frames[i];
-			const RFLOAT x2 = x * x, y2 = y * y, xy = x * y, z2 = z * z;
-			const RFLOAT z3 = z2 * z;
+				const RFLOAT x = patch_xs[i] / nx - 0.5;
+				const RFLOAT y = patch_ys[i] / ny - 0.5;
+				const RFLOAT z = patch_frames[i];
+				const RFLOAT x2 = x * x, y2 = y * y, xy = x * y, z2 = z * z;
+				const RFLOAT z3 = z2 * z;
 
-			MAT_ELEM(matA, i, 0)  =      z;
-			MAT_ELEM(matA, i, 1)  =      z2;
-			MAT_ELEM(matA, i, 2)  =      z3;
+				MAT_ELEM(matA, i, 0)  =      z;
+				MAT_ELEM(matA, i, 1)  =      z2;
+				MAT_ELEM(matA, i, 2)  =      z3;
 
-			MAT_ELEM(matA, i, 3)  = x  * z;
-			MAT_ELEM(matA, i, 4)  = x  * z2;
-			MAT_ELEM(matA, i, 5)  = x  * z3;
+				MAT_ELEM(matA, i, 3)  = x  * z;
+				MAT_ELEM(matA, i, 4)  = x  * z2;
+				MAT_ELEM(matA, i, 5)  = x  * z3;
 
-			MAT_ELEM(matA, i, 6)  = x2 * z;
-			MAT_ELEM(matA, i, 7)  = x2 * z2;
-			MAT_ELEM(matA, i, 8)  = x2 * z3;
+				MAT_ELEM(matA, i, 6)  = x2 * z;
+				MAT_ELEM(matA, i, 7)  = x2 * z2;
+				MAT_ELEM(matA, i, 8)  = x2 * z3;
 
-			MAT_ELEM(matA, i, 9)  = y  * z;
-			MAT_ELEM(matA, i, 10) = y  * z2;
-			MAT_ELEM(matA, i, 11) = y  * z3;
+				MAT_ELEM(matA, i, 9)  = y  * z;
+				MAT_ELEM(matA, i, 10) = y  * z2;
+				MAT_ELEM(matA, i, 11) = y  * z3;
 
-			MAT_ELEM(matA, i, 12) = y2 * z;
-			MAT_ELEM(matA, i, 13) = y2 * z2;
-			MAT_ELEM(matA, i, 14) = y2 * z3;
+				MAT_ELEM(matA, i, 12) = y2 * z;
+				MAT_ELEM(matA, i, 13) = y2 * z2;
+				MAT_ELEM(matA, i, 14) = y2 * z3;
 
-			MAT_ELEM(matA, i, 15) = xy * z;
-			MAT_ELEM(matA, i, 16) = xy * z2;
-			MAT_ELEM(matA, i, 17) = xy * z3;
+				MAT_ELEM(matA, i, 15) = xy * z;
+				MAT_ELEM(matA, i, 16) = xy * z2;
+				MAT_ELEM(matA, i, 17) = xy * z3;
+			}
+
+			const RFLOAT EPS = 1e-10;
+			solve(matA, vecX, coeffX, EPS);
+			solve(matA, vecY, coeffY, EPS);
 		}
-
-		const RFLOAT EPS = 1e-10;
-		solve(matA, vecX, coeffX, EPS);
-		solve(matA, vecY, coeffY, EPS);
 
 #ifdef DEBUG_OWN
 		std::cout << "Polynomial fitting coefficients for X and Y:" << std::endl;
@@ -4176,7 +4290,9 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		}
 		rms_x = std::sqrt(rms_x / n_obs) * prescaling; rms_y = std::sqrt(rms_y / n_obs) * prescaling;
 		logfile << std::endl << "Polynomial fit RMSD: X = " << rms_x << " px Y = " << rms_y << " px" << std::endl;
-		if (rms_x >= fit_rmsd_threshold || rms_y >= fit_rmsd_threshold) {
+		const RFLOAT check_rms_x = v2_fit_used ? v2_rms_check_x : rms_x;
+		const RFLOAT check_rms_y = v2_fit_used ? v2_rms_check_y : rms_y;
+		if (check_rms_x >= fit_rmsd_threshold || check_rms_y >= fit_rmsd_threshold) {
 			logfile << "The polynomial motion model did not explain the observation very well." << std::endl;
 			logfile << "Local correction is disabled for this micrograph." << std::endl;
 			delete mic.model;
@@ -4225,7 +4341,9 @@ skip_fitting:
 			Image<float> *p_odd = even_odd_split ? &Iref_odd : nullptr;
 			RCTIC(TIMING_REAL_SPACE_INTERPOLATION);
 			logfile << "Summing frames before dose weighting (CUDA in-VRAM)..." << std::endl;
-			cuda_unweighted_done = movie_session->reconstructUnweighted(Iref, p_even, p_odd, poly_model);
+			cuda_unweighted_done = is_v2
+				? movie_session->reconstructUnweightedV2(Iref, p_even, p_odd, poly_model)
+				: movie_session->reconstructUnweighted(Iref, p_even, p_odd, poly_model);
 			RCTOC(TIMING_REAL_SPACE_INTERPOLATION);
 			if (!cuda_unweighted_done)
 				refuse_fallback_if_fatal(movie_session->getFailureState(), "resident unweighted reconstruction");
@@ -4239,7 +4357,9 @@ skip_fitting:
 			RCTIC(TIMING_REAL_SPACE_INTERPOLATION);
 			logfile << "Summing frames before dose weighting (CUDA)..." << std::endl;
 			CudaFailureState reconstruction_failure;
-			cuda_unweighted_done = cudaRealSpaceInterpolation(Iref, p_even, p_odd, Iframes, poly_model, gpu_id, logfile, &reconstruction_failure);
+			cuda_unweighted_done = is_v2
+				? cudaRealSpaceInterpolationV2(Iref, p_even, p_odd, Iframes, poly_model, gpu_id, logfile, &reconstruction_failure)
+				: cudaRealSpaceInterpolation(Iref, p_even, p_odd, Iframes, poly_model, gpu_id, logfile, &reconstruction_failure);
 			RCTOC(TIMING_REAL_SPACE_INTERPOLATION);
 			if (!cuda_unweighted_done)
 				refuse_fallback_if_fatal(reconstruction_failure, "unweighted reconstruction");
@@ -4339,6 +4459,23 @@ skip_fitting:
 		// the CPU/fallback block below always zeroes Iref() before accumulating.
 		FrameBufferPool::instance().acquire(Iref(), ny, nx);
 
+		// Compute per-frame intra-frame velocity vectors for blur-aware anisotropic weighting.
+		std::vector<double> blur_vx, blur_vy;
+		if (do_blur_weighting) {
+			std::vector<double> sx_d(n_frames, 0.0), sy_d(n_frames, 0.0);
+			for (int i = 0; i < n_frames && i < (int)xshifts.size(); ++i) {
+				sx_d[i] = (double)xshifts[i];
+				sy_d[i] = (double)yshifts[i];
+			}
+			MotionEngineV2::computeFrameVelocities(sx_d, sy_d, blur_vx, blur_vy);
+			double max_speed = 0.0;
+			for (int i = 0; i < n_frames; ++i)
+				max_speed = std::max(max_speed, std::hypot(blur_vx[i], blur_vy[i]));
+			logfile << "Blur-aware anisotropic frame weighting enabled (mode="
+			        << (blur_signed ? "signed" : "positive")
+			        << ", max_speed=" << max_speed << " px/frame)" << std::endl;
+		}
+
 #ifdef _CUDA_ENABLED
 		bool cuda_dw_done = false;
 		if (movie_session) {
@@ -4349,7 +4486,13 @@ skip_fitting:
 			logfile << "Dose weighting and summing frames (CUDA in-VRAM)..." << std::endl;
 			// Nothing reads the real-space frames after dose weighting unless the
 			// pre-dose-weighting sum is needed, so DW may use them as scratch.
-			cuda_dw_done = movie_session->reconstructDoseWeighted(Iref, doses, angpix * prescaling, poly_model, !pre_dw_sum_needed);
+			if (is_v2 || do_blur_weighting) {
+				cuda_dw_done = movie_session->reconstructDoseWeightedV2(Iref, doses, angpix * prescaling, poly_model,
+					do_blur_weighting, do_blur_weighting ? &blur_vx : nullptr, do_blur_weighting ? &blur_vy : nullptr,
+					blur_signed, !pre_dw_sum_needed);
+			} else {
+				cuda_dw_done = movie_session->reconstructDoseWeighted(Iref, doses, angpix * prescaling, poly_model, !pre_dw_sum_needed);
+			}
 			if (!cuda_dw_done)
 				refuse_fallback_if_fatal(movie_session->getFailureState(), "resident dose-weighted reconstruction");
 		} else if (use_gpu) {
@@ -4359,7 +4502,13 @@ skip_fitting:
 			}
 			logfile << "Dose weighting and summing frames (CUDA)..." << std::endl;
 			CudaFailureState reconstruction_failure;
-			cuda_dw_done = cudaDoseWeightAndInterpolate(Fframes, Iref, doses, angpix * prescaling, poly_model, gpu_id, logfile, &reconstruction_failure);
+			if (is_v2 || do_blur_weighting) {
+				cuda_dw_done = cudaDoseWeightAndInterpolateV2(Fframes, Iref, doses, angpix * prescaling, poly_model, gpu_id, logfile,
+					do_blur_weighting, do_blur_weighting ? &blur_vx : nullptr, do_blur_weighting ? &blur_vy : nullptr,
+					blur_signed, &reconstruction_failure);
+			} else {
+				cuda_dw_done = cudaDoseWeightAndInterpolate(Fframes, Iref, doses, angpix * prescaling, poly_model, gpu_id, logfile, &reconstruction_failure);
+			}
 			if (!cuda_dw_done)
 				refuse_fallback_if_fatal(reconstruction_failure, "dose-weighted reconstruction");
 		}
@@ -4378,7 +4527,11 @@ skip_fitting:
 			}
 #endif
 			RCTIC(TIMING_DW_WEIGHT);
-			doseWeighting(Fframes, doses, angpix * prescaling);
+			if (do_blur_weighting) {
+				doseWeightingBlurAware(Fframes, doses, angpix * prescaling, blur_vx, blur_vy, blur_signed);
+			} else {
+				doseWeighting(Fframes, doses, angpix * prescaling);
+			}
 			RCTOC(TIMING_DW_WEIGHT);
 
 			// Update real space images
@@ -4536,7 +4689,10 @@ void MotioncorrRunner::realSpaceInterpolation_withoutsum(std::vector<Image<float
 		}
 	} else if (model_version == MOTION_MODEL_THIRD_ORDER_POLYNOMIAL) { // Optimised code
 		ThirdOrderPolynomialModel *polynomial_model = (ThirdOrderPolynomialModel*)model;
-		realSpaceInterpolation_ThirdOrderPolynomial_withoutsum(Ialignedframes, Iframes, *polynomial_model, logfile, frame_offset);
+		if (motion_engine == MotionEngineV2::ENGINE_V2)
+			realSpaceInterpolation_ThirdOrderPolynomial_withoutsum_V2(Ialignedframes, Iframes, *polynomial_model, logfile, frame_offset);
+		else
+			realSpaceInterpolation_ThirdOrderPolynomial_withoutsum(Ialignedframes, Iframes, *polynomial_model, logfile, frame_offset);
 	} else { // general code
 		const int nx = XSIZE(Iframes[0]()), ny = YSIZE(Iframes[0]());
 		for (int iframe = 0; iframe < n_frames; iframe++) {
@@ -4714,7 +4870,10 @@ void MotioncorrRunner::realSpaceInterpolation(Image <float> &Isum, std::vector<I
 		}
 	} else if (model_version == MOTION_MODEL_THIRD_ORDER_POLYNOMIAL) { // Optimised code
 		ThirdOrderPolynomialModel *polynomial_model = (ThirdOrderPolynomialModel*)model;
-		realSpaceInterpolation_ThirdOrderPolynomial(Isum, Iframes, *polynomial_model, logfile);
+		if (motion_engine == MotionEngineV2::ENGINE_V2)
+			realSpaceInterpolation_ThirdOrderPolynomial_V2(Isum, Iframes, *polynomial_model, logfile);
+		else
+			realSpaceInterpolation_ThirdOrderPolynomial(Isum, Iframes, *polynomial_model, logfile);
 	} else { // general code
 		const int nx = XSIZE(Iframes[0]()), ny = YSIZE(Iframes[0]());
 		for (int iframe = 0; iframe < n_frames; iframe++) {
@@ -5497,6 +5656,421 @@ void MotioncorrRunner::fillDefectMask(MultidimArray<bool> &bBad, FileName fn_def
 		{
 			if (DIRECT_MULTIDIM_ELEM(Idefect(), n) != 0)
 				DIRECT_MULTIDIM_ELEM(bBad, n) = true;
+		}
+	}
+}
+
+// ============================================================================
+// MotionCorr v2 CPU implementations (isolated from v1 above)
+// ============================================================================
+
+bool MotioncorrRunner::alignGlobalConsecutiveV2(
+	std::vector<MultidimArray<fComplex> > &Fframes,
+	const int pnx, const int pny, const RFLOAT scaled_B,
+	std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts,
+	std::ostream &logfile)
+{
+	const int n_frames = (int)xshifts.size();
+	if (n_frames < 2) return true;
+	const int nfx = XSIZE(Fframes[0]), nfy = YSIZE(Fframes[0]);
+
+	int ccf_nx = MotionEngineV2::findGoodSize(std::min(pnx, 512));
+	int ccf_ny = MotionEngineV2::findGoodSize(std::min(pny, 512));
+	if (ccf_nx > pnx) ccf_nx = pnx;
+	if (ccf_ny > pny) ccf_ny = pny;
+	if (ccf_nx % 2 == 1) ccf_nx--;
+	if (ccf_ny % 2 == 1) ccf_ny--;
+	const int ccf_nfx = ccf_nx / 2 + 1, ccf_nfy = ccf_ny, ccf_nfy_half = ccf_ny / 2;
+	const double ccf_scale_x = (double)pnx / (double)ccf_nx;
+	const double ccf_scale_y = (double)pny / (double)ccf_ny;
+	const int search_range = std::max(0, std::min(ccf_nx / 2 - 1, ccf_ny / 2 - 1));
+	const double coarse_B = std::min((double)scaled_B, 250.0);
+
+	MultidimArray<float> weight(ccf_nfy, ccf_nfx);
+	for (int y = 0; y < ccf_nfy; ++y) {
+		const int ly = (y > ccf_nfy_half) ? (y - ccf_nfy) : y;
+		const double ky = (double)ly / (double)pny;
+		for (int x = 0; x < ccf_nfx; ++x) {
+			const double kx = (double)x / (double)pnx;
+			DIRECT_A2D_ELEM(weight, y, x) = (float)std::exp(-2.0 * coarse_B * (kx * kx + ky * ky));
+		}
+	}
+
+	const int n_pairs = n_frames - 1;
+	std::vector<double> dx(n_pairs, 0.0), dy(n_pairs, 0.0);
+	std::vector<MultidimArray<fComplex> > Fccs(n_threads);
+	std::vector<Image<float> > Iccs(n_threads);
+	for (int t = 0; t < n_threads; ++t) {
+		Fccs[t].reshape(ccf_nfy, ccf_nfx);
+		Iccs[t]().reshape(ccf_ny, ccf_nx);
+	}
+
+	#pragma omp parallel for num_threads(n_threads)
+	for (int p = 0; p < n_pairs; ++p) {
+		const int tid = omp_get_thread_num();
+		for (int y = 0; y < ccf_nfy; ++y) {
+			const int ly = (y > ccf_nfy_half) ? (y - ccf_nfy + nfy) : y;
+			for (int x = 0; x < ccf_nfx; ++x) {
+				DIRECT_A2D_ELEM(Fccs[tid], y, x) =
+					DIRECT_A2D_ELEM(Fframes[p], ly, x) *
+					DIRECT_A2D_ELEM(Fframes[p + 1], ly, x).conj() *
+					DIRECT_A2D_ELEM(weight, y, x);
+			}
+		}
+		DIRECT_A2D_ELEM(Fccs[tid], 0, 0) = fComplex(0, 0);
+		NewFFT::inverseFourierTransform(Fccs[tid], Iccs[tid]());
+
+		double maxval = -1e30;
+		int posx = 0, posy = 0;
+		for (int y = -search_range; y <= search_range; ++y) {
+			const int iy = (y < 0) ? (ccf_ny + y) : y;
+			for (int x = -search_range; x <= search_range; ++x) {
+				const int ix = (x < 0) ? (ccf_nx + x) : x;
+				const double val = DIRECT_A2D_ELEM(Iccs[tid](), iy, ix);
+				if (val > maxval) {
+					posx = x; posy = y; maxval = val;
+				}
+			}
+		}
+		const float *map = &DIRECT_A2D_ELEM(Iccs[tid](), 0, 0);
+		const int width = 2 * search_range + 1;
+		const int winner = (posy + search_range) * width + posx + search_range;
+		for (int i = 0; i < winner; ++i) {
+			const int x = i % width - search_range, y = i / width - search_range;
+			if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, posx, posy, (float)maxval)) {
+				posx = x; posy = y;
+				maxval = mc_ccf::sample(map, ccf_nx, ccf_ny, x, y);
+				break;
+			}
+		}
+		const int ipx_n = (posx - 1 < 0) ? (ccf_nx + posx - 1) : (posx - 1);
+		const int ipx   = (posx < 0)     ? (ccf_nx + posx)     : posx;
+		const int ipx_p = (posx + 1 < 0) ? (ccf_nx + posx + 1) : (posx + 1);
+		const int ipy_n = (posy - 1 < 0) ? (ccf_ny + posy - 1) : (posy - 1);
+		const int ipy   = (posy < 0)     ? (ccf_ny + posy)     : posy;
+		const int ipy_p = (posy + 1 < 0) ? (ccf_ny + posy + 1) : (posy + 1);
+		const double sub_x = MotionEngineV2::guardedSubpixelOffset(
+			DIRECT_A2D_ELEM(Iccs[tid](), ipy, ipx_n), maxval, DIRECT_A2D_ELEM(Iccs[tid](), ipy, ipx_p));
+		const double sub_y = MotionEngineV2::guardedSubpixelOffset(
+			DIRECT_A2D_ELEM(Iccs[tid](), ipy_n, ipx), maxval, DIRECT_A2D_ELEM(Iccs[tid](), ipy_p, ipx));
+		dx[p] = (posx + sub_x) * ccf_scale_x;
+		dy[p] = (posy + sub_y) * ccf_scale_y;
+	}
+
+	std::vector<double> cum_x(n_frames, 0.0), cum_y(n_frames, 0.0);
+	for (int i = 1; i < n_frames; ++i) {
+		cum_x[i] = cum_x[i - 1] + dx[i - 1];
+		cum_y[i] = cum_y[i - 1] + dy[i - 1];
+		xshifts[i] += cum_x[i];
+		yshifts[i] += cum_y[i];
+	}
+	#pragma omp parallel for num_threads(n_threads)
+	for (int i = 1; i < n_frames; ++i) {
+		shiftNonSquareImageInFourierTransform(Fframes[i], -cum_x[i] / pnx, -cum_y[i] / pny);
+	}
+	logfile << " [v2] Coarse consecutive-frame capture (" << ccf_nx << "x" << ccf_ny
+	        << ", total shift = (" << cum_x[n_frames - 1] << ", " << cum_y[n_frames - 1] << ") px)" << std::endl;
+	return true;
+}
+
+bool MotioncorrRunner::alignPatchV2(
+	std::vector<MultidimArray<fComplex> > &Fframes,
+	const int pnx, const int pny, const RFLOAT scaled_B,
+	std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts,
+	std::vector<double> *confidences,
+	std::ostream &logfile, bool is_global)
+{
+	if (pny % 2 == 1 || pnx % 2 == 1) REPORT_ERROR("Patch size must be even");
+	const int n_frames = (int)xshifts.size();
+	if (n_frames == 0) return true;
+	const int nfx = XSIZE(Fframes[0]), nfy = YSIZE(Fframes[0]);
+
+	const MotionEngineV2::CcfGeometry geo =
+		MotionEngineV2::isotropicCcfGeometry(pnx, pny, (double)scaled_B, (double)ccf_downsample);
+	const int ccf_nx = geo.ccf_nx, ccf_ny = geo.ccf_ny, search_range = geo.search_range;
+	const int ccf_nfx = ccf_nx / 2 + 1, ccf_nfy = ccf_ny, ccf_nfy_half = ccf_ny / 2;
+	const RFLOAT tolerance = 0.5;
+
+	MultidimArray<fComplex> Fref(ccf_nfy, ccf_nfx);
+	MultidimArray<float> weight(ccf_nfy, ccf_nfx);
+	std::vector<MultidimArray<fComplex> > Fccs(n_threads);
+	std::vector<Image<float> > Iccs(n_threads);
+	for (int i = 0; i < n_threads; ++i) {
+		Iccs[i]().reshape(ccf_ny, ccf_nx);
+		Fccs[i].reshape(ccf_nfy, ccf_nfx);
+	}
+
+	#pragma omp parallel for num_threads(n_threads)
+	for (int y = 0; y < ccf_nfy; ++y) {
+		const int ly = (y > ccf_nfy_half) ? (y - ccf_nfy) : y;
+		const double ky = (double)ly / (double)pny;
+		for (int x = 0; x < ccf_nfx; ++x) {
+			const double kx = (double)x / (double)pnx;
+			DIRECT_A2D_ELEM(weight, y, x) = (float)std::exp(-2.0 * (double)scaled_B * (kx * kx + ky * ky));
+		}
+	}
+
+	auto run_iters = [&](int iters, bool &hit_boundary, std::vector<double> &out_snr) -> bool {
+		bool conv = false;
+		hit_boundary = false;
+		out_snr.assign(n_frames, 0.0);
+		std::vector<RFLOAT> cur_x(n_frames, 0), cur_y(n_frames, 0);
+		const int margin = (search_range > 4) ? 2 : 0;
+
+		for (int iter = 1; iter <= iters; ++iter) {
+			Fref.initZeros();
+			#pragma omp parallel for num_threads(n_threads)
+			for (int y = 0; y < ccf_nfy; ++y) {
+				const int ly = (y > ccf_nfy_half) ? (y - ccf_nfy + nfy) : y;
+				for (int x = 0; x < ccf_nfx; ++x) {
+					for (int iframe = 0; iframe < n_frames; ++iframe) {
+						DIRECT_A2D_ELEM(Fref, y, x) += DIRECT_A2D_ELEM(Fframes[iframe], ly, x);
+					}
+				}
+			}
+
+			int iter_hit = 0;
+			#pragma omp parallel for num_threads(n_threads) reduction(|:iter_hit)
+			for (int iframe = 0; iframe < n_frames; ++iframe) {
+				const int tid = omp_get_thread_num();
+				for (int y = 0; y < ccf_nfy; ++y) {
+					const int ly = (y > ccf_nfy_half) ? (y - ccf_nfy + nfy) : y;
+					for (int x = 0; x < ccf_nfx; ++x) {
+						DIRECT_A2D_ELEM(Fccs[tid], y, x) =
+							(DIRECT_A2D_ELEM(Fref, y, x) - DIRECT_A2D_ELEM(Fframes[iframe], ly, x)) *
+							DIRECT_A2D_ELEM(Fframes[iframe], ly, x).conj() *
+							DIRECT_A2D_ELEM(weight, y, x);
+					}
+				}
+				DIRECT_A2D_ELEM(Fccs[tid], 0, 0) = fComplex(0, 0);
+				NewFFT::inverseFourierTransform(Fccs[tid], Iccs[tid]());
+
+				double maxval = -1e30;
+				int posx = 0, posy = 0;
+				for (int y = -search_range; y <= search_range; ++y) {
+					const int iy = (y < 0) ? (ccf_ny + y) : y;
+					for (int x = -search_range; x <= search_range; ++x) {
+						const int ix = (x < 0) ? (ccf_nx + x) : x;
+						const double val = DIRECT_A2D_ELEM(Iccs[tid](), iy, ix);
+						if (val > maxval) {
+							posx = x; posy = y; maxval = val;
+						}
+					}
+				}
+				const float *map = &DIRECT_A2D_ELEM(Iccs[tid](), 0, 0);
+				const int width = 2 * search_range + 1;
+				const int winner = (posy + search_range) * width + posx + search_range;
+				for (int i = 0; i < winner; ++i) {
+					const int x = i % width - search_range, y = i / width - search_range;
+					if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, posx, posy, (float)maxval)) {
+						posx = x; posy = y;
+						maxval = mc_ccf::sample(map, ccf_nx, ccf_ny, x, y);
+						break;
+					}
+				}
+
+				if (std::abs(posx) >= search_range - margin || std::abs(posy) >= search_range - margin) {
+					iter_hit |= 1;
+				}
+				out_snr[iframe] = MotionEngineV2::computePeakSnr(map, ccf_nx, ccf_ny, search_range, posx, posy, maxval);
+
+				const int ipx_n = (posx - 1 < 0) ? (ccf_nx + posx - 1) : (posx - 1);
+				const int ipx   = (posx < 0)     ? (ccf_nx + posx)     : posx;
+				const int ipx_p = (posx + 1 < 0) ? (ccf_nx + posx + 1) : (posx + 1);
+				const int ipy_n = (posy - 1 < 0) ? (ccf_ny + posy - 1) : (posy - 1);
+				const int ipy   = (posy < 0)     ? (ccf_ny + posy)     : posy;
+				const int ipy_p = (posy + 1 < 0) ? (ccf_ny + posy + 1) : (posy + 1);
+
+				const double sub_x = MotionEngineV2::guardedSubpixelOffset(
+					DIRECT_A2D_ELEM(Iccs[tid](), ipy, ipx_n), maxval, DIRECT_A2D_ELEM(Iccs[tid](), ipy, ipx_p));
+				const double sub_y = MotionEngineV2::guardedSubpixelOffset(
+					DIRECT_A2D_ELEM(Iccs[tid](), ipy_n, ipx), maxval, DIRECT_A2D_ELEM(Iccs[tid](), ipy_p, ipx));
+				cur_x[iframe] = (RFLOAT)((posx + sub_x) * geo.ccf_scale_x);
+				cur_y[iframe] = (RFLOAT)((posy + sub_y) * geo.ccf_scale_y);
+			}
+			if (iter_hit) hit_boundary = true;
+
+			RFLOAT x_sumsq = 0, y_sumsq = 0;
+			for (int iframe = n_frames - 1; iframe >= 0; --iframe) {
+				cur_x[iframe] -= cur_x[0];
+				cur_y[iframe] -= cur_y[0];
+				x_sumsq += cur_x[iframe] * cur_x[iframe];
+				y_sumsq += cur_y[iframe] * cur_y[iframe];
+			}
+			cur_x[0] = 0; cur_y[0] = 0;
+			for (int iframe = 0; iframe < n_frames; ++iframe) {
+				xshifts[iframe] += cur_x[iframe];
+				yshifts[iframe] += cur_y[iframe];
+			}
+			#pragma omp parallel for num_threads(n_threads)
+			for (int iframe = 1; iframe < n_frames; ++iframe) {
+				shiftNonSquareImageInFourierTransform(Fframes[iframe], -cur_x[iframe] / pnx, -cur_y[iframe] / pny);
+			}
+			const RFLOAT rmsd = std::sqrt((x_sumsq + y_sumsq) / n_frames);
+			logfile << " Iteration " << iter << ": RMSD = " << rmsd << " px" << std::endl;
+			if (rmsd < tolerance) {
+				conv = true;
+				break;
+			}
+		}
+		return conv;
+	};
+
+	bool hit_boundary = false;
+	std::vector<double> snr;
+	bool converged = run_iters(max_iter, hit_boundary, snr);
+
+	if (is_global && (!converged || hit_boundary) && n_frames >= 2) {
+		logfile << " [v2] Global alignment " << (hit_boundary ? "saturated search_range" : "did not converge")
+		        << "; running coarse consecutive-frame capture + refinement." << std::endl;
+		alignGlobalConsecutiveV2(Fframes, pnx, pny, scaled_B, xshifts, yshifts, logfile);
+		bool hit2 = false;
+		converged = run_iters(std::max(max_iter, 8), hit2, snr);
+	}
+
+	if (confidences) {
+		confidences->resize(n_frames);
+		for (int i = 0; i < n_frames; ++i) {
+			(*confidences)[i] = MotionEngineV2::peakSnrToConfidence(snr[i]);
+		}
+	}
+	return converged;
+}
+
+void MotioncorrRunner::doseWeightingBlurAware(
+	std::vector<MultidimArray<fComplex> > &Fframes,
+	std::vector<RFLOAT> doses, RFLOAT apix,
+	const std::vector<double> &vel_x,
+	const std::vector<double> &vel_y,
+	bool blur_signed_mode)
+{
+	const int nfx = XSIZE(Fframes[0]), nfy = YSIZE(Fframes[0]);
+	const int nfy_half = nfy / 2;
+	const double nx_d = (double)(nfx - 1) * 2.0; // assuming nx is even
+	const double ny_d = (double)nfy;
+	const int n_frames = (int)Fframes.size();
+	const double A = 0.245, B = -1.665, C = 2.81;
+
+	#pragma omp parallel for num_threads(n_threads)
+	for (int y = 0; y < nfy; ++y) {
+		const int ly = (y > nfy_half) ? (y - nfy) : y;
+		const double ky = (double)ly / ny_d;
+		for (int x = 0; x < nfx; ++x) {
+			if (x == 0 && ly == 0) {
+				const double inv_n = 1.0 / std::sqrt((double)n_frames);
+				for (int iframe = 0; iframe < n_frames; ++iframe) {
+					DIRECT_A2D_ELEM(Fframes[iframe], y, x) *= inv_n;
+				}
+				continue;
+			}
+			const double kx = (double)x / nx_d;
+			const double dinv = std::sqrt(kx * kx + ky * ky) / (double)apix;
+			const double Ne = (A * std::pow(dinv, B) + C) * 2.0;
+			double sum_w2 = 0.0;
+			for (int iframe = 0; iframe < n_frames; ++iframe) {
+				const double a = std::exp(-(double)doses[iframe] / Ne);
+				double h = MotionEngineV2::blurSinc(kx * vel_x[iframe] + ky * vel_y[iframe]);
+				if (!blur_signed_mode && h < 0.0) h = 0.0;
+				const double w = a * h;
+				sum_w2 += w * w;
+				DIRECT_A2D_ELEM(Fframes[iframe], y, x) *= w;
+			}
+			const double norm = std::sqrt(sum_w2 + 1e-12);
+			for (int iframe = 0; iframe < n_frames; ++iframe) {
+				DIRECT_A2D_ELEM(Fframes[iframe], y, x) /= norm;
+			}
+		}
+	}
+}
+
+void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial_V2(
+	Image<float> &Isum, std::vector<Image<float> > &Iframes,
+	ThirdOrderPolynomialModel &model, std::ostream &logfile)
+{
+	const int n_frames = (int)Iframes.size();
+	const int nx = XSIZE(Iframes[0]()), ny = YSIZE(Iframes[0]());
+	const Matrix1D<RFLOAT> coeffX = model.coeffX, coeffY = model.coeffY;
+
+	for (int iframe = 0; iframe < n_frames; ++iframe) {
+		logfile << "." << std::flush;
+		const double z = (double)iframe, z2 = z * z, z3 = z * z2;
+		const double x_C0 = coeffX(0)  * z + coeffX(1)  * z2 + coeffX(2)  * z3;
+		const double x_C1 = coeffX(3)  * z + coeffX(4)  * z2 + coeffX(5)  * z3;
+		const double x_C2 = coeffX(6)  * z + coeffX(7)  * z2 + coeffX(8)  * z3;
+		const double x_C3 = coeffX(9)  * z + coeffX(10) * z2 + coeffX(11) * z3;
+		const double x_C4 = coeffX(12) * z + coeffX(13) * z2 + coeffX(14) * z3;
+		const double x_C5 = coeffX(15) * z + coeffX(16) * z2 + coeffX(17) * z3;
+		const double y_C0 = coeffY(0)  * z + coeffY(1)  * z2 + coeffY(2)  * z3;
+		const double y_C1 = coeffY(3)  * z + coeffY(4)  * z2 + coeffY(5)  * z3;
+		const double y_C2 = coeffY(6)  * z + coeffY(7)  * z2 + coeffY(8)  * z3;
+		const double y_C3 = coeffY(9)  * z + coeffY(10) * z2 + coeffY(11) * z3;
+		const double y_C4 = coeffY(12) * z + coeffY(13) * z2 + coeffY(14) * z3;
+		const double y_C5 = coeffY(15) * z + coeffY(16) * z2 + coeffY(17) * z3;
+
+		#pragma omp parallel for num_threads(n_threads)
+		for (int iy = 0; iy < ny; ++iy) {
+			const double y = (double)iy / (double)ny - 0.5;
+			for (int ix = 0; ix < nx; ++ix) {
+				const double x = (double)ix / (double)nx - 0.5;
+				const double x_fitted = x_C0 + (x_C1 + x_C2 * x) * x + (x_C3 + x_C4 * y + x_C5 * x) * y;
+				const double y_fitted = y_C0 + (y_C1 + y_C2 * x) * x + (y_C3 + y_C4 * y + y_C5 * x) * y;
+				int x0, x1, y0, y1;
+				float fx, fy;
+				MotionEngineV2::clampBilinearCoords((double)ix - x_fitted, (double)iy - y_fitted, nx, ny, x0, x1, y0, y1, fx, fy);
+				const float d00 = DIRECT_A2D_ELEM(Iframes[iframe](), y0, x0);
+				const float d01 = DIRECT_A2D_ELEM(Iframes[iframe](), y0, x1);
+				const float d10 = DIRECT_A2D_ELEM(Iframes[iframe](), y1, x0);
+				const float d11 = DIRECT_A2D_ELEM(Iframes[iframe](), y1, x1);
+				const float dx0 = d00 + (d01 - d00) * fx;
+				const float dx1 = d10 + (d11 - d10) * fx;
+				DIRECT_A2D_ELEM(Isum(), iy, ix) += dx0 + (dx1 - dx0) * fy;
+			}
+		}
+	}
+}
+
+void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial_withoutsum_V2(
+	std::vector<Image<float> > &Ialignedframes, std::vector<Image<float> > &Iframes,
+	ThirdOrderPolynomialModel &model, std::ostream &logfile, int frame_offset)
+{
+	const int n_frames = (int)Iframes.size();
+	const int nx = XSIZE(Iframes[0]()), ny = YSIZE(Iframes[0]());
+	const Matrix1D<RFLOAT> coeffX = model.coeffX, coeffY = model.coeffY;
+
+	for (int iframe = 0; iframe < n_frames; ++iframe) {
+		logfile << "." << std::flush;
+		const double z = (double)(iframe + frame_offset), z2 = z * z, z3 = z * z2;
+		const double x_C0 = coeffX(0)  * z + coeffX(1)  * z2 + coeffX(2)  * z3;
+		const double x_C1 = coeffX(3)  * z + coeffX(4)  * z2 + coeffX(5)  * z3;
+		const double x_C2 = coeffX(6)  * z + coeffX(7)  * z2 + coeffX(8)  * z3;
+		const double x_C3 = coeffX(9)  * z + coeffX(10) * z2 + coeffX(11) * z3;
+		const double x_C4 = coeffX(12) * z + coeffX(13) * z2 + coeffX(14) * z3;
+		const double x_C5 = coeffX(15) * z + coeffX(16) * z2 + coeffX(17) * z3;
+		const double y_C0 = coeffY(0)  * z + coeffY(1)  * z2 + coeffY(2)  * z3;
+		const double y_C1 = coeffY(3)  * z + coeffY(4)  * z2 + coeffY(5)  * z3;
+		const double y_C2 = coeffY(6)  * z + coeffY(7)  * z2 + coeffY(8)  * z3;
+		const double y_C3 = coeffY(9)  * z + coeffY(10) * z2 + coeffY(11) * z3;
+		const double y_C4 = coeffY(12) * z + coeffY(13) * z2 + coeffY(14) * z3;
+		const double y_C5 = coeffY(15) * z + coeffY(16) * z2 + coeffY(17) * z3;
+
+		#pragma omp parallel for num_threads(n_threads)
+		for (int iy = 0; iy < ny; ++iy) {
+			const double y = (double)iy / (double)ny - 0.5;
+			for (int ix = 0; ix < nx; ++ix) {
+				const double x = (double)ix / (double)nx - 0.5;
+				const double x_fitted = x_C0 + (x_C1 + x_C2 * x) * x + (x_C3 + x_C4 * y + x_C5 * x) * y;
+				const double y_fitted = y_C0 + (y_C1 + y_C2 * x) * x + (y_C3 + y_C4 * y + y_C5 * x) * y;
+				int x0, x1, y0, y1;
+				float fx, fy;
+				MotionEngineV2::clampBilinearCoords((double)ix - x_fitted, (double)iy - y_fitted, nx, ny, x0, x1, y0, y1, fx, fy);
+				const float d00 = DIRECT_A2D_ELEM(Iframes[iframe](), y0, x0);
+				const float d01 = DIRECT_A2D_ELEM(Iframes[iframe](), y0, x1);
+				const float d10 = DIRECT_A2D_ELEM(Iframes[iframe](), y1, x0);
+				const float d11 = DIRECT_A2D_ELEM(Iframes[iframe](), y1, x1);
+				const float dx0 = d00 + (d01 - d00) * fx;
+				const float dx1 = d10 + (d11 - d10) * fx;
+				DIRECT_A2D_ELEM(Ialignedframes[iframe](), iy, ix) += dx0 + (dx1 - dx0) * fy;
+			}
 		}
 	}
 }

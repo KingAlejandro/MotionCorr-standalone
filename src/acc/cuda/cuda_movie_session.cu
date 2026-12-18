@@ -2354,7 +2354,8 @@ bool CudaMovieSession::releasePatchAlignmentWorkspace() {
 }
 
 bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_groups,
-                                         RFLOAT scaled_B, RFLOAT ccf_downsample) {
+                                         RFLOAT scaled_B, RFLOAT ccf_downsample,
+                                         bool v2_mode) {
     if (!is_initialized || failure_state.isPoisoned()) return false;
     HANDLE_ERROR(cudaSetDevice(device_id));
     // Ask cuFFT for the work sizes of the actual plans, with automatic device
@@ -2375,7 +2376,10 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
         return true;
     };
     int wx = 0, wy = 0;
-    patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    if (v2_mode)
+        v2PatchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    else
+        patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
     size_t prep_work = 0, align_work = 0;
     if (!plan_bytes(patch_w, patch_h, CUFFT_R2C, prep_work) ||
         !plan_bytes(wx, wy, CUFFT_C2R, align_work)) return false;
@@ -2387,7 +2391,7 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
     const size_t window = (size_t)wy * (wx / 2 + 1);
     const size_t alignment = (2 * n_groups + 1) * window * sizeof(cufftComplex) +
         window * sizeof(float) + (size_t)n_groups * wx * wy * sizeof(float) +
-        4 * n_groups * sizeof(float) + align_work;
+        (v2_mode ? 5 : 4) * n_groups * sizeof(float) + align_work;
     size_t free_bytes = 0, total_bytes = 0;
     HANDLE_ERROR(cudaMemGetInfo(&free_bytes, &total_bytes));
     const size_t required = patch_preparation_bytes + alignment;
@@ -2400,7 +2404,8 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
 }
 
 bool CudaMovieSession::admitPatchRetry(int patch_w, int patch_h, int n_groups,
-                                     RFLOAT scaled_B, RFLOAT ccf_downsample) {
+                                     RFLOAT scaled_B, RFLOAT ccf_downsample,
+                                     bool v2_mode) {
     if (!is_initialized || failure_state.isPoisoned()) return false;
     HANDLE_ERROR(cudaSetDevice(device_id));
     // Only a non-converged patch needs this peak. The retry holds its full
@@ -2419,7 +2424,10 @@ bool CudaMovieSession::admitPatchRetry(int patch_w, int patch_h, int n_groups,
         patch_w % 2 || patch_h % 2 || patch_w > INT_MAX / patch_h)
         return refuse_size();
     int wx = 0, wy = 0;
-    patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    if (v2_mode)
+        v2PatchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    else
+        patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
     if (!mc_cuda::patchRetryRequiredBytes(patch_w, patch_h, n_groups, wx, wy, 0, required))
         return refuse_size();
     // Match the retry's batch-n_groups, out-of-place C2R plan. Do not allocate
@@ -2615,7 +2623,8 @@ void CudaMovieSession::alignPatchesBatched(
     const std::vector<PatchBox> &boxes,
     int n_groups, const int *group_start, const int *group_size,
     RFLOAT scaled_B, int max_iter, RFLOAT ccf_downsample, int cap,
-    std::vector<PatchBatchOutcome> &outcomes)
+    std::vector<PatchBatchOutcome> &outcomes,
+    bool v2_mode)
 {
     const int n_patches = (int)boxes.size();
     outcomes.assign(n_patches, PatchBatchOutcome());
@@ -2645,15 +2654,15 @@ void CudaMovieSession::alignPatchesBatched(
     }
     BatchedPatchAlignmentWorkspace &workspace = batched_patch_alignment_workspace;
     const size_t per_patch = BatchedPatchAlignmentWorkspace::bytesPerPatch(
-        n_groups, patch_w, patch_h, scaled_B, ccf_downsample);
+        n_groups, patch_w, patch_h, scaled_B, ccf_downsample, v2_mode);
     int chunk = choosePatchBatchChunk(n_patches, per_patch, free_bytes, total_bytes, cap);
     // The estimate omits allocator granularity and the cuFFT work area, so a
     // declined reservation is retried smaller before giving up.
     while (chunk > 0 && !workspace.reserve(chunk, n_groups, patch_w, patch_h, scaled_B,
-                                           ccf_downsample, device_id))
+                                           ccf_downsample, device_id, v2_mode))
         chunk /= 2;
     const int n_chunks = chunk > 0 ? (n_patches + chunk - 1) / chunk : 0;
-    logfile << "Batched patch alignment: " << n_patches << " patches, chunk size " << chunk
+    logfile << "Batched patch alignment" << (v2_mode ? " (v2)" : "") << ": " << n_patches << " patches, chunk size " << chunk
             << " (cap " << cap << ", " << n_chunks << " chunk(s)); free device memory "
             << (free_bytes >> 20) << " of " << (total_bytes >> 20) << " MiB";
     if (chunk == 0) {
@@ -2666,7 +2675,10 @@ void CudaMovieSession::alignPatchesBatched(
 
     // Slots hold only each patch's CCF window (cudaAlignPatchBatchDevice).
     int window_nx = 0, window_ny = 0;
-    patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
+    if (v2_mode)
+        v2PatchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
+    else
+        patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
     std::vector<std::vector<RFLOAT> > xs(chunk), ys(chunk);
     std::vector<PatchBatchLog> logs(chunk);
     size_t min_free = free_bytes;
@@ -2696,9 +2708,15 @@ void CudaMovieSession::alignPatchesBatched(
             return;
         }
         for (int j = 0; j < count; j++) xs[j].assign(n_groups, (RFLOAT)0), ys[j].assign(n_groups, (RFLOAT)0);
-        cudaAlignPatchBatchDevice(workspace, count, n_groups, patch_w, patch_h, scaled_B,
-                                  xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
-                                  logs.data());
+        if (v2_mode) {
+            cudaAlignPatchBatchDeviceV2(workspace, count, n_groups, patch_w, patch_h, scaled_B,
+                                        xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
+                                        logs.data());
+        } else {
+            cudaAlignPatchBatchDevice(workspace, count, n_groups, patch_w, patch_h, scaled_B,
+                                      xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
+                                      logs.data());
+        }
         size_t chunk_free = 0, chunk_total = 0;
         if (cudaMemGetInfo(&chunk_free, &chunk_total) == cudaSuccess)
             min_free = std::min(min_free, chunk_free);
@@ -2721,7 +2739,8 @@ bool CudaMovieSession::reconstructDoseWeighted(
     const std::vector<RFLOAT> &doses,
     const RFLOAT apix,
     const ThirdOrderPolynomialModel *model,
-    bool consume_real_frames
+    bool consume_real_frames,
+    const ReconstructionOptions *options
 ) {
     if (failure_state.isPoisoned() || !is_initialized || !has_plan_c2r || !d_fft_work ||
         !d_inverse_tile) return false;
@@ -2739,18 +2758,58 @@ bool CudaMovieSession::reconstructDoseWeighted(
         logfile << "Dose-weighting scratch borrowed from the consumed real-space movie" << std::endl;
     }
     return cudaDoseWeightAndInterpolateDevice(d_Fframes, Isum, nx, ny, n_frames, doses, apix, model,
-                                              device_id, logfile, &failure_state, plan_c2r, &scratch);
+                                              device_id, logfile, &failure_state, plan_c2r, &scratch, options);
 }
 
 bool CudaMovieSession::reconstructUnweighted(
     Image<float> &Isum,
     Image<float> *Isum_even,
     Image<float> *Isum_odd,
-    const ThirdOrderPolynomialModel *model
+    const ThirdOrderPolynomialModel *model,
+    const ReconstructionOptions *options
 ) {
     if (failure_state.isPoisoned() || !is_initialized) return false;
     if (refuseInvalidRealFrames("the unweighted reconstruction")) return false;
-    return cudaRealSpaceInterpolationDevice(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state);
+    return cudaRealSpaceInterpolationDevice(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state, options);
+}
+
+bool CudaMovieSession::reconstructDoseWeightedV2(
+    Image<float> &Isum,
+    const std::vector<RFLOAT> &doses,
+    const RFLOAT apix,
+    const ThirdOrderPolynomialModel *model,
+    bool use_blur_weighting,
+    const std::vector<double> *vel_x,
+    const std::vector<double> *vel_y,
+    bool blur_signed,
+    bool consume_real_frames,
+    const ReconstructionOptions *options
+) {
+    if (failure_state.isPoisoned() || !is_initialized || !has_plan_c2r || !d_fft_work ||
+        !d_inverse_tile) return false;
+    DoseWeightScratch scratch_v2;
+    scratch_v2.fourier = d_inverse_tile;
+    if (consume_real_frames && d_Iframes &&
+        mc_cuda::doseScratchLayout(nx, ny, n_frames).total_bytes <= (size_t)n_frames * nx * ny * sizeof(float)) {
+        scratch_v2.block = reinterpret_cast<char*>(d_Iframes);
+        real_frames_invalid_reason = "dose weighting v2 consumed it as scratch";
+        logfile << "Dose-weighting v2 scratch borrowed from the consumed real-space movie" << std::endl;
+    }
+    return cudaDoseWeightAndInterpolateDeviceV2(d_Fframes, Isum, nx, ny, n_frames, doses, apix, model,
+                                                device_id, logfile, use_blur_weighting, vel_x, vel_y,
+                                                blur_signed, &failure_state, plan_c2r, &scratch_v2, options);
+}
+
+bool CudaMovieSession::reconstructUnweightedV2(
+    Image<float> &Isum,
+    Image<float> *Isum_even,
+    Image<float> *Isum_odd,
+    const ThirdOrderPolynomialModel *model,
+    const ReconstructionOptions *options
+) {
+    if (failure_state.isPoisoned() || !is_initialized) return false;
+    if (refuseInvalidRealFrames("the unweighted v2 reconstruction")) return false;
+    return cudaRealSpaceInterpolationDeviceV2(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state, options);
 }
 
 bool CudaMovieSession::downloadFourierFrames(std::vector<MultidimArray<fComplex> > &Fframes) {

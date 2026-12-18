@@ -281,6 +281,15 @@ if(BUILD_TESTING)
     add_executable(realspace_border_validation tests/test_realspace_border_validation.cpp)
     add_test(NAME RealspaceBorderValidation COMMAND realspace_border_validation)
     set_tests_properties(RealspaceBorderValidation PROPERTIES LABELS "host" TIMEOUT 30)
+    # --local_interp cubic (device-free).
+    add_executable(local_interp_cubic tests/test_local_interp_cubic.cpp)
+    target_link_libraries(local_interp_cubic PRIVATE motioncorr_core)
+    add_test(NAME LocalInterpCubic COMMAND local_interp_cubic)
+    # MotionCorr v2 algorithmic helpers (device-free).
+    add_executable(test_motion_engine_v2 tests/test_motion_engine_v2.cpp)
+    target_include_directories(test_motion_engine_v2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(test_motion_engine_v2 PRIVATE cxx_std_17)
+    add_test(NAME MotionEngineV2Unit COMMAND test_motion_engine_v2)
     # #226 D2: retry lifetime arithmetic, checked without CUDA or a GPU.
     add_executable(patch_retry_admission tests/test_patch_retry_admission.cpp)
     target_include_directories(patch_retry_admission PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -992,6 +1001,11 @@ if(BUILD_TESTING AND CUDA)
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw poly_float_y
             "const double y_fitted_d = y_C0 + (y_C1 + y_C2 * xd) * xd + (y_C3 + y_C4 * yd + y_C5 * xd) * yd;"
             "const double y_fitted_d = (double)((float)y_C0 + ((float)y_C1 + (float)y_C2 * (float)xd) * (float)xd + ((float)y_C3 + (float)y_C4 * (float)yd + (float)y_C5 * (float)xd) * (float)yd);")
+        # --local_interp cubic: CPU/CUDA parity for v1 and v2 plus NaN/inf guards.
+        add_executable(cuda_cubic_warp tests/cuda_cubic_warp.cpp)
+        target_link_libraries(cuda_cubic_warp PRIVATE motioncorr_core)
+        add_test(NAME CudaCubicWarp COMMAND cuda_cubic_warp)
+        set_tests_properties(CudaCubicWarp PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
         # Worker-lifetime device gain retention: the produced sum is the oracle,
         # so a wrongly reused or wrongly retired buffer changes pixels.
         add_executable(cuda_local_admission tests/cuda_local_admission.cpp)
@@ -1258,13 +1272,13 @@ if(BUILD_TESTING AND CUDA)
         set(_runner "${CMAKE_CURRENT_SOURCE_DIR}/src/motioncorr_runner.cpp")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_runner}")
         file(READ "${_runner}" _runner_source)
-        set(_from "poly_model, !pre_dw_sum_needed);")
+        set(_from "poly_model, !pre_dw_sum_needed, &dw_opts);")
         string(FIND "${_runner_source}" "${_from}" _first)
         string(FIND "${_runner_source}" "${_from}" _last REVERSE)
         if(_first EQUAL -1 OR NOT _first EQUAL _last)
             message(FATAL_ERROR "dw alias mutant: target line missing or not unique in motioncorr_runner.cpp")
         endif()
-        string(REPLACE "${_from}" "poly_model, true);" _runner_source "${_runner_source}")
+        string(REPLACE "${_from}" "poly_model, true, &dw_opts);" _runner_source "${_runner_source}")
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/mutants/motioncorr_runner_dw_alias.cpp" "${_runner_source}")
         # The mutant object defines every symbol of the archive's runner object, so
         # the linker never pulls the original from motioncorr_core.

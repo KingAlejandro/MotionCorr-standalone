@@ -16,6 +16,7 @@
 #include "src/acc/cuda/cuda_failure_state.h"
 #include "src/acc/cuda/cuda_alignpatch.h"
 #include "src/acc/cuda/cuda_scoped_resources.h"
+#include "src/acc/cuda/cuda_realspace_dw.h"
 
 /**
  * CudaMovieSession: Manages persistent GPU VRAM allocations across the entire movie lifecycle (Issue #50).
@@ -75,11 +76,13 @@ public:
     bool initialize();
     // After preprocessing, admit the local stage including its cuFFT work areas.
     bool admitLocalAlignment(int patch_w, int patch_h, int n_groups,
-                             RFLOAT scaled_B, RFLOAT ccf_downsample);
+                             RFLOAT scaled_B, RFLOAT ccf_downsample,
+                             bool v2_mode = false);
     // Conditional headroom for the full-spectrum retry and its fresh workspace;
     // the completed resident attempt's workspace remains live during this call.
     bool admitPatchRetry(int patch_w, int patch_h, int n_groups,
-                         RFLOAT scaled_B, RFLOAT ccf_downsample);
+                         RFLOAT scaled_B, RFLOAT ccf_downsample,
+                         bool v2_mode = false);
 
     // Release all persistent GPU allocations and plans
     void release();
@@ -314,7 +317,8 @@ public:
         const std::vector<PatchBox> &boxes,
         int n_groups, const int *group_start, const int *group_size,
         RFLOAT scaled_B, int max_iter, RFLOAT ccf_downsample, int cap,
-        std::vector<PatchBatchOutcome> &outcomes);
+        std::vector<PatchBatchOutcome> &outcomes,
+        bool v2_mode = false);
 
     // In-VRAM Dose-weighted reconstruction: applies DW and polynomial interpolation into Isum
     // consume_real_frames: nothing reads d_Iframes after this call (the caller
@@ -326,7 +330,8 @@ public:
         const std::vector<RFLOAT> &doses,
         const RFLOAT apix,
         const ThirdOrderPolynomialModel *model,
-        bool consume_real_frames = false
+        bool consume_real_frames = false,
+        const ReconstructionOptions *options = nullptr
     );
 
     // In-VRAM Unweighted real-space reconstruction: applies polynomial interpolation into Isum
@@ -334,7 +339,30 @@ public:
         Image<float> &Isum,
         Image<float> *Isum_even,
         Image<float> *Isum_odd,
-        const ThirdOrderPolynomialModel *model
+        const ThirdOrderPolynomialModel *model,
+        const ReconstructionOptions *options = nullptr
+    );
+
+    // MotionCorr v2 resident reconstructions (per-axis border clamping + optional cubic warp / blur weighting).
+    bool reconstructDoseWeightedV2(
+        Image<float> &Isum,
+        const std::vector<RFLOAT> &doses,
+        const RFLOAT apix,
+        const ThirdOrderPolynomialModel *model,
+        bool use_blur_weighting,
+        const std::vector<double> *vel_x,
+        const std::vector<double> *vel_y,
+        bool blur_signed,
+        bool consume_real_frames = false,
+        const ReconstructionOptions *options = nullptr
+    );
+
+    bool reconstructUnweightedV2(
+        Image<float> &Isum,
+        Image<float> *Isum_even,
+        Image<float> *Isum_odd,
+        const ThirdOrderPolynomialModel *model,
+        const ReconstructionOptions *options = nullptr
     );
 
     // Download Fourier frames to host (used e.g. when grouping_for_ps > 0 or CPU fallback)

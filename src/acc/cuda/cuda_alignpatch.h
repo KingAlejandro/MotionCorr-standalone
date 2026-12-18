@@ -65,6 +65,10 @@ bool cudaAlignPatchDeviceWithWorkspace(
 void patchSpectrumWindow(int pnx, int pny, RFLOAT scaled_B, RFLOAT ccf_downsample,
                          int &ccf_nx, int &ccf_ny);
 
+/** Same as patchSpectrumWindow, using MotionCorr v2 isotropic full-width CCF geometry. */
+void v2PatchSpectrumWindow(int pnx, int pny, RFLOAT scaled_B, RFLOAT ccf_downsample,
+                           int &ccf_nx, int &ccf_ny);
+
 /** Copy the window of n_frames full patch half-spectra (pny rows of pnx/2+1)
  * into d_window, multiplying each value by `scale` exactly as
  * scaleComplexKernel does. Row y of the window is spectrum row y for
@@ -81,6 +85,7 @@ cudaError_t cudaExtractPatchWindow(const cufftComplex *d_full, cufftComplex *d_w
  */
 struct PatchBatchLog {
     std::vector<RFLOAT> rmsd; // one entry per iteration run, in order
+    std::vector<double> confidences; // populated only when v2_mode == true
     bool converged = false;
     int chunk_patches = 0;    // patches aligned together with this one
     float chunk_gpu_ms = 0.0f;
@@ -106,7 +111,7 @@ public:
      * the per-patch path would have run. A context-poisoning code is recorded
      * and thrown. Replaces any previous reservation. */
     bool reserve(int capacity, int n_frames, int pnx, int pny, RFLOAT scaled_B,
-                 RFLOAT ccf_downsample, int device_id);
+                 RFLOAT ccf_downsample, int device_id, bool v2_mode = false);
     cufftComplex *patchSlot(int index) const;
     int capacity() const;
     size_t bufferBytes() const;
@@ -115,11 +120,17 @@ public:
     bool isValid() const;
     /** Device bytes reserve() allocates per patch, excluding the cuFFT work area. */
     static size_t bytesPerPatch(int n_frames, int pnx, int pny, RFLOAT scaled_B,
-                                RFLOAT ccf_downsample);
+                                RFLOAT ccf_downsample, bool v2_mode = false);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    void alignBatch(int n_patches, int n_frames, int pnx, int pny, RFLOAT scaled_B,
+        std::vector<RFLOAT> *xshifts, std::vector<RFLOAT> *yshifts, int max_iter,
+        RFLOAT ccf_downsample, int device_id, PatchBatchLog *logs, bool v2_mode);
     friend void cudaAlignPatchBatchDevice(BatchedPatchAlignmentWorkspace&, int, int,
+        int, int, RFLOAT, std::vector<RFLOAT>*, std::vector<RFLOAT>*, int, RFLOAT,
+        int, PatchBatchLog*);
+    friend void cudaAlignPatchBatchDeviceV2(BatchedPatchAlignmentWorkspace&, int, int,
         int, int, RFLOAT, std::vector<RFLOAT>*, std::vector<RFLOAT>*, int, RFLOAT,
         int, PatchBatchLog*);
 };
@@ -133,6 +144,14 @@ private:
  * cudaAlignPatchDeviceWithWorkspace. Errors throw, as there.
  */
 void cudaAlignPatchBatchDevice(
+    BatchedPatchAlignmentWorkspace &workspace,
+    int n_patches, int n_frames, int pnx, int pny, RFLOAT scaled_B,
+    std::vector<RFLOAT> *xshifts, std::vector<RFLOAT> *yshifts,
+    int max_iter, RFLOAT ccf_downsample, int device_id, PatchBatchLog *logs);
+
+/** MotionCorr v2 counterpart using isotropic CCF weights, guarded double-precision
+ * subpixel refinement, and peak SNR confidence (packed into a single D2H per iter). */
+void cudaAlignPatchBatchDeviceV2(
     BatchedPatchAlignmentWorkspace &workspace,
     int n_patches, int n_frames, int pnx, int pny, RFLOAT scaled_B,
     std::vector<RFLOAT> *xshifts, std::vector<RFLOAT> *yshifts,
@@ -198,6 +217,45 @@ bool cudaAlignPatchDevice(
     const RFLOAT scaled_B,
     std::vector<RFLOAT> &xshifts,
     std::vector<RFLOAT> &yshifts,
+    const int max_iter,
+    const RFLOAT ccf_downsample,
+    const int device_id,
+    std::ostream &logfile,
+    bool is_global = false
+);
+
+// ============================================================================
+// MotionCorr v2 CUDA alignment entry points (100% isolated from v1 above).
+// Uses isotropic full-width CCF weighting (x/pnx, ly/pny) with consistent
+// 1e-8 crop boundary on both axes, guarded double-precision subpixel peak
+// refinement, per-frame CCF peak SNR confidence, and optional automatic
+// consecutive-frame large-drift capture for global alignment.
+// ============================================================================
+bool cudaAlignPatchDeviceV2(
+    cufftComplex *d_Fframes,
+    const int n_frames,
+    const int pnx, const int pny,
+    const RFLOAT scaled_B,
+    std::vector<RFLOAT> &xshifts,
+    std::vector<RFLOAT> &yshifts,
+    std::vector<double> *confidences,
+    const int max_iter,
+    const RFLOAT ccf_downsample,
+    const int device_id,
+    std::ostream &logfile,
+    bool is_global = false,
+    void *arena = nullptr,
+    size_t arena_bytes = 0,
+    bool spectrum_windowed = false
+);
+
+bool cudaAlignPatchV2(
+    std::vector<MultidimArray<fComplex> > &Fframes,
+    const int pnx, const int pny,
+    const RFLOAT scaled_B,
+    std::vector<RFLOAT> &xshifts,
+    std::vector<RFLOAT> &yshifts,
+    std::vector<double> *confidences,
     const int max_iter,
     const RFLOAT ccf_downsample,
     const int device_id,

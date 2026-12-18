@@ -949,11 +949,11 @@ if(BUILD_TESTING AND CUDA)
         # frame coefficients, float normalised coordinates, float polynomial evaluation); the
         # control cases must still match and some other case must not.
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw x_float
-            "int x0 = mc_warp::floorToInt(x_target);"
-            "int x0 = (int)floorf((float)x_target);")
+            "int x0 = mc_warp::floorToInt((double)ix - x_fitted_d);"
+            "int x0 = (int)floorf((float)ix - (float)x_fitted_d);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw y_float
-            "int y0 = mc_warp::floorToInt(y_target);"
-            "int y0 = (int)floorf((float)y_target);")
+            "int y0 = mc_warp::floorToInt((double)iy - y_fitted_d);"
+            "int y0 = (int)floorf((float)iy - (float)y_fitted_d);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coeff_float_x
             "model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;"
             "(double)(float)(model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3);")
@@ -961,17 +961,17 @@ if(BUILD_TESTING AND CUDA)
             "model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;"
             "(double)(float)(model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coord_float_x
-            "const double x = (double)ix / (double)nx - 0.5;"
-            "const double x = (double)((float)ix / (float)nx - 0.5f);")
+            "const double xd = (double)ix / (double)nx - 0.5;"
+            "const double xd = (double)((float)ix / (float)nx - 0.5f);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coord_float_y
-            "const double y = (double)iy / (double)ny - 0.5;"
-            "const double y = (double)((float)iy / (float)ny - 0.5f);")
+            "const double yd = (double)iy / (double)ny - 0.5;"
+            "const double yd = (double)((float)iy / (float)ny - 0.5f);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw poly_float_x
-            "const double x_fitted = x_C0 + (x_C1 + x_C2 * x) * x + (x_C3 + x_C4 * y + x_C5 * x) * y;"
-            "const double x_fitted = (double)((float)x_C0 + ((float)x_C1 + (float)x_C2 * (float)x) * (float)x + ((float)x_C3 + (float)x_C4 * (float)y + (float)x_C5 * (float)x) * (float)y);")
+            "const double x_fitted_d = x_C0 + (x_C1 + x_C2 * xd) * xd + (x_C3 + x_C4 * yd + x_C5 * xd) * yd;"
+            "const double x_fitted_d = (double)((float)x_C0 + ((float)x_C1 + (float)x_C2 * (float)xd) * (float)xd + ((float)x_C3 + (float)x_C4 * (float)yd + (float)x_C5 * (float)xd) * (float)yd);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw poly_float_y
-            "const double y_fitted = y_C0 + (y_C1 + y_C2 * x) * x + (y_C3 + y_C4 * y + y_C5 * x) * y;"
-            "const double y_fitted = (double)((float)y_C0 + ((float)y_C1 + (float)y_C2 * (float)x) * (float)x + ((float)y_C3 + (float)y_C4 * (float)y + (float)y_C5 * (float)x) * (float)y);")
+            "const double y_fitted_d = y_C0 + (y_C1 + y_C2 * xd) * xd + (y_C3 + y_C4 * yd + y_C5 * xd) * yd;"
+            "const double y_fitted_d = (double)((float)y_C0 + ((float)y_C1 + (float)y_C2 * (float)xd) * (float)xd + ((float)y_C3 + (float)y_C4 * (float)yd + (float)y_C5 * (float)xd) * (float)yd);")
         # Worker-lifetime device gain retention: the produced sum is the oracle,
         # so a wrongly reused or wrongly retired buffer changes pixels.
         add_executable(cuda_local_admission tests/cuda_local_admission.cpp)

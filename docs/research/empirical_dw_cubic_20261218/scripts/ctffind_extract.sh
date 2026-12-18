@@ -4,6 +4,7 @@ set -u
 W=/mnt/clathrin/alex-research-20261218/wave2B/exp
 BIN=/home/alex/relion-container-tests/bin/relion-container-bin-r2
 mkdir -p $W/logs
+source "$(dirname "$0")/relion_env.sh"
 for arm in "$@"; do
   P=$W/proj/$arm; cd "$P" || exit 1
   {

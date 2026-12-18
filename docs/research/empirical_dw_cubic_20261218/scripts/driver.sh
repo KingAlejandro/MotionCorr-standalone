@@ -26,14 +26,6 @@ for rep in 1 2 3; do
     $S/mc_arm.sh timing_${a}_r$rep $NEW $f
   done
 done
-# 3. Downstream RELION 5 substrate.
-/home/alex/.mc-venv/bin/python3 $S/setup_proj.py $ARMS
-( for a in $ARMS; do echo $a; done ) | xargs -P 3 -I{} $S/ctffind_extract.sh {}
-/home/alex/.mc-venv/bin/python3 $S/plan_rec.py $ARMS
-echo "REC_START $(date -u +%FT%TZ)"
-taskset -c 24-47 nice -n 5 xargs -P 22 -I{} -d '\n' bash -c '{}' < $W/exp/jobs_reconstruct.txt
-echo "REC_DONE $(date -u +%FT%TZ) maps=$(ls $W/exp/rec/*/*.mrc | wc -l)"
-/home/alex/.mc-venv/bin/python3 $S/plan_pp.py $ARMS
-taskset -c 24-47 nice -n 5 xargs -P 22 -I{} -d '\n' bash -c '{}' < $W/exp/jobs_postprocess.txt
-echo "PP_DONE $(date -u +%FT%TZ) n=$(ls $W/exp/pp/*/*/postprocess.star | wc -l)"
+# 3. Downstream RELION 5 substrate (driver_downstream.sh).
+$S/driver_downstream.sh
 echo DRIVER_DONE

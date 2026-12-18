@@ -13,7 +13,12 @@
 //   - the coordinate subtraction ix - x_fitted (tiny shifts at nx-1),
 //   - the frame coefficients passed to the kernel (a shift of 3 - 1e-9), and
 //   - the evaluation of the normalised coordinates and the polynomial itself
-//     (spatial terms that cancel to +-1e-9 at the last column / row).
+//     (spatial terms that cancel to +-1e-9 at the last column / row; the size is not a
+//     power of two because (nx-1)/nx is exact in float when nx is).
+//
+// Interior pixels are not compared at double precision: the kernel keeps its float
+// interpolation weights (frozen by the dose-weighting oracles), so the pixel tolerance
+// is the branch threshold in realspace_border_validation.h.
 //
 // --expect-mismatch is for the compiled mutants: the run passes only if some
 // non-control case differs from the oracle. Control cases must always match.
@@ -152,7 +157,7 @@ int main(int argc, char **argv) try {
         for (double sign : {+1.0, -1.0}) {
             std::ostringstream nm;
             nm << "spatial cancel x, slope " << slope << (sign > 0 ? " +1e-9" : " -1e-9");
-            Case c = makeCase("", 4096, 64, 0);
+            Case c = makeCase("", 3838, 64, 0); // not a power of two: (nx-1)/nx is inexact in float
             c.name = nm.str();
             const double xe = (double)(c.nx - 1) / c.nx - 0.5;
             c.xc[1] = slope;
@@ -161,7 +166,7 @@ int main(int argc, char **argv) try {
             cases.push_back(c);
             std::ostringstream nm2;
             nm2 << "spatial cancel y, slope " << slope << (sign > 0 ? " +1e-9" : " -1e-9");
-            Case d = makeCase("", 64, 4096, 1);
+            Case d = makeCase("", 64, 3838, 1);
             d.name = nm2.str();
             const double ye = (double)(d.ny - 1) / d.ny - 0.5;
             d.yc[3] = slope; // y_C3 multiplies y

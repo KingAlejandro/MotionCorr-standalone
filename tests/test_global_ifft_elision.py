@@ -51,11 +51,20 @@ for and no others; oracle D's demonstrated power is one of those. The MRC label
 area at offset 224 holds a strftime timestamp and is excluded; everything
 before it is compared byte for byte.
 
-What this does NOT guard: the existence of the optimisation. Nothing here
-observes whether the transform was actually skipped, so reverting the elision to
-an unconditional call leaves every oracle green. This is a correctness guard on
-the predicate, not a performance guard -- deliberately, since no timing claim is
-made anywhere in this change.
+What the pixel oracles above do NOT guard: the existence of the optimisation.
+They cannot observe whether the transform was actually skipped, so reverting the
+elision to an unconditional call leaves every one of them green.
+
+With `--gpu N` (CUDA build, native device) the same arms run on the GPU and one
+more oracle observes the elision directly:
+
+  F. the CUDA movie session logs "Skipping the global inverse FFT" exactly when
+     `need_real_space_before_dw` is false and "Reconstructing globally aligned
+     frames" exactly when it is true. Before the CUDA elision the session ran
+     `computeGlobalInverseFFT()` unconditionally (n_frames device copies,
+     Hermitian projections and C2R transforms whose output nothing read), so the
+     eliding arm printed the reconstruction line and this oracle fails. It
+     observes the decision, not the saved time.
 """
 
 import argparse
@@ -71,6 +80,12 @@ from test_hotpixel_rng_determinism import NFRAMES, read_mrc_pixels, write_movie,
 # valid for matched selected frames: changing the selection legitimately
 # changes the unweighted sums, which would look like a failure.
 SELECTION = ['--first_frame_sum', '1', '--last_frame_sum', '6']
+# Extra arguments for every invocation (`--gpu N`), and the stdout of each run by
+# output directory name, for oracle F.
+GPU_ARGS = []
+LOGS = {}
+SKIPPED = 'Skipping the global inverse FFT'
+RECONSTRUCTED = 'Reconstructing globally aligned frames'
 # Frame selection restricts which frames enter the sums; the global shift table
 # still covers every frame in the movie, so that is what the STAR must report.
 N_TRAJECTORY = NFRAMES
@@ -121,10 +136,21 @@ def check_star_association(star: Path, movie: str, tag: str):
 
 def invoke(binary, work, star, out, extra=()):
     args = [str(binary), '--i', str(star), '--o', str(out), '--use_own',
-            '--j', '1', '--seed', '1', '--skip_logfile', *SELECTION, *extra]
+            '--j', '1', '--seed', '1', '--skip_logfile', *SELECTION, *GPU_ARGS, *extra]
     res = subprocess.run(args, cwd=work, text=True, capture_output=True, timeout=300)
     assert res.returncode == 0, f'{out}: {res.stdout}\n{res.stderr}'
+    LOGS[out] = (work / out / 'a.log').read_text()
     return work / out
+
+
+def check_elision(arm, elided):
+    """Oracle F: the CUDA session's own log states which branch it took."""
+    if not GPU_ARGS:
+        return
+    log = LOGS[arm]
+    assert (SKIPPED in log) == elided and (RECONSTRUCTED in log) == (not elided), (
+        f'{arm}: expected the global inverse FFT to be '
+        f'{"skipped" if elided else "run"}, log said:\n{log}')
 
 
 def products(out_dir: Path, tag: str, movie='a.mrc'):
@@ -197,12 +223,15 @@ def test_global_ifft_elision(binary: Path = None):
                                 flat + ['--even_odd_split'] + dw), 'eo_dw')
         same(eo_plain, eo_dw, ('_EVN.mrc', '_ODD.mrc'),
              'no dose weighting', 'with dose weighting')
+        check_elision('eo_plain', False)
+        check_elision('eo_dw', False)
 
         # --- Oracle D: the branch where the elision actually fires ----------
         # Without --even_odd_split and without --save_noDW the predicate is
         # false and the transform is skipped; adding --save_noDW makes it true.
         # The dose-weighted micrograph must be identical either way.
         elide = products(invoke(binary, work, star, 'elide', flat + dw), 'elide')
+        check_elision('elide', True)
 
         # --- Oracle B: determinism, on the eliding configuration -------------
         # Repeating the arm that actually elides is the only repeat that could
@@ -214,6 +243,7 @@ def test_global_ifft_elision(binary: Path = None):
         keep = products(invoke(binary, work, star, 'keep',
                                flat + dw + ['--save_noDW']), 'keep')
         same(elide, keep, ('.mrc',), 'elided', 'not elided')
+        check_elision('keep', False)
         assert '_noDW.mrc' not in elide, \
             'elided run wrote _noDW.mrc, which it was not asked for'
         assert '_noDW.mrc' in keep, '--save_noDW did not write _noDW.mrc'
@@ -241,10 +271,12 @@ def test_global_ifft_elision(binary: Path = None):
         plain = products(invoke(binary, work, star, 'plain', flat), 'plain')
         same_across(plain, '.mrc', keep, '_noDW.mrc',
                     'no dose weighting', 'dose weighted with --save_noDW')
+        check_elision('plain', False)
         eo_keep = products(invoke(binary, work, star, 'eo_keep',
                                   flat + ['--even_odd_split', '--save_noDW'] + dw), 'eo_keep')
         same(eo_keep, keep, ('_noDW.mrc',),
              'even/odd split (cannot elide)', 'dose weighted with --save_noDW')
+        check_elision('eo_keep', False)
 
     # --- Oracle C: the predicate is not too broad --------------------------
     # If the elision also swallowed the frames patch clipping reads, alignPatch
@@ -261,7 +293,7 @@ def test_global_ifft_elision(binary: Path = None):
         # --bfactor is pinned: oracle C needs the 3x3 polynomial fit to survive
         # both validation gates (largest-delta and fit-RMSD), and a change to
         # the bfactor default would otherwise turn this into a spurious failure.
-        common = ['--use_own', '--j', '1', '--seed', '1', '--skip_logfile',
+        common = ['--use_own', '--j', '1', '--seed', '1', '--skip_logfile', *GPU_ARGS,
                   '--voltage', '300', '--angpix', '1.0', '--bfactor', '150',
                   '--dose_weighting', '--dose_per_frame', '1.0']
         sums = {}
@@ -272,6 +304,13 @@ def test_global_ifft_elision(binary: Path = None):
                  '--patch_x', patch, '--patch_y', patch],
                 cwd=work, text=True, capture_output=True, timeout=300)
             assert res.returncode == 0, res.stdout + res.stderr
+            if GPU_ARGS:
+                # 1x1 has no local consumer and elides; 3x3 clips patches and must not.
+                logs = list(out.glob('**/synthetic_movie.log'))
+                assert len(logs) == 1, f'patch {patch}: expected 1 movie log, got {len(logs)}'
+                movie_log = logs[0].read_text()
+                assert (SKIPPED in movie_log) == (patch == '1'), (patch, movie_log)
+                assert (RECONSTRUCTED in movie_log) == (patch == '3'), (patch, movie_log)
             hits = list(out.glob('**/synthetic_movie.mrc'))
             assert len(hits) == 1, f'patch {patch}: expected 1 micrograph, got {len(hits)}'
             check_complete(hits[0], f'patch{patch}')
@@ -289,13 +328,19 @@ def test_global_ifft_elision(binary: Path = None):
     print('  E _noDW.mrc independent of --dose_weighting ok')
     print('  B determinism on the eliding arm          ok (defence in depth;')
     print('                                                power undemonstrated)')
+    if GPU_ARGS:
+        print('  F CUDA log shows skip iff predicate false ok')
     return True
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--binary', type=Path, default=None)
+    ap.add_argument('--gpu', type=int, default=None,
+                    help='run every arm on this native CUDA device and check oracle F')
     args = ap.parse_args()
+    if args.gpu is not None:
+        GPU_ARGS.extend(['--gpu', str(args.gpu)])
     sys.exit(0 if test_global_ifft_elision(args.binary) else 1)
 
 

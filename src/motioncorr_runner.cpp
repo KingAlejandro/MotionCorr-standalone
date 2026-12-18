@@ -41,6 +41,7 @@ static std::atomic<unsigned long long> s_global_gain_generation{1};
 
 #include "src/motioncorr_runner.h"
 #include "src/ccf_peak.h"
+#include "src/warp_floor.h"
 #include "src/cpu_dose_symmetry_mode.h"
 #include "src/native_movie_staging.h"
 #include "src/defect_neighbours.h"
@@ -236,6 +237,10 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	if (ccf_downsample > 1) REPORT_ERROR("--ccf_downsample cannot exceed 1.");
 	if (skip_defect && !do_own) REPORT_ERROR("--skip_decet is valid only for --use_own");
 	if (group <= 0) REPORT_ERROR("--group_frames must be positive.");
+	// The alignment window is exp(-2 B d^2) with a cut-off sqrt(-log(1e-8) / (2 B)): B <= 0
+	// divides by zero or takes the square root of a negative number.
+	if (do_own && !(std::isfinite(bfactor) && bfactor > 0))
+		REPORT_ERROR("--bfactor must be positive and finite.");
 	if (eer_grouping <= 0) REPORT_ERROR("--eer_grouping must be positive.");
 	if (n_threads <= 0) REPORT_ERROR("--j must be positive.");
 	if (max_io_threads == 0 || max_io_threads < -1)
@@ -3580,7 +3585,17 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	RCTIC(TIMING_GLOBAL_IFFT);
 	bool cuda_global_ifft_done = false;
 #ifdef _CUDA_ENABLED
-	if (movie_session) {
+	if (!need_real_space_before_dw) {
+		// Same elision as the CPU loop below. The resident real-space frames stay
+		// marked invalid (borrowRealFramesForGlobalAlignment), so a reader that
+		// should have kept the transform is refused rather than fed scratch.
+		// Without a session, the non-resident case falls through to the CPU loop,
+		// which only reshapes.
+		if (movie_session) {
+			logfile << "Skipping the global inverse FFT: no real-space consumer before dose weighting." << std::endl;
+			cuda_global_ifft_done = true;
+		}
+	} else if (movie_session) {
 		logfile << "Reconstructing globally aligned frames (CUDA in-VRAM)..." << std::endl;
 		cuda_global_ifft_done = movie_session->computeGlobalInverseFFT();
 	} else if (use_gpu) {
@@ -4322,7 +4337,7 @@ skip_fitting:
 			REPORT_ERROR("Sorry, dose weighting is supported only for 300, 200 or 100 kV");
 		}
 
-        logfile << "Pre-exposure: = " << pre_exposure << std::endl;
+        logfile << "Pre-exposure: = " << mic.pre_exposure << std::endl;
 
 		std::vector <RFLOAT> doses(n_frames);
 		for (int iframe = 0; iframe < n_frames; iframe++) {
@@ -4505,6 +4520,7 @@ void MotioncorrRunner::sumUnweightedFrames(Image<float> &sum, Image<float> *even
         }
         Image<float> *split = (iframe % 2 == 0) ? even : odd;
         if (split) {
+            #pragma omp parallel for num_threads(n_threads)
             FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY((*split)()) {
                 DIRECT_MULTIDIM_ELEM((*split)(), n) += DIRECT_MULTIDIM_ELEM(aligned[0](), n);
             }
@@ -4554,8 +4570,8 @@ void MotioncorrRunner::realSpaceInterpolation_withoutsum(std::vector<Image<float
 					model->getShiftAt(z, x, y, x_fitted, y_fitted);
 					x_fitted = ix - x_fitted; y_fitted = iy - y_fitted;
 
-					int x0 = FLOOR(x_fitted);
-					int y0 = FLOOR(y_fitted);
+					int x0 = mc_warp::floorToInt(x_fitted);
+					int y0 = mc_warp::floorToInt(y_fitted);
 					const int x1 = x0 + 1;
 					const int y1 = y0 + 1;
 
@@ -4563,7 +4579,7 @@ void MotioncorrRunner::realSpaceInterpolation_withoutsum(std::vector<Image<float
 					if (x0 < 0 || x1 < 0) {x0 = 0; valid = false;}
 					if (y0 < 0 || y1 < 0) {y0 = 0; valid = false;}
 					if (x1 >= nx || x0 >= nx - 1) {x0 = nx - 1; valid = false;}
-					if (y1 >= ny || y1 >= ny - 1) {y0 = ny - 1; valid = false;}
+					if (y1 >= ny || y0 >= ny - 1) {y0 = ny - 1; valid = false;}
 					if (!valid) {
 /*						DIRECT_A2D_ELEM(Isum(), iy, ix) += DIRECT_A2D_ELEM(Iframes[iframe](), y0, x0);
 						if (std::isnan(DIRECT_A2D_ELEM(Isum(), iy, ix))) {
@@ -4645,8 +4661,8 @@ void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial_withoutsum(st
 #endif
 				x_fitted = ix - x_fitted; y_fitted = iy - y_fitted;
 
-				int x0 = FLOOR(x_fitted);
-				int y0 = FLOOR(y_fitted);
+				int x0 = mc_warp::floorToInt(x_fitted);
+				int y0 = mc_warp::floorToInt(y_fitted);
 				const int x1 = x0 + 1;
 				const int y1 = y0 + 1;
 
@@ -4732,8 +4748,8 @@ void MotioncorrRunner::realSpaceInterpolation(Image <float> &Isum, std::vector<I
 					model->getShiftAt(z, x, y, x_fitted, y_fitted);
 					x_fitted = ix - x_fitted; y_fitted = iy - y_fitted;
 
-					int x0 = FLOOR(x_fitted);
-					int y0 = FLOOR(y_fitted);
+					int x0 = mc_warp::floorToInt(x_fitted);
+					int y0 = mc_warp::floorToInt(y_fitted);
 					const int x1 = x0 + 1;
 					const int y1 = y0 + 1;
 
@@ -4741,7 +4757,7 @@ void MotioncorrRunner::realSpaceInterpolation(Image <float> &Isum, std::vector<I
 					if (x0 < 0 || x1 < 0) {x0 = 0; valid = false;}
 					if (y0 < 0 || y1 < 0) {y0 = 0; valid = false;}
 					if (x1 >= nx || x0 >= nx - 1) {x0 = nx - 1; valid = false;}
-					if (y1 >= ny || y1 >= ny - 1) {y0 = ny - 1; valid = false;}
+					if (y1 >= ny || y0 >= ny - 1) {y0 = ny - 1; valid = false;}
 					if (!valid) {
 						DIRECT_A2D_ELEM(Isum(), iy, ix) += DIRECT_A2D_ELEM(Iframes[iframe](), y0, x0);
 						if (std::isnan(DIRECT_A2D_ELEM(Isum(), iy, ix))) {
@@ -4816,8 +4832,8 @@ void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial(Image <float>
 #endif
 				x_fitted = ix - x_fitted; y_fitted = iy - y_fitted;
 
-				int x0 = FLOOR(x_fitted);
-				int y0 = FLOOR(y_fitted);
+				int x0 = mc_warp::floorToInt(x_fitted);
+				int y0 = mc_warp::floorToInt(y_fitted);
 				const int x1 = x0 + 1;
 				const int y1 = y0 + 1;
 

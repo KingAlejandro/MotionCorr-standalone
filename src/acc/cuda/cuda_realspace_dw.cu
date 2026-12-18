@@ -4,6 +4,7 @@
 #include "src/acc/cuda/cuda_realspace_dw.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/error.h"
+#include "src/warp_floor.h"
 
 #include <cuda_runtime.h>
 #include <cufft.h>
@@ -40,19 +41,21 @@
 } while (0)
 
 namespace {
+// Frame polynomial coefficients stay in double, as the CPU's RFLOAT sums do (#259).
+// Narrowing them to float perturbs the fitted shift by ~1e-6 px, which is enough to
+// flip the border branch of a pixel whose source lies within that of nx-1 or ny-1.
 struct FramePolynomial {
-    float x[6];
-    float y[6];
+    double x[6];
+    double y[6];
 };
 
 FramePolynomial polynomialForFrame(const ThirdOrderPolynomialModel &model, int iframe) {
-    const float z = (float)iframe, z2 = z * z, z3 = z * z2;
+    const double z = (double)iframe, z2 = z * z, z3 = z * z2;
     FramePolynomial result;
     for (int i = 0; i < 6; ++i) {
         const int c = 3 * i;
-        // Preserve RFLOAT coefficient arithmetic and cast only the completed sum.
-        result.x[i] = (float)(model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3);
-        result.y[i] = (float)(model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3);
+        result.x[i] = model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;
+        result.y[i] = model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;
     }
     return result;
 }
@@ -135,33 +138,33 @@ __global__ void applyDoseWeightKernel(
     d_dst[idx].y = v.y * norm_weight;
 }
 
-// Polynomial real-space bilinear interpolation & accumulation kernel
+// Polynomial real-space bilinear interpolation & accumulation kernel.
+// The coordinates, polynomial, branch decision and bilinear weights are evaluated
+// in double like the CPU's RFLOAT code (#259); only the pixel data and the
+// accumulated sum are float.
 __global__ void interpolateAndAccumulatePolynomialKernel(
     float * __restrict__ d_Isum,
     float * __restrict__ d_Isum_sub,
     const float * __restrict__ d_Iframe,
     int nx, int ny,
-    float x_C0, float x_C1, float x_C2, float x_C3, float x_C4, float x_C5,
-    float y_C0, float y_C1, float y_C2, float y_C3, float y_C4, float y_C5)
+    double x_C0, double x_C1, double x_C2, double x_C3, double x_C4, double x_C5,
+    double y_C0, double y_C1, double y_C2, double y_C3, double y_C4, double y_C5)
 {
     int ix = blockIdx.x * blockDim.x + threadIdx.x;
     int iy = blockIdx.y * blockDim.y + threadIdx.y;
     if (ix >= nx || iy >= ny) return;
 
-    float x = (float)ix / (float)nx - 0.5f;
-    float y = (float)iy / (float)ny - 0.5f;
+    const double x = (double)ix / (double)nx - 0.5;
+    const double y = (double)iy / (double)ny - 0.5;
 
-    float x_fitted = x_C0 + (x_C1 + x_C2 * x) * x + (x_C3 + x_C4 * y + x_C5 * x) * y;
-    float y_fitted = y_C0 + (y_C1 + y_C2 * x) * x + (y_C3 + y_C4 * y + y_C5 * x) * y;
+    const double x_fitted = x_C0 + (x_C1 + x_C2 * x) * x + (x_C3 + x_C4 * y + x_C5 * x) * y;
+    const double y_fitted = y_C0 + (y_C1 + y_C2 * x) * x + (y_C3 + y_C4 * y + y_C5 * x) * y;
 
-    float x_target = (float)ix - x_fitted;
-    float y_target = (float)iy - y_fitted;
+    const double x_target = (double)ix - x_fitted;
+    const double y_target = (double)iy - y_fitted;
 
-    // Branch decision in double, as on the CPU: near nx-1 a float step is 2.4e-4 px, so a smaller
-    // shift rounds away in x_target and sends an interpolable pixel to the border fallback (#259).
-    // The weights below keep the float x_target.
-    int x0 = (int)floor((double)ix - (double)x_fitted);
-    int y0 = (int)floor((double)iy - (double)y_fitted);
+    int x0 = mc_warp::floorToInt(x_target);
+    int y0 = mc_warp::floorToInt(y_target);
     int x1 = x0 + 1;
     int y1 = y0 + 1;
 
@@ -175,17 +178,17 @@ __global__ void interpolateAndAccumulatePolynomialKernel(
     if (!valid) {
         val = d_Iframe[(size_t)y0 * nx + x0];
     } else {
-        float fx = x_target - (float)x0;
-        float fy = y_target - (float)y0;
+        const double fx = x_target - (double)x0;
+        const double fy = y_target - (double)y0;
 
-        float d00 = d_Iframe[(size_t)y0 * nx + x0];
-        float d01 = d_Iframe[(size_t)y0 * nx + x1];
-        float d10 = d_Iframe[(size_t)y1 * nx + x0];
-        float d11 = d_Iframe[(size_t)y1 * nx + x1];
+        const double d00 = d_Iframe[(size_t)y0 * nx + x0];
+        const double d01 = d_Iframe[(size_t)y0 * nx + x1];
+        const double d10 = d_Iframe[(size_t)y1 * nx + x0];
+        const double d11 = d_Iframe[(size_t)y1 * nx + x1];
 
-        float dx0 = d00 + (d01 - d00) * fx;
-        float dx1 = d10 + (d11 - d10) * fx;
-        val = dx0 + (dx1 - dx0) * fy;
+        const double dx0 = d00 + (d01 - d00) * fx;
+        const double dx1 = d10 + (d11 - d10) * fx;
+        val = (float)(dx0 + (dx1 - dx0) * fy);
     }
 
     size_t out_idx = (size_t)iy * nx + ix;

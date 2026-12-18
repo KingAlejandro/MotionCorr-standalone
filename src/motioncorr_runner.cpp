@@ -4389,6 +4389,7 @@ skip_fitting:
 			} else {
 				empdw::FitOptions emp_opt;
 				emp_opt.lowres_A = empirical_dw_lowres;
+				emp_opt.n_threads = n_threads;
 				emp_fit = empdw::fitShellStats(emp_stats, dose_vec, emp_opt);
 			}
 			const FileName fn_emp = fn_avg.withoutExtension() + "_empdw.star";
@@ -4398,7 +4399,8 @@ skip_fitting:
 			        << (emp_fit.ok ? "applied" : "FAILED, using Grant-Grigorieff weights") << " (" << emp_fit.message << ")" << std::endl;
 			logfile << "  tau(lns) = " << emp_fit.tau_log_scale << ", tau(dB) = " << emp_fit.tau_delta_B
 			        << " A^2, chi2 GG = " << emp_fit.chi2_gg << ", chi2 fit = " << emp_fit.chi2_fit
-			        << ", dof = " << emp_fit.dof << "; written to " << fn_emp << std::endl;
+			        << ", dof = " << emp_fit.dof << ", LM iterations = " << emp_fit.iterations
+			        << "; written to " << fn_emp << std::endl;
 			const std::vector<double> w4 = empdw::normalisedWeights(dose_vec, emp_fit, 0.25);
 			const std::vector<double> g4 = empdw::normalisedWeights(dose_vec, empdw::identityFit(n_frames), 0.25);
 			logfile << "  frame  lns(+-se)  dB/A^2(+-se)  weight@4A  GG@4A" << std::endl;
@@ -4544,6 +4546,7 @@ void MotioncorrRunner::loadPooledEmpiricalFit() {
 	}
 	empdw::FitOptions opt;
 	opt.lowres_A = empirical_dw_lowres;
+	opt.n_threads = n_threads;
 	pooled_empirical_fit = empdw::fitShellStats(total, doses0, opt);
 	if (!pooled_empirical_fit.ok)
 		REPORT_ERROR("--empirical_dw_pool: the pooled fit failed: " + pooled_empirical_fit.message);

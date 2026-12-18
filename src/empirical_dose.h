@@ -80,7 +80,7 @@ struct FitOptions {
 	double lowres_A = 30.0;      // shells with resolution coarser than this are ignored
 	double tau_lns_min = 0.005;  // empirical-Bayes floors
 	double tau_dB_min = 0.5;     // A^2
-	int max_iter = 60;
+	int n_threads = 1;           // Jacobian columns in parallel; result independent of it
 };
 
 struct Fit {
@@ -95,6 +95,7 @@ struct Fit {
 	double chi2_gg = 0, chi2_fit = 0;              // data term at GG and at the fit
 	int dof = 0;
 	double residual_scale = 1;                     // sqrt(max(1, chi2/dof))
+	int iterations = 0;                            // LM iterations, both passes
 };
 
 Fit identityFit(int n_frames);

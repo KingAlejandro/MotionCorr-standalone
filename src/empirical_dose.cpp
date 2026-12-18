@@ -200,16 +200,55 @@ struct MapResult {
 	std::vector<double> cov;  // posterior covariance of theta (scaled)
 	double chi2 = 0;
 	double scale2 = 1;
+	int iterations = 0;
 };
 
+// Forward-difference Jacobian, stored column-major (Jc[j * nr + i]), and the
+// Gauss-Newton normal matrix JtJ and gradient Jt r. Columns are independent, so
+// the result does not depend on the thread count.
+void normalEquations(const Problem &p, const std::vector<double> &theta, const std::vector<double> &r,
+                     double h, int n_threads, std::vector<double> &Jc, std::vector<double> &H,
+                     std::vector<double> &g) {
+	const int np = theta.size();
+	const size_t nr = p.nres();
+	Jc.resize((size_t)np * nr);
+	H.assign((size_t)np * np, 0.0);
+	g.assign(np, 0.0);
+	#pragma omp parallel num_threads(n_threads)
+	{
+		std::vector<double> t, r2;
+		#pragma omp for schedule(static)
+		for (int j = 0; j < np; j++) {
+			t = theta;
+			t[j] += h;
+			residuals(p, t, r2);
+			double *col = Jc.data() + (size_t)j * nr;
+			for (size_t i = 0; i < nr; i++) col[i] = (r2[i] - r[i]) / h;
+		}
+		#pragma omp for schedule(dynamic)
+		for (int a = 0; a < np; a++) {
+			const double *ca = Jc.data() + (size_t)a * nr;
+			double s = 0;
+			for (size_t i = 0; i < nr; i++) s += ca[i] * r[i];
+			g[a] = s;
+			for (int b = a; b < np; b++) {
+				const double *cb = Jc.data() + (size_t)b * nr;
+				double hs = 0;
+				for (size_t i = 0; i < nr; i++) hs += ca[i] * cb[i];
+				H[(size_t)a * np + b] = H[(size_t)b * np + a] = hs;
+			}
+		}
+	}
+}
+
 // Levenberg-Marquardt MAP fit with independent Gaussian priors on each block.
-MapResult fitMap(const Problem &p, double tau_lns, double tau_b) {
+MapResult fitMap(const Problem &p, double tau_lns, double tau_b, int n_threads) {
 	const int n = p.n, np = 2 * n;
 	const size_t nr = p.nres();
 	MapResult out;
 	std::vector<double> prec(np);
 	for (int j = 0; j < n; j++) { prec[j] = 1.0 / (tau_lns * tau_lns); prec[n + j] = 1.0 / (tau_b * tau_b); }
-	std::vector<double> theta(np, 0.0), r, r2, J(nr * np), H(np * np), g(np);
+	std::vector<double> theta(np, 0.0), r, J, H(np * np), g(np);
 	auto penalised = [&](const std::vector<double> &t, std::vector<double> &rr) {
 		double c = residuals(p, t, rr);
 		for (int j = 0; j < np; j++) c += prec[j] * t[j] * t[j];
@@ -219,21 +258,10 @@ MapResult fitMap(const Problem &p, double tau_lns, double tau_b) {
 	double lambda = 1e-3;
 	const double h = 1e-6;
 	for (int it = 0; it < 200; it++) {
-		for (int j = 0; j < np; j++) {
-			std::vector<double> t = theta;
-			t[j] += h;
-			residuals(p, t, r2);
-			for (size_t i = 0; i < nr; i++) J[i * np + j] = (r2[i] - r[i]) / h;
-		}
+		out.iterations = it + 1;
+		normalEquations(p, theta, r, h, n_threads, J, H, g);
 		for (int a = 0; a < np; a++) {
-			double s = 0;
-			for (size_t i = 0; i < nr; i++) s += J[i * np + a] * r[i];
-			g[a] = s + prec[a] * theta[a];
-			for (int b = a; b < np; b++) {
-				double hs = 0;
-				for (size_t i = 0; i < nr; i++) hs += J[i * np + a] * J[i * np + b];
-				H[a * np + b] = H[b * np + a] = hs;
-			}
+			g[a] += prec[a] * theta[a];
 			H[a * np + a] += prec[a];
 		}
 		bool accepted = false;
@@ -253,7 +281,8 @@ MapResult fitMap(const Problem &p, double tau_lns, double tau_b) {
 					theta = t; r = rt; cost = ct;
 					lambda = std::max(lambda / 3.0, 1e-9);
 					accepted = true;
-					if (step < 1e-7 || rel < 1e-13) it = 1 << 20; // converged
+					// Converged far below the standard errors (SE(lns) ~1e-2, SE(b) ~1e-2).
+					if (step < 1e-6 || rel < 1e-10) it = 1 << 20;
 					break;
 				}
 			}
@@ -265,18 +294,8 @@ MapResult fitMap(const Problem &p, double tau_lns, double tau_b) {
 	const int dof = (int)nr - (np - 2);
 	out.scale2 = dof > 0 ? std::max(1.0, out.chi2 / dof) : 1.0;
 	// Posterior covariance at the optimum (Gauss-Newton Hessian, no damping).
-	for (int j = 0; j < np; j++) {
-		std::vector<double> t = theta;
-		t[j] += h;
-		residuals(p, t, r2);
-		for (size_t i = 0; i < nr; i++) J[i * np + j] = (r2[i] - r[i]) / h;
-	}
-	for (int a = 0; a < np; a++)
-		for (int b = a; b < np; b++) {
-			double hs = 0;
-			for (size_t i = 0; i < nr; i++) hs += J[i * np + a] * J[i * np + b];
-			H[a * np + b] = H[b * np + a] = hs + (a == b ? prec[a] : 0.0);
-		}
+	normalEquations(p, theta, r, h, n_threads, J, H, g);
+	for (int a = 0; a < np; a++) H[a * np + a] += prec[a];
 	if (!invertSpd(H, np, out.cov)) return out;
 	for (double &c : out.cov) c *= out.scale2;
 	out.theta = theta;
@@ -391,14 +410,14 @@ Fit fitShellStats(const ShellStats &st, const std::vector<double> &doses, const 
 
 	// Pass 1: near-flat priors (they only fix the two gauge directions).
 	const double tau_flat = 10.0;
-	MapResult ml = fitMap(p, tau_flat, tau_flat);
+	MapResult ml = fitMap(p, tau_flat, tau_flat, opt.n_threads);
 	if (!ml.ok) { fit.message = "unregularised fit failed"; return fit; }
 	double tau_lns = 0, tau_b = 0;
 	marginalTaus(ml, n, opt.tau_lns_min, 1.0, opt.tau_dB_min / kBScale, 3.0, tau_lns, tau_b);
 	std::vector<double> v0, s0, v1, s1;
 
 	// Pass 2: MAP with the empirical-Bayes prior widths.
-	MapResult map = fitMap(p, tau_lns, tau_b);
+	MapResult map = fitMap(p, tau_lns, tau_b, opt.n_threads);
 	if (!map.ok) { fit.message = "regularised fit failed"; return fit; }
 	centred(map, n, 0, v0, s0);
 	centred(map, n, 1, v1, s1);
@@ -413,6 +432,7 @@ Fit fitShellStats(const ShellStats &st, const std::vector<double> &doses, const 
 	fit.chi2_fit = map.chi2;
 	fit.dof = (int)p.nres() - (2 * n - 2);
 	fit.residual_scale = std::sqrt(map.scale2);
+	fit.iterations = ml.iterations + map.iterations;
 	fit.ok = true;
 	fit.message = "ok";
 	return fit;

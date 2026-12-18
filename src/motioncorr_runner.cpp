@@ -192,7 +192,7 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	voltage = textToFloat(parser.getOption("--voltage","Voltage (in kV) for dose-weighting", "-1"));
 	dose_per_frame = textToFloat(parser.getOption("--dose_per_frame", "Electron dose (in electrons/A2/frame) for dose-weighting", "1"));
 	pre_exposure = textToFloat(parser.getOption("--preexposure", "Pre-exposure (in electrons/A2) for dose-weighting", "0"));
-	empirical_dw = parser.checkOption("--empirical_dw", "(EXPERIMENTAL) Fit per-frame dose weights (relative scale and B-factor on top of Grant & Grigorieff) from reference-free cross-frame power; requires --dose_weighting");
+	empirical_dw = parser.checkOption("--empirical_dw", "(EXPERIMENTAL, NOT RECOMMENDED) Fit per-frame dose weights (relative scale and B-factor on top of Grant & Grigorieff) from reference-free cross-frame power; requires --dose_weighting. Detector fixed-pattern noise also contributes cross-frame power: on the RELION tutorial (K2) data this lowered particle SSNR by ~19% (docs/research/empirical_dw_cubic_20261218/REPORT.md)");
 	fn_empirical_dw_pool = parser.getOption("--empirical_dw_pool", "(EXPERIMENTAL) Glob of *_empdw.star files from a first --empirical_dw pass; their statistics are pooled and one fit is applied to every movie", "");
 	empirical_dw_lowres = textToFloat(parser.getOption("--empirical_dw_lowres", "(EXPERIMENTAL) Ignore cross-frame power at resolutions coarser than this (A) when fitting", "30"));
 	{

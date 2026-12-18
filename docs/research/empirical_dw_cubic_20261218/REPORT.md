@@ -43,11 +43,11 @@ Source: branch `feat/empirical-dw-and-cubic-warp-20261218`. Hardware: `4GPUs`, G
 
 | Check | Result |
 |---|---|
-| Full CTest, CPU + CUDA, 153 tests (at `9981bd4` and at `fb1f5c0` code) | 152 passed, 1 skipped (`CompressedMrcStatus_bz2`, environment), 0 failed |
+| Full CTest, CPU + CUDA, 153 tests (at `9981bd4`, `fb1f5c0` and the report head `ff941e0`) | 152 passed, 1 skipped (`CompressedMrcStatus_bz2`, environment), 0 failed |
 | `LocalInterpCubic` (new) | cubic reproduces a quadratic to 3e-6 where bilinear errs 6.5e-3, in both the DW and unweighted warps; default warp equals a double bilinear oracle bit for bit; half-pixel transfer at 0.25 cyc/px is 0.884 (cubic) vs 0.707 (bilinear) |
 | `EmpiricalDose` (new) | exact-GG synthetic data loses 0.18 % SSNR; the unshrunk control loses 0.64 % and fails the 0.25 % bound. Blurred-early-frame data recovers dB(1)−dB(24) within 2 % and gains +51/+88/+164 % SSNR at 4/3.5/3 Å. Statistics are identical for 1 and 4 threads, the STAR file round-trips, pooling shrinks SE by 0.72×, and identity weights equal `doseWeighting` to 1.7e-7 relative |
 | `CudaEmpiricalCubic` (new, A100) | cubic warp CUDA − CPU = **0** (bit-identical); empirical DW + cubic reconstruction CUDA vs CPU max 2.8e-7 relative (control with GG weights on device: 0.43); device statistics vs CPU 3e-15 and bit-identical across runs |
-| v1 default vs rc2 (`trackB/build-rc2`, same flags) | 24/24 micrograph payloads and motion STARs identical, at both the experiment binary and the final code |
+| v1 default vs rc2 (`trackB/build-rc2`, same flags) | 24/24 micrograph payloads and motion STARs identical with the experiment binary, the `fb1f5c0` binary and the `ff941e0` binary |
 | End-to-end CPU vs CUDA, movies 00022 and 00035 | fitted dB identical to 0.01 Å²; product relRMS 1.0e-4 / 2.2e-4 with cubic + empirical, vs 1.0e-4 / 0.9e-4 for defaults (the existing local-alignment divergence) |
 | Experiment binary (`29b16e6`) vs final fit code (parallel Jacobian, LM tolerance) | empirical products differ ≤ 2.8e-5 relative; fitted parameters ≤ 5e-4 SE |
 

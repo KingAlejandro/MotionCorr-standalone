@@ -335,6 +335,14 @@ void patchSpectrumWindow(int pnx, int pny, RFLOAT scaled_B, RFLOAT ccf_downsampl
     ccf_ny = geo.ccf_ny;
 }
 
+void v2PatchSpectrumWindow(int pnx, int pny, RFLOAT scaled_B, RFLOAT ccf_downsample,
+                           int &ccf_nx, int &ccf_ny) {
+    const MotionEngineV2::CcfGeometry geo =
+        MotionEngineV2::isotropicCcfGeometry(pnx, pny, (double)scaled_B, (double)ccf_downsample);
+    ccf_nx = geo.ccf_nx;
+    ccf_ny = geo.ccf_ny;
+}
+
 cudaError_t cudaExtractPatchWindow(const cufftComplex *d_full, cufftComplex *d_window,
                                    int n_frames, int pnx, int pny, int ccf_nx, int ccf_ny,
                                    float scale) {
@@ -792,6 +800,37 @@ BatchSlots batchSlots(int n_frames, int pnx, int pny, const PatchCcfGeometry &ge
 }
 } // namespace
 
+// Forward declarations for v2 kernels used by BatchedPatchAlignmentWorkspace.
+__global__ void computeWeightsV2Kernel(
+    float *d_weight,
+    int ccf_nfx, int ccf_nfy, int ccf_nfy_half,
+    float pnx_f, float pny_f,
+    float scaled_B);
+__global__ void findPeakAndInterpolateV2Kernel(
+    const float *d_Iccs,
+    float *d_cur_xshifts,
+    float *d_cur_yshifts,
+    float *d_peak_snr,
+    int *d_hit_boundary,
+    int ccf_nx, int ccf_ny,
+    int search_range,
+    float ccf_scale_x, float ccf_scale_y,
+    int n_maps);
+
+static PatchCcfGeometry patchCcfGeometryForMode(int pnx, int pny, RFLOAT scaled_B,
+                                                RFLOAT ccf_downsample, bool v2_mode) {
+    if (!v2_mode) return patchCcfGeometry(pnx, pny, scaled_B, ccf_downsample);
+    const MotionEngineV2::CcfGeometry g =
+        MotionEngineV2::isotropicCcfGeometry(pnx, pny, (double)scaled_B, (double)ccf_downsample);
+    PatchCcfGeometry out;
+    out.ccf_nx = g.ccf_nx;
+    out.ccf_ny = g.ccf_ny;
+    out.search_range = g.search_range;
+    out.ccf_scale_x = (RFLOAT)g.ccf_scale_x;
+    out.ccf_scale_y = (RFLOAT)g.ccf_scale_y;
+    return out;
+}
+
 struct BatchedPatchAlignmentWorkspace::Impl {
     CudaFailureState local_failure;
     CudaFailureState *failure;
@@ -799,6 +838,7 @@ struct BatchedPatchAlignmentWorkspace::Impl {
     mc_cuda::ScopedCudaEvents<BATCH_MAX_EVENTS> events;
     mc_cuda::ScopedCufftPlan plan;
     bool valid = false;
+    bool v2_mode = false;
     int resource_device = -1;
     int capacity = 0, device = -1, pnx = 0, pny = 0, n_frames = 0;
     RFLOAT scaled_B = 0, downsample = 0;
@@ -806,7 +846,7 @@ struct BatchedPatchAlignmentWorkspace::Impl {
     BatchSlots slots = {};
     float2 *d_Fpatches = nullptr, *d_Fref = nullptr, *d_Fccs = nullptr;
     float *d_weight = nullptr, *d_Iccs = nullptr;
-    float *d_cur = nullptr, *d_shift = nullptr; // [x of all patches | y of all patches]
+    float *d_cur = nullptr, *d_shift = nullptr; // [x | y] for v1, [x | y | snr] for v2
     cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
     cufftHandle plan_c2r = 0;
     size_t cufft_work_size = 0, buffer_bytes = 0;
@@ -817,6 +857,7 @@ struct BatchedPatchAlignmentWorkspace::Impl {
 
     bool release() noexcept {
         valid = false;
+        v2_mode = false;
         cudaError_t device_error = cudaSuccess;
         if (resource_device >= 0) {
             device_error = cudaSetDevice(resource_device);
@@ -883,11 +924,12 @@ cufftComplex *BatchedPatchAlignmentWorkspace::patchSlot(int index) const {
 }
 
 size_t BatchedPatchAlignmentWorkspace::bytesPerPatch(int n_frames, int pnx, int pny,
-    RFLOAT scaled_B, RFLOAT ccf_downsample) {
+    RFLOAT scaled_B, RFLOAT ccf_downsample, bool v2_mode) {
     const BatchSlots s = batchSlots(n_frames, pnx, pny,
-        patchCcfGeometry(pnx, pny, scaled_B, ccf_downsample));
+        patchCcfGeometryForMode(pnx, pny, scaled_B, ccf_downsample, v2_mode));
+    const size_t shift_floats = v2_mode ? 5 : 4; // cur(x,y[,snr]) + shift(x,y)
     return (s.fframes + s.fref + s.fccs) * sizeof(float2) + s.iccs * sizeof(float) +
-        4 * (size_t)n_frames * sizeof(float);
+        shift_floats * (size_t)n_frames * sizeof(float);
 }
 
 int choosePatchBatchChunk(int n_patches, size_t bytes_per_patch, size_t free_bytes,
@@ -900,7 +942,7 @@ int choosePatchBatchChunk(int n_patches, size_t bytes_per_patch, size_t free_byt
 }
 
 bool BatchedPatchAlignmentWorkspace::reserve(int capacity, int n_frames, int pnx, int pny,
-    RFLOAT scaled_B, RFLOAT ccf_downsample, int device_id) {
+    RFLOAT scaled_B, RFLOAT ccf_downsample, int device_id, bool v2_mode) {
     Impl &w = *impl_;
     if (w.failure->isPoisoned())
         REPORT_ERROR("Fatal CUDA state refuses batched patch workspace");
@@ -910,9 +952,10 @@ bool BatchedPatchAlignmentWorkspace::reserve(int capacity, int n_frames, int pnx
     try {
         ALIGN_CUDA(cudaSetDevice(device_id));
         w.resource_device = device_id;
-        w.geo = patchCcfGeometry(pnx, pny, scaled_B, ccf_downsample);
+        w.geo = patchCcfGeometryForMode(pnx, pny, scaled_B, ccf_downsample, v2_mode);
         w.slots = batchSlots(n_frames, pnx, pny, w.geo);
         const size_t K = capacity, n = n_frames;
+        const size_t cur_planes = v2_mode ? 3 : 2;
         const int ccf_nx = w.geo.ccf_nx, ccf_ny = w.geo.ccf_ny;
         const int ccf_nfx = ccf_nx / 2 + 1, ccf_nfy = ccf_ny;
         if (!w.allocate(w.d_Fpatches, K * w.slots.fframes * sizeof(float2)) ||
@@ -920,7 +963,7 @@ bool BatchedPatchAlignmentWorkspace::reserve(int capacity, int n_frames, int pnx
             !w.allocate(w.d_weight, (size_t)ccf_nfy * ccf_nfx * sizeof(float)) ||
             !w.allocate(w.d_Fccs, K * w.slots.fccs * sizeof(float2)) ||
             !w.allocate(w.d_Iccs, K * w.slots.iccs * sizeof(float)) ||
-            !w.allocate(w.d_cur, 2 * K * n * sizeof(float)) ||
+            !w.allocate(w.d_cur, cur_planes * K * n * sizeof(float)) ||
             !w.allocate(w.d_shift, 2 * K * n * sizeof(float)))
             return w.decline();
         if (cudaEventCreate(&w.ev_start) != cudaSuccess) return w.decline();
@@ -938,13 +981,19 @@ bool BatchedPatchAlignmentWorkspace::reserve(int capacity, int n_frames, int pnx
             return w.decline();
         dim3 blockWeights(16, 16);
         dim3 gridWeights((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
-        computeWeightsKernel<<<gridWeights, blockWeights>>>(w.d_weight,
-            ccf_nfx, ccf_nfy, ccf_ny / 2, pnx / 2 + 1, pny, (float)scaled_B);
+        if (v2_mode) {
+            computeWeightsV2Kernel<<<gridWeights, blockWeights>>>(w.d_weight,
+                ccf_nfx, ccf_nfy, ccf_ny / 2, (float)pnx, (float)pny, (float)scaled_B);
+        } else {
+            computeWeightsKernel<<<gridWeights, blockWeights>>>(w.d_weight,
+                ccf_nfx, ccf_nfy, ccf_ny / 2, pnx / 2 + 1, pny, (float)scaled_B);
+        }
         ALIGN_LAUNCH(cudaGetLastError());
-        w.h_cur.assign(2 * K * n, 0.0f);
+        w.h_cur.assign(cur_planes * K * n, 0.0f);
         w.h_shift.assign(2 * K * n, 0.0f);
         w.capacity = capacity; w.device = device_id; w.pnx = pnx; w.pny = pny;
         w.n_frames = n_frames; w.scaled_B = scaled_B; w.downsample = ccf_downsample;
+        w.v2_mode = v2_mode;
         w.valid = true;
         return true;
     } catch (...) {
@@ -960,10 +1009,31 @@ void cudaAlignPatchBatchDevice(
     const int max_iter, const RFLOAT ccf_downsample, const int device_id,
     PatchBatchLog *logs)
 {
-    auto &w = *workspace.impl_;
+    workspace.alignBatch(n_patches, n_frames, pnx, pny, scaled_B,
+        xshifts, yshifts, max_iter, ccf_downsample, device_id, logs, false);
+}
+
+void cudaAlignPatchBatchDeviceV2(
+    BatchedPatchAlignmentWorkspace &workspace,
+    const int n_patches, const int n_frames, const int pnx, const int pny,
+    const RFLOAT scaled_B, std::vector<RFLOAT> *xshifts, std::vector<RFLOAT> *yshifts,
+    const int max_iter, const RFLOAT ccf_downsample, const int device_id,
+    PatchBatchLog *logs)
+{
+    workspace.alignBatch(n_patches, n_frames, pnx, pny, scaled_B,
+        xshifts, yshifts, max_iter, ccf_downsample, device_id, logs, true);
+}
+
+void BatchedPatchAlignmentWorkspace::alignBatch(
+    const int n_patches, const int n_frames, const int pnx, const int pny,
+    const RFLOAT scaled_B, std::vector<RFLOAT> *xshifts, std::vector<RFLOAT> *yshifts,
+    const int max_iter, const RFLOAT ccf_downsample, const int device_id,
+    PatchBatchLog *logs, const bool v2_mode)
+{
+    auto &w = *impl_;
     if (w.failure->isPoisoned())
         REPORT_ERROR("Fatal CUDA state refuses batched patch alignment");
-    if (!w.valid || w.device != device_id || w.pnx != pnx || w.pny != pny ||
+    if (!w.valid || w.v2_mode != v2_mode || w.device != device_id || w.pnx != pnx || w.pny != pny ||
         w.n_frames != n_frames || n_patches < 1 || n_patches > w.capacity ||
         std::memcmp(&w.scaled_B, &scaled_B, sizeof(RFLOAT)) != 0 ||
         std::memcmp(&w.downsample, &ccf_downsample, sizeof(RFLOAT)) != 0)
@@ -975,6 +1045,7 @@ void cudaAlignPatchBatchDevice(
     const int ccf_nfx = ccf_nx / 2 + 1, ccf_nfy = ccf_ny;
     const int ccf_nfy_half = ccf_ny / 2;
     const size_t n = n_frames, K = w.capacity;
+    const size_t cur_planes = v2_mode ? 3 : 2;
 
     dim3 blockRef(16, 16);
     dim3 gridRef((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
@@ -984,9 +1055,12 @@ void cudaAlignPatchBatchDevice(
     dim3 gridShift((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16, n_frames - 1);
 
     float *d_cur_x = w.d_cur, *d_cur_y = w.d_cur + K * n;
+    float *d_cur_snr = v2_mode ? (w.d_cur + 2 * K * n) : nullptr;
     float *d_shift_x = w.d_shift, *d_shift_y = w.d_shift + K * n;
     float *h_cur_x = w.h_cur.data(), *h_cur_y = w.h_cur.data() + K * n;
+    float *h_cur_snr = v2_mode ? (w.h_cur.data() + 2 * K * n) : nullptr;
     float *h_shift_x = w.h_shift.data(), *h_shift_y = w.h_shift.data() + K * n;
+    const size_t sz_all_cur = cur_planes * K * n * sizeof(float);
     const size_t sz_all_shifts = 2 * K * n * sizeof(float);
 
     std::vector<int> active(n_patches);
@@ -1008,19 +1082,33 @@ void cudaAlignPatchBatchDevice(
             ALIGN_LAUNCH(cudaGetLastError());
             ALIGN_LAUNCH(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_frames));
             ALIGN_CUFFT(cufftExecC2R(w.plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs));
-            findPeakAndInterpolateKernel<<<n_frames, 256>>>(
-                d_Iccs, d_cur_x + p * n, d_cur_y + p * n,
-                ccf_nx, ccf_ny, search_range,
-                (float)w.geo.ccf_scale_x, (float)w.geo.ccf_scale_y, n_frames
-            );
+            if (v2_mode) {
+                findPeakAndInterpolateV2Kernel<<<n_frames, 256>>>(
+                    d_Iccs, d_cur_x + p * n, d_cur_y + p * n, d_cur_snr + p * n, nullptr,
+                    ccf_nx, ccf_ny, search_range,
+                    (float)w.geo.ccf_scale_x, (float)w.geo.ccf_scale_y, n_frames
+                );
+            } else {
+                findPeakAndInterpolateKernel<<<n_frames, 256>>>(
+                    d_Iccs, d_cur_x + p * n, d_cur_y + p * n,
+                    ccf_nx, ccf_ny, search_range,
+                    (float)w.geo.ccf_scale_x, (float)w.geo.ccf_scale_y, n_frames
+                );
+            }
             ALIGN_LAUNCH(cudaGetLastError());
         }
-        // The iteration's one wait, for every active patch at once.
-        ALIGN_CUDA(cudaMemcpy(w.h_cur.data(), w.d_cur, sz_all_shifts, cudaMemcpyDeviceToHost));
+        // The iteration's one wait, for every active patch at once (shifts + SNR in v2).
+        ALIGN_CUDA(cudaMemcpy(w.h_cur.data(), w.d_cur, sz_all_cur, cudaMemcpyDeviceToHost));
         for (const int p : active) {
             const RFLOAT rmsd = updatePatchShifts(h_cur_x + p * n, h_cur_y + p * n,
                 h_shift_x + p * n, h_shift_y + p * n, xshifts[p], yshifts[p],
                 n_frames, pnx, pny);
+            if (v2_mode) {
+                logs[p].confidences.resize(n_frames);
+                const float *snr = h_cur_snr + p * n;
+                for (int i = 0; i < n_frames; ++i)
+                    logs[p].confidences[i] = MotionEngineV2::peakSnrToConfidence((double)snr[i]);
+            }
             logs[p].rmsd.push_back(rmsd);
             if (rmsd < tolerance) logs[p].converged = true;
         }
@@ -1049,7 +1137,7 @@ void cudaAlignPatchBatchDevice(
         logs[p].cufft_work_bytes = w.cufft_work_size;
     }
     } catch (...) {
-        (void)workspace.release();
+        (void)release();
         throw;
     }
 }
@@ -1246,6 +1334,9 @@ __global__ void findPeakAndInterpolateV2Kernel(
 
     float local_max = -1e30f;
     int local_idx = search_range * range_len + search_range;
+    double l_sum = 0.0;
+    double l_sum2 = 0.0;
+    int l_cnt = 0;
     const float *map = d_Iccs + frame_offset;
     for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
         int sy = idx / range_len - search_range;
@@ -1255,13 +1346,31 @@ __global__ void findPeakAndInterpolateV2Kernel(
             local_max = val;
             local_idx = idx;
         }
+        if (d_peak_snr) {
+            double v = (double)val;
+            if (isfinite(v)) {
+                l_sum += v;
+                l_sum2 += v * v;
+                l_cnt++;
+            }
+        }
     }
 
     __shared__ float s_max[256];
     __shared__ int s_idx[256];
     __shared__ int first;
+    __shared__ double s_sum[256];
+    __shared__ double s_sum2[256];
+    __shared__ int s_cnt[256];
+    __shared__ int need_exact_snr;
+    __shared__ double s_fast_snr;
     s_max[threadIdx.x] = local_max;
     s_idx[threadIdx.x] = local_idx;
+    if (d_peak_snr) {
+        s_sum[threadIdx.x] = l_sum;
+        s_sum2[threadIdx.x] = l_sum2;
+        s_cnt[threadIdx.x] = l_cnt;
+    }
     __syncthreads();
 
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
@@ -1271,6 +1380,11 @@ __global__ void findPeakAndInterpolateV2Kernel(
                 (s_max[other] == s_max[threadIdx.x] && s_idx[other] < s_idx[threadIdx.x])) {
                 s_max[threadIdx.x] = s_max[other];
                 s_idx[threadIdx.x] = s_idx[other];
+            }
+            if (d_peak_snr) {
+                s_sum[threadIdx.x] += s_sum[other];
+                s_sum2[threadIdx.x] += s_sum2[other];
+                s_cnt[threadIdx.x] += s_cnt[other];
             }
         }
         __syncthreads();
@@ -1293,35 +1407,74 @@ __global__ void findPeakAndInterpolateV2Kernel(
     const int posy = first / range_len - search_range;
     const double maxval = first == winner ? (double)s_max[0] : (double)mc_ccf::sample(map, ccf_nx, ccf_ny, posx, posy);
 
-    // Parallel background mean/variance excluding 3x3 peak neighborhood for empirical SNR.
-    double l_sum = 0.0;
-    double l_sum2 = 0.0;
-    int l_cnt = 0;
-    for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
-        int sy = idx / range_len - search_range;
-        int sx = idx % range_len - search_range;
-        if (abs(sx - posx) <= 1 && abs(sy - posy) <= 1) continue;
-        double v = (double)mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
-        if (isfinite(v)) {
-            l_sum += v;
-            l_sum2 += v * v;
-            l_cnt++;
-        }
-    }
-    __shared__ double s_sum[256];
-    __shared__ double s_sum2[256];
-    __shared__ int s_cnt[256];
-    s_sum[threadIdx.x] = l_sum;
-    s_sum2[threadIdx.x] = l_sum2;
-    s_cnt[threadIdx.x] = l_cnt;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
-            s_sum2[threadIdx.x] += s_sum2[threadIdx.x + stride];
-            s_cnt[threadIdx.x] += s_cnt[threadIdx.x + stride];
+    // Subtract the 3x3 peak neighborhood from the fused pass totals; fall back to
+    // the exact 2nd pass only if the peak box dominates sum2 (cancellation risk).
+    if (d_peak_snr) {
+        if (threadIdx.x == 0) {
+            double b_sum = 0.0, b_sum2 = 0.0;
+            int b_cnt = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                int sy = posy + dy;
+                if (sy < -search_range || sy > search_range) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int sx = posx + dx;
+                    if (sx < -search_range || sx > search_range) continue;
+                    double v = (double)mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
+                    if (isfinite(v)) {
+                        b_sum += v;
+                        b_sum2 += v * v;
+                        b_cnt++;
+                    }
+                }
+            }
+            double rem_sum = s_sum[0] - b_sum;
+            double rem_sum2 = s_sum2[0] - b_sum2;
+            int rem_cnt = s_cnt[0] - b_cnt;
+            if (rem_cnt < 8) {
+                s_fast_snr = 0.0;
+                need_exact_snr = 0;
+            } else if (b_sum2 > 0.25 * s_sum2[0] || !isfinite(rem_sum2) || rem_sum2 < 0.0) {
+                need_exact_snr = 1;
+            } else {
+                double mean = rem_sum / (double)rem_cnt;
+                double var = rem_sum2 / (double)rem_cnt - mean * mean;
+                if (!(var >= 0.0) || !isfinite(var) || (mean * mean) > 1e4 * var) {
+                    need_exact_snr = 1;
+                } else {
+                    double sd = sqrt(var);
+                    s_fast_snr = (sd > 1e-30 && isfinite(sd)) ? ((maxval - mean) / sd) : 0.0;
+                    need_exact_snr = 0;
+                }
+            }
         }
         __syncthreads();
+        if (need_exact_snr) {
+            double e_sum = 0.0, e_sum2 = 0.0;
+            int e_cnt = 0;
+            for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
+                int sy = idx / range_len - search_range;
+                int sx = idx % range_len - search_range;
+                if (abs(sx - posx) <= 1 && abs(sy - posy) <= 1) continue;
+                double v = (double)mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
+                if (isfinite(v)) {
+                    e_sum += v;
+                    e_sum2 += v * v;
+                    e_cnt++;
+                }
+            }
+            s_sum[threadIdx.x] = e_sum;
+            s_sum2[threadIdx.x] = e_sum2;
+            s_cnt[threadIdx.x] = e_cnt;
+            __syncthreads();
+            for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+                if (threadIdx.x < stride) {
+                    s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+                    s_sum2[threadIdx.x] += s_sum2[threadIdx.x + stride];
+                    s_cnt[threadIdx.x] += s_cnt[threadIdx.x + stride];
+                }
+                __syncthreads();
+            }
+        }
     }
 
     if (threadIdx.x == 0) {
@@ -1355,14 +1508,17 @@ __global__ void findPeakAndInterpolateV2Kernel(
         d_cur_yshifts[imap] = (float)((posy + dy) * (double)ccf_scale_y);
 
         if (d_peak_snr) {
-            double snr = 0.0;
-            if (s_cnt[0] >= 8) {
-                double mean = s_sum[0] / (double)s_cnt[0];
-                double var = s_sum2[0] / (double)s_cnt[0] - mean * mean;
-                if (var < 0.0) var = 0.0;
-                double sd = sqrt(var);
-                if (sd > 1e-30 && isfinite(sd)) {
-                    snr = (maxval - mean) / sd;
+            double snr = s_fast_snr;
+            if (need_exact_snr) {
+                snr = 0.0;
+                if (s_cnt[0] >= 8) {
+                    double mean = s_sum[0] / (double)s_cnt[0];
+                    double var = s_sum2[0] / (double)s_cnt[0] - mean * mean;
+                    if (var < 0.0) var = 0.0;
+                    double sd = sqrt(var);
+                    if (sd > 1e-30 && isfinite(sd)) {
+                        snr = (maxval - mean) / sd;
+                    }
                 }
             }
             d_peak_snr[imap] = (float)snr;
@@ -1489,7 +1645,8 @@ bool runAlignPatchV2Core(
     int max_iter, RFLOAT ccf_downsample,
     int device_id, std::ostream &logfile,
     bool is_global, bool *out_hit_boundary,
-    void *arena, size_t arena_bytes)
+    void *arena, size_t arena_bytes,
+    bool spectrum_windowed = false)
 {
     if (n_frames == 0) return true;
     if (pny % 2 == 1 || pnx % 2 == 1) REPORT_ERROR("Patch size must be even");
@@ -1498,7 +1655,11 @@ bool runAlignPatchV2Core(
         MotionEngineV2::isotropicCcfGeometry(pnx, pny, (double)scaled_B, (double)ccf_downsample);
     const int ccf_nx = geo.ccf_nx, ccf_ny = geo.ccf_ny, search_range = geo.search_range;
     const int ccf_nfx = ccf_nx / 2 + 1, ccf_nfy = ccf_ny, ccf_nfy_half = ccf_ny / 2;
-    const int nfx = pnx / 2 + 1, nfy = pny, nfy_half = pny / 2;
+    const int nfx = spectrum_windowed ? ccf_nfx : (pnx / 2 + 1);
+    const int nfy = spectrum_windowed ? ccf_nfy : pny;
+    const int nfy_half = nfy / 2;
+    const bool need_snr = (confidences != nullptr);
+    const bool need_hit = (out_hit_boundary != nullptr);
 
     const size_t sz_fref   = (size_t)ccf_nfy * ccf_nfx * sizeof(float2);
     const size_t sz_weight = (size_t)ccf_nfy * ccf_nfx * sizeof(float);
@@ -1538,10 +1699,10 @@ bool runAlignPatchV2Core(
         d_Iccs   = (float*)carve(sz_iccs);
         d_cur_x  = (float*)carve(sz_shifts);
         d_cur_y  = (float*)carve(sz_shifts);
-        d_snr    = (float*)carve(sz_shifts);
+        d_snr    = need_snr ? (float*)carve(sz_shifts) : nullptr;
         d_sx     = (float*)carve(sz_shifts);
         d_sy     = (float*)carve(sz_shifts);
-        d_hit    = (int*)carve(sizeof(int));
+        d_hit    = need_hit ? (int*)carve(sizeof(int)) : nullptr;
     } else {
         HANDLE_ERROR(cudaMalloc(&d_Fref, sz_fref)); mem.add(d_Fref);
         HANDLE_ERROR(cudaMalloc(&d_weight, sz_weight)); mem.add(d_weight);
@@ -1549,10 +1710,10 @@ bool runAlignPatchV2Core(
         HANDLE_ERROR(cudaMalloc(&d_Iccs, sz_iccs)); mem.add(d_Iccs);
         HANDLE_ERROR(cudaMalloc(&d_cur_x, sz_shifts)); mem.add(d_cur_x);
         HANDLE_ERROR(cudaMalloc(&d_cur_y, sz_shifts)); mem.add(d_cur_y);
-        HANDLE_ERROR(cudaMalloc(&d_snr, sz_shifts)); mem.add(d_snr);
+        if (need_snr) { HANDLE_ERROR(cudaMalloc(&d_snr, sz_shifts)); mem.add(d_snr); }
         HANDLE_ERROR(cudaMalloc(&d_sx, sz_shifts)); mem.add(d_sx);
         HANDLE_ERROR(cudaMalloc(&d_sy, sz_shifts)); mem.add(d_sy);
-        HANDLE_ERROR(cudaMalloc(&d_hit, sizeof(int))); mem.add(d_hit);
+        if (need_hit) { HANDLE_ERROR(cudaMalloc(&d_hit, sizeof(int))); mem.add(d_hit); }
     }
 
     cufftHandle plan_c2r = 0;
@@ -1587,13 +1748,13 @@ bool runAlignPatchV2Core(
     dim3 gridShift((nfx + 15) / 16, (nfy + 15) / 16, n_frames - 1);
 
     std::vector<float> h_cur_x(n_frames, 0.0f), h_cur_y(n_frames, 0.0f);
-    std::vector<float> h_snr(n_frames, 0.0f);
+    std::vector<float> h_snr(need_snr ? n_frames : 0, 0.0f);
     std::vector<float> h_sx(n_frames, 0.0f), h_sy(n_frames, 0.0f);
     int h_hit = 0;
     bool converged = false;
 
     for (int iter = 1; iter <= max_iter; ++iter) {
-        HANDLE_ERROR(cudaMemset(d_hit, 0, sizeof(int)));
+        if (need_hit) HANDLE_ERROR(cudaMemset(d_hit, 0, sizeof(int)));
         computeReferenceKernel<<<gridRef, block2>>>(d_Fframes, d_Fref, ccf_nfx, ccf_nfy, ccf_nfy_half, nfx, nfy, n_frames);
         HANDLE_ERROR(cudaGetLastError());
         computeCCFKernel<<<gridCCF, block2>>>(d_Fframes, d_Fref, d_weight, d_Fccs, ccf_nfx, ccf_nfy, ccf_nfy_half, nfx, nfy, n_frames);
@@ -1606,9 +1767,11 @@ bool runAlignPatchV2Core(
 
         HANDLE_ERROR(cudaMemcpy(h_cur_x.data(), d_cur_x, sz_shifts, cudaMemcpyDeviceToHost));
         HANDLE_ERROR(cudaMemcpy(h_cur_y.data(), d_cur_y, sz_shifts, cudaMemcpyDeviceToHost));
-        HANDLE_ERROR(cudaMemcpy(h_snr.data(), d_snr, sz_shifts, cudaMemcpyDeviceToHost));
-        HANDLE_ERROR(cudaMemcpy(&h_hit, d_hit, sizeof(int), cudaMemcpyDeviceToHost));
-        if (h_hit && out_hit_boundary) *out_hit_boundary = true;
+        if (need_snr) HANDLE_ERROR(cudaMemcpy(h_snr.data(), d_snr, sz_shifts, cudaMemcpyDeviceToHost));
+        if (need_hit) {
+            HANDLE_ERROR(cudaMemcpy(&h_hit, d_hit, sizeof(int), cudaMemcpyDeviceToHost));
+            if (h_hit) *out_hit_boundary = true;
+        }
 
         const RFLOAT rmsd = updatePatchShifts(h_cur_x.data(), h_cur_y.data(),
             h_sx.data(), h_sy.data(), xshifts, yshifts, n_frames, pnx, pny);
@@ -1655,12 +1818,13 @@ bool cudaAlignPatchDeviceV2(
     std::ostream &logfile,
     bool is_global,
     void *arena,
-    size_t arena_bytes)
+    size_t arena_bytes,
+    bool spectrum_windowed)
 {
     bool hit_boundary = false;
     bool converged = runAlignPatchV2Core((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
         xshifts, yshifts, confidences, max_iter, ccf_downsample, device_id, logfile,
-        is_global, &hit_boundary, arena, arena_bytes);
+        is_global, is_global ? &hit_boundary : nullptr, arena, arena_bytes, spectrum_windowed);
 
     if (is_global && (!converged || hit_boundary) && n_frames >= 2) {
         logfile << " [v2] Global alignment " << (hit_boundary ? "saturated search_range" : "did not converge")
@@ -1671,7 +1835,7 @@ bool cudaAlignPatchDeviceV2(
         const int refine_iters = std::max(max_iter, 8);
         converged = runAlignPatchV2Core((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
             xshifts, yshifts, confidences, refine_iters, ccf_downsample, device_id, logfile,
-            is_global, &hit2, arena, arena_bytes);
+            is_global, &hit2, arena, arena_bytes, false);
     }
 
     const char *stage_name = is_global ? "Global Alignment" : "Patch Alignment";

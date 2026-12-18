@@ -244,12 +244,31 @@ static void testVelocityAndBlurSinc() {
     expectNear(vy[1], -1.5, 1e-12, "vy[1] central diff");
 }
 
+static void testSliceNormAndSolveQRFlat() {
+    const std::vector<double> normal = {3.0, 4.0};
+    expectNear(MotionEngineV2::detail::sliceNorm(normal.data(), normal.size()), 5.0, 1e-14, "sliceNorm normal");
+    const std::vector<double> tiny = {3e-200, 4e-200};
+    expectNear(MotionEngineV2::detail::sliceNorm(tiny.data(), tiny.size()), 5e-200, 1e-214, "sliceNorm underflow-safe");
+    const std::vector<double> huge = {3e200, 4e200};
+    expectNear(MotionEngineV2::detail::sliceNorm(huge.data(), huge.size()), 5e200, 1e186, "sliceNorm overflow-safe");
+    const std::vector<double> zeros = {0.0, 0.0, 0.0};
+    expectNear(MotionEngineV2::detail::sliceNorm(zeros.data(), zeros.size()), 0.0, 0.0, "sliceNorm zeros");
+
+    // Rank-deficient column must be rejected cleanly.
+    std::vector<double> a = {1.0, 2.0, 3.0, 2.0, 4.0, 6.0};
+    std::vector<double> b = {1.0, 2.0, 3.0};
+    std::vector<double> out;
+    std::string reason;
+    expectTrue(!MotionEngineV2::detail::solveQRFlat(a, b, 3, 2, 1, out, reason), "solveQRFlat rejects rank-deficient matrix");
+}
+
 int main() {
     testIsotropicGeometry();
     testSubpixelGuard();
     testPerAxisClamp();
     testB2IRLSExactAndNuissanceAndOutlier();
     testVelocityAndBlurSinc();
+    testSliceNormAndSolveQRFlat();
     std::cout << "test_motion_engine_v2: ALL PASSED" << std::endl;
     return 0;
 }

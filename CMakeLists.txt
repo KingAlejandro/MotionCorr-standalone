@@ -496,6 +496,12 @@ if(BUILD_TESTING)
         add_test(NAME CudaAlignmentStability COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_alignment_stability.py $<TARGET_FILE:motioncorr> --gpu 0)
         set_tests_properties(CudaAlignmentStability PROPERTIES LABELS "cuda;hardware" TIMEOUT 120)
+        add_test(NAME GlobalIfftElisionCuda COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_global_ifft_elision.py --binary $<TARGET_FILE:motioncorr> --gpu 0)
+        set_tests_properties(GlobalIfftElisionCuda PROPERTIES LABELS "cuda;hardware" TIMEOUT 600)
+        add_test(NAME CudaEarlyBinningRunner COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_early_binning_runner.py --binary $<TARGET_FILE:motioncorr> --gpu 0)
+        set_tests_properties(CudaEarlyBinningRunner PROPERTIES LABELS "cuda;hardware" TIMEOUT 600)
     endif()
         add_test(NAME SyntheticRegression
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_synthetic_regression.py
@@ -868,6 +874,23 @@ if(BUILD_TESTING AND CUDA)
             "mc_cuda::projectHermitianColumns(d_comp, nx, ny)" "${_zero_wrapper}" ${HERMITIAN_WRAPS})
         mc_cuda_mutant(CudaHermitianOracleMutant tests/cuda_hermitian_inverse.cpp cuda_realspace_dw oracle_dose_zero_boundary
             "mc_cuda::projectHermitianColumns((cufftComplex*)d_Fframe, nx, ny)" "${_zero_dose}" ${HERMITIAN_WRAPS})
+        # GPU early binning: the binned spectrum must equal the host crop of the
+        # unbinned device spectrum bit for bit and the CPU early-binning spectrum
+        # to float-FFT tolerance. Each mutant breaks one part of the crop.
+        add_executable(cuda_early_binning tests/cuda_early_binning.cpp)
+        target_link_libraries(cuda_early_binning PRIVATE motioncorr_core)
+        add_test(NAME CudaEarlyBinning COMMAND cuda_early_binning)
+        set_tests_properties(CudaEarlyBinning PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session no_row_wrap
+            "const int src_y = y < out_ny / 2 ? y : in_ny - out_ny + y;" "const int src_y = y;")
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session row_off_by_one
+            "const int src_y = y < out_ny / 2 ? y : in_ny - out_ny + y;" "const int src_y = y < out_ny / 2 ? y : in_ny - out_ny + y - 1;")
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session column_shift
+            "d_in[(size_t)src_y * in_nfx + x]" "d_in[(size_t)src_y * in_nfx + (x ? x - 1 : 0)]")
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session imag_unscaled
+            "r.y = v.y * scale;" "r.y = v.y;")
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session binned_size_scale
+            "const float binned_inv_size = 1.0f / ((float)nx * ny);" "const float binned_inv_size = 1.0f / ((float)bin_nx * bin_ny);")
         add_executable(cuda_hermitian_ccf tests/cuda_patch_batch.cpp)
         target_compile_definitions(cuda_hermitian_ccf PRIVATE MC_CHECK_HERMITIAN)
         target_link_libraries(cuda_hermitian_ccf PRIVATE motioncorr_core)

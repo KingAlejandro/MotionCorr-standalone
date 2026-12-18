@@ -119,9 +119,14 @@ def check_star_association(star: Path, movie: str, tag: str):
         f'{tag}: STAR global shift table has {rows} frames, expected {N_TRAJECTORY}')
 
 
+# Appended to every invocation. `--gpu N` runs the same oracles through the CUDA
+# route, where the elision is the resident session's (and the legacy CUDA path's).
+BACKEND_ARGS = []
+
+
 def invoke(binary, work, star, out, extra=()):
     args = [str(binary), '--i', str(star), '--o', str(out), '--use_own',
-            '--j', '1', '--seed', '1', '--skip_logfile', *SELECTION, *extra]
+            '--j', '1', '--seed', '1', '--skip_logfile', *SELECTION, *BACKEND_ARGS, *extra]
     res = subprocess.run(args, cwd=work, text=True, capture_output=True, timeout=300)
     assert res.returncode == 0, f'{out}: {res.stdout}\n{res.stderr}'
     return work / out
@@ -295,7 +300,10 @@ def test_global_ifft_elision(binary: Path = None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--binary', type=Path, default=None)
+    ap.add_argument('--gpu', default=None, help='run every arm on this CUDA device')
     args = ap.parse_args()
+    if args.gpu is not None:
+        BACKEND_ARGS.extend(['--gpu', args.gpu])
     sys.exit(0 if test_global_ifft_elision(args.binary) else 1)
 
 

@@ -2367,9 +2367,23 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 				(void)cudaGetLastError();
 		}
 	} failed_movie_cuda_error_guard{movie_session, std::uncaught_exceptions()};
-	if (use_gpu && !early_binning) {
+	// GPU early binning: the resident session ingests, corrects and sums the movie at
+	// its own size, then Fourier-crops every frame's spectrum to the binned size on
+	// the device (CudaMovieSession::computeGlobalForwardFFT). The binned size is the
+	// one the early-binning block below computes. Odd or degenerate binned sizes are
+	// left to that block, which reports them after preprocessing as it always has.
+	int session_bin_nx = 0, session_bin_ny = 0;
+	if (use_gpu && early_binning && bin_factor > 1) {
+		const int bx = (int)(nx / bin_factor), by = (int)(ny / bin_factor);
+		if (bx >= 2 && by >= 2 && bx % 2 == 0 && by % 2 == 0) {
+			session_bin_nx = bx;
+			session_bin_ny = by;
+		}
+	}
+	if (use_gpu && (!early_binning || session_bin_nx > 0)) {
 		StageScope session_scope("session setup");
-		movie_session = std::make_unique<CudaMovieSession>(nx, ny, n_frames, gpu_id, logfile);
+		movie_session = std::make_unique<CudaMovieSession>(nx, ny, n_frames, gpu_id, logfile,
+		                                                    session_bin_nx, session_bin_ny);
 		// The device gain copy may outlive this session; the generation is what
 		// makes reusing it safe across movies. It is only an identity because
 		// gainReferenceFor() ran earlier in this function, for this movie's
@@ -3297,10 +3311,15 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	// Preserve the pre-existing gain/sum fallback before testing local-stage
 	// headroom: the neighbouring low-memory global routes must not change (#226 D2).
 	if (movie_session && patch_x > 2 && patch_y > 2) {
-		const int pw = (nx / patch_x) / 2 * 2;
-		const int ph = (ny / patch_y) / 2 * 2;
+		// Local alignment runs at the binned size on a binned session; the
+		// early-binning block below has not yet changed nx, ny or prescaling.
+		const int admit_nx = session_bin_nx > 0 ? session_bin_nx : nx;
+		const int admit_ny = session_bin_ny > 0 ? session_bin_ny : ny;
+		const RFLOAT admit_prescaling = session_bin_nx > 0 ? bin_factor : prescaling;
+		const int pw = (admit_nx / patch_x) / 2 * 2;
+		const int ph = (admit_ny / patch_y) / 2 * 2;
 		if (!movie_session->admitLocalAlignment(pw, ph, n_groups,
-		                                      bfactor / (prescaling * prescaling), ccf_downsample)) {
+		                                      bfactor / (admit_prescaling * admit_prescaling), ccf_downsample)) {
 			refuse_fallback_if_fatal(movie_session->getFailureState(), "local alignment admission");
 			if (!movie_session->downloadRealFrames(Iframes))
 				REPORT_ERROR("Failed to preserve corrected frames after local alignment admission decline");
@@ -3350,8 +3369,8 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		             "device ingest and the movie could not be copied back, so no valid "
 		             "representation remains. Failing this movie rather than transforming "
 		             "empty frames.");
-	// The early-binning path crops a full-size Fourier transform, so keep that
-	// path on the CPU until the CUDA implementation supports the same operation.
+	// A binned session crops each frame's spectrum on the device. Without a session
+	// the early-binning path crops a full-size Fourier transform on the CPU.
 	if (movie_session) {
 		logfile << "Computing full-frame Fourier transforms (CUDA in-VRAM)..." << std::endl;
 		cuda_global_fft_done = movie_session->computeGlobalForwardFFT();
@@ -3580,7 +3599,13 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	RCTIC(TIMING_GLOBAL_IFFT);
 	bool cuda_global_ifft_done = false;
 #ifdef _CUDA_ENABLED
-	if (movie_session) {
+	if (!need_real_space_before_dw) {
+		// Same predicate as the CPU elision below: nothing reads the real-space frames
+		// before dose weighting, which transforms the aligned spectra itself. A resident
+		// session's d_Iframes is only scratch until then, and its dose-weighting call
+		// borrows it as scratch without reading it.
+		cuda_global_ifft_done = true;
+	} else if (movie_session) {
 		logfile << "Reconstructing globally aligned frames (CUDA in-VRAM)..." << std::endl;
 		cuda_global_ifft_done = movie_session->computeGlobalInverseFFT();
 	} else if (use_gpu) {

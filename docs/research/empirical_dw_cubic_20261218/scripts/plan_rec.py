@@ -54,7 +54,7 @@ for arm in arms:
         sizes.setdefault(arm, {})[name] = len(sel)
         for h in (1, 2):
             out = f"{W}/rec/{arm}/{name}_half{h}_class001_unfil.mrc"
-            plan.append(f"{BIN}/relion_reconstruct --i {outdir}/{name}.star --o {out} --ctf --sym D2 "
+            plan.append(f"cd {W}/proj/{arm} && {BIN}/relion_reconstruct --i {outdir}/{name}.star --o {out} --ctf --sym D2 "
                         f"--subset {h} --pad 2 > {W}/logs/rec_{arm}_{name}_h{h}.log 2>&1")
 open(f"{W}/jobs_reconstruct.txt", "w").write("\n".join(plan) + "\n")
 json.dump(sizes, open(f"{W}/subset_sizes.json", "w"), indent=1, sort_keys=True)

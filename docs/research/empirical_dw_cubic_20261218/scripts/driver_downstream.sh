@@ -6,8 +6,10 @@ S=$W/src/docs/research/empirical_dw_cubic_20261218/scripts
 ARMS="${ARMS:-baseline cubic emp emp_pool cubic_emp cubic_emp_pool}"
 source $S/relion_env.sh
 echo "DOWNSTREAM_START $(date -u +%FT%TZ)"
-/home/alex/.mc-venv/bin/python3 $S/setup_proj.py $ARMS
-( for a in $ARMS; do echo $a; done ) | xargs -P 3 -I{} $S/ctffind_extract.sh {}
+if [ "${SKIP_EXTRACT:-0}" != 1 ]; then
+  /home/alex/.mc-venv/bin/python3 $S/setup_proj.py $ARMS
+  ( for a in $ARMS; do echo $a; done ) | xargs -P 3 -I{} $S/ctffind_extract.sh {}
+fi
 /home/alex/.mc-venv/bin/python3 $S/plan_rec.py $ARMS || exit 1
 echo "REC_START $(date -u +%FT%TZ)"
 taskset -c 24-47 nice -n 5 xargs -P 22 -I{} -d '\n' bash -c '{}' < $W/exp/jobs_reconstruct.txt

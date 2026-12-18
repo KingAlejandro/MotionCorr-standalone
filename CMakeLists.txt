@@ -252,6 +252,11 @@ if(BUILD_TESTING)
         add_executable(cpu_dose_bench tests/test_cpu_dose_symmetry.cpp)
         target_link_libraries(cpu_dose_bench PRIVATE motioncorr_core)
     endif()
+    # CPU real-space warp guards: non-finite source coordinates and the general-model
+    # last-row condition. Host only.
+    add_executable(cpu_warp_guards tests/test_cpu_warp_guards.cpp)
+    target_link_libraries(cpu_warp_guards PRIVATE motioncorr_core)
+    add_test(NAME CpuWarpGuards COMMAND cpu_warp_guards)
     add_executable(cpu_unweighted_stream tests/test_cpu_unweighted_stream.cpp)
     target_link_libraries(cpu_unweighted_stream PRIVATE motioncorr_core)
     if(UNIX AND NOT APPLE)
@@ -727,6 +732,11 @@ if(BUILD_TESTING AND CUDA)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_runner_contract.py
                 --binary $<TARGET_FILE:motioncorr> --case interpolate_shifts --gpu 0)
         set_tests_properties(RunnerInterpolateShiftsCuda PROPERTIES LABELS "cuda;hardware")
+        # CUDA global inverse FFT elision (oracle F of test_global_ifft_elision.py).
+        add_test(NAME GlobalIfftElisionCuda
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_global_ifft_elision.py
+                --binary $<TARGET_FILE:motioncorr> --gpu 0)
+        set_tests_properties(GlobalIfftElisionCuda PROPERTIES LABELS "cuda;hardware" TIMEOUT 600)
         add_test(NAME StageProfileDeviceTiming
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_profile.py
                 --binary $<TARGET_FILE:motioncorr> --gpu 0)
@@ -935,14 +945,33 @@ if(BUILD_TESTING AND CUDA)
         target_link_libraries(cuda_realspace_border_branch PRIVATE motioncorr_core)
         add_test(NAME CudaRealspaceBorderBranch COMMAND cuda_realspace_border_branch)
         set_tests_properties(CudaRealspaceBorderBranch PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
-        # Mutants restore the float floor in one axis; the other axis and the
-        # control cases must still match.
+        # Mutants restore one narrowing conversion at a time (the float floor per axis, float
+        # frame coefficients, float normalised coordinates, float polynomial evaluation); the
+        # control cases must still match and some other case must not.
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw x_float
-            "int x0 = (int)floor((double)ix - (double)x_fitted);"
-            "int x0 = (int)floorf(x_target);")
+            "int x0 = mc_warp::floorToInt((double)ix - x_fitted_d);"
+            "int x0 = (int)floorf((float)ix - (float)x_fitted_d);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw y_float
-            "int y0 = (int)floor((double)iy - (double)y_fitted);"
-            "int y0 = (int)floorf(y_target);")
+            "int y0 = mc_warp::floorToInt((double)iy - y_fitted_d);"
+            "int y0 = (int)floorf((float)iy - (float)y_fitted_d);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coeff_float_x
+            "model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;"
+            "(double)(float)(model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coeff_float_y
+            "model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;"
+            "(double)(float)(model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coord_float_x
+            "const double xd = (double)ix / (double)nx - 0.5;"
+            "const double xd = (double)((float)ix / (float)nx - 0.5f);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coord_float_y
+            "const double yd = (double)iy / (double)ny - 0.5;"
+            "const double yd = (double)((float)iy / (float)ny - 0.5f);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw poly_float_x
+            "const double x_fitted_d = x_C0 + (x_C1 + x_C2 * xd) * xd + (x_C3 + x_C4 * yd + x_C5 * xd) * yd;"
+            "const double x_fitted_d = (double)((float)x_C0 + ((float)x_C1 + (float)x_C2 * (float)xd) * (float)xd + ((float)x_C3 + (float)x_C4 * (float)yd + (float)x_C5 * (float)xd) * (float)yd);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw poly_float_y
+            "const double y_fitted_d = y_C0 + (y_C1 + y_C2 * xd) * xd + (y_C3 + y_C4 * yd + y_C5 * xd) * yd;"
+            "const double y_fitted_d = (double)((float)y_C0 + ((float)y_C1 + (float)y_C2 * (float)xd) * (float)xd + ((float)y_C3 + (float)y_C4 * (float)yd + (float)y_C5 * (float)xd) * (float)yd);")
         # Worker-lifetime device gain retention: the produced sum is the oracle,
         # so a wrongly reused or wrongly retired buffer changes pixels.
         add_executable(cuda_local_admission tests/cuda_local_admission.cpp)

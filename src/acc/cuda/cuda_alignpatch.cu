@@ -3,6 +3,7 @@
 
 #include "src/acc/cuda/cuda_alignpatch.h"
 #include "src/ccf_peak.h"
+#include "src/motion_engine_v2.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/error.h"
 #include "src/acc/cuda/cuda_scoped_resources.h"
@@ -1172,6 +1173,553 @@ bool cudaAlignPatch(
     }
 
     HANDLE_ERROR(memory_cleanup.releaseAll());
+    return converged;
+}
+
+// ============================================================================
+// MotionCorr v2 CUDA alignment kernels & entry points
+// ============================================================================
+
+__global__ void computeWeightsV2Kernel(
+    float *d_weight,
+    int ccf_nfx, int ccf_nfy, int ccf_nfy_half,
+    float pnx_f, float pny_f,
+    float scaled_B)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x < ccf_nfx && y < ccf_nfy) {
+        int ly = (y > ccf_nfy_half) ? (y - ccf_nfy) : y;
+        float ky = (float)ly / pny_f;
+        float kx = (float)x / pnx_f;
+        float dist2 = kx * kx + ky * ky;
+        d_weight[y * ccf_nfx + x] = expf(-2.0f * dist2 * scaled_B);
+    }
+}
+
+__global__ void computeConsecutiveCCFV2Kernel(
+    const float2 *d_Fframes,
+    const float *d_weight,
+    float2 *d_Fccs,
+    int ccf_nfx, int ccf_nfy, int ccf_nfy_half,
+    int nfx, int nfy,
+    int n_pairs)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int pair = blockIdx.z; // correlates frame (pair) as ref vs frame (pair+1) as moving
+    if (x < ccf_nfx && y < ccf_nfy && pair < n_pairs) {
+        size_t out_idx = (size_t)pair * ccf_nfy * ccf_nfx + y * ccf_nfx + x;
+        if (x == 0 && y == 0) {
+            d_Fccs[out_idx] = make_float2(0.0f, 0.0f);
+            return;
+        }
+        int ly = (y > ccf_nfy_half) ? (y - ccf_nfy + nfy) : y;
+        size_t frame_stride = (size_t)nfy * nfx;
+        float2 fref = d_Fframes[(size_t)pair * frame_stride + ly * nfx + x];
+        float2 fmov = d_Fframes[(size_t)(pair + 1) * frame_stride + ly * nfx + x];
+        float w = d_weight[y * ccf_nfx + x];
+        // fref * conj(fmov) * w
+        float ccf_r = (fref.x * fmov.x + fref.y * fmov.y) * w;
+        float ccf_i = (fref.y * fmov.x - fref.x * fmov.y) * w;
+        d_Fccs[out_idx] = make_float2(ccf_r, ccf_i);
+    }
+}
+
+__global__ void findPeakAndInterpolateV2Kernel(
+    const float *d_Iccs,
+    float *d_cur_xshifts,
+    float *d_cur_yshifts,
+    float *d_peak_snr,
+    int *d_hit_boundary,
+    int ccf_nx, int ccf_ny,
+    int search_range,
+    float ccf_scale_x, float ccf_scale_y,
+    int n_maps)
+{
+    int imap = blockIdx.x;
+    if (imap >= n_maps) return;
+
+    size_t frame_offset = (size_t)imap * ccf_ny * ccf_nx;
+    int range_len = 2 * search_range + 1;
+    int total_pts = range_len * range_len;
+
+    float local_max = -1e30f;
+    int local_idx = search_range * range_len + search_range;
+    const float *map = d_Iccs + frame_offset;
+    for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
+        int sy = idx / range_len - search_range;
+        int sx = idx % range_len - search_range;
+        float val = mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
+        if (val > local_max) {
+            local_max = val;
+            local_idx = idx;
+        }
+    }
+
+    __shared__ float s_max[256];
+    __shared__ int s_idx[256];
+    __shared__ int first;
+    s_max[threadIdx.x] = local_max;
+    s_idx[threadIdx.x] = local_idx;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            int other = threadIdx.x + stride;
+            if (s_max[other] > s_max[threadIdx.x] ||
+                (s_max[other] == s_max[threadIdx.x] && s_idx[other] < s_idx[threadIdx.x])) {
+                s_max[threadIdx.x] = s_max[other];
+                s_idx[threadIdx.x] = s_idx[other];
+            }
+        }
+        __syncthreads();
+    }
+
+    const int winner = s_idx[0];
+    const int mx = winner % range_len - search_range, my = winner / range_len - search_range;
+    if (threadIdx.x == 0) first = winner;
+    __syncthreads();
+    for (int i = threadIdx.x; i < winner; i += blockDim.x) {
+        int x = i % range_len - search_range, y = i / range_len - search_range;
+        if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, mx, my, s_max[0])) {
+            atomicMin(&first, i);
+            break;
+        }
+    }
+    __syncthreads();
+
+    const int posx = first % range_len - search_range;
+    const int posy = first / range_len - search_range;
+    const double maxval = first == winner ? (double)s_max[0] : (double)mc_ccf::sample(map, ccf_nx, ccf_ny, posx, posy);
+
+    // Parallel background mean/variance excluding 3x3 peak neighborhood for empirical SNR.
+    double l_sum = 0.0;
+    double l_sum2 = 0.0;
+    int l_cnt = 0;
+    for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
+        int sy = idx / range_len - search_range;
+        int sx = idx % range_len - search_range;
+        if (abs(sx - posx) <= 1 && abs(sy - posy) <= 1) continue;
+        double v = (double)mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
+        if (isfinite(v)) {
+            l_sum += v;
+            l_sum2 += v * v;
+            l_cnt++;
+        }
+    }
+    __shared__ double s_sum[256];
+    __shared__ double s_sum2[256];
+    __shared__ int s_cnt[256];
+    s_sum[threadIdx.x] = l_sum;
+    s_sum2[threadIdx.x] = l_sum2;
+    s_cnt[threadIdx.x] = l_cnt;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+            s_sum2[threadIdx.x] += s_sum2[threadIdx.x + stride];
+            s_cnt[threadIdx.x] += s_cnt[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        int ipx_n = posx - 1; if (ipx_n < 0) ipx_n += ccf_nx;
+        int ipx   = posx;     if (ipx < 0)   ipx += ccf_nx;
+        int ipx_p = posx + 1; if (ipx_p < 0) ipx_p += ccf_nx;
+        int ipy_n = posy - 1; if (ipy_n < 0) ipy_n += ccf_ny;
+        int ipy   = posy;     if (ipy < 0)   ipy += ccf_ny;
+        int ipy_p = posy + 1; if (ipy_p < 0) ipy_p += ccf_ny;
+
+        const double EPS = 1e-15;
+        double vp_x = (double)d_Iccs[frame_offset + (size_t)ipy * ccf_nx + ipx_p];
+        double vn_x = (double)d_Iccs[frame_offset + (size_t)ipy * ccf_nx + ipx_n];
+        double denom_v2_x = vp_x + vn_x - 2.0 * maxval;
+        double dx = 0.0;
+        if (isfinite(denom_v2_x) && denom_v2_x < -EPS) {
+            double d = -0.5 * (vp_x - vn_x) / denom_v2_x;
+            if (isfinite(d) && fabs(d) <= 0.5) dx = d;
+        }
+
+        double vp_y = (double)d_Iccs[frame_offset + (size_t)ipy_p * ccf_nx + ipx];
+        double vn_y = (double)d_Iccs[frame_offset + (size_t)ipy_n * ccf_nx + ipx];
+        double denom_v2_y = vp_y + vn_y - 2.0 * maxval;
+        double dy = 0.0;
+        if (isfinite(denom_v2_y) && denom_v2_y < -EPS) {
+            double d = -0.5 * (vp_y - vn_y) / denom_v2_y;
+            if (isfinite(d) && fabs(d) <= 0.5) dy = d;
+        }
+
+        d_cur_xshifts[imap] = (float)((posx + dx) * (double)ccf_scale_x);
+        d_cur_yshifts[imap] = (float)((posy + dy) * (double)ccf_scale_y);
+
+        if (d_peak_snr) {
+            double snr = 0.0;
+            if (s_cnt[0] >= 8) {
+                double mean = s_sum[0] / (double)s_cnt[0];
+                double var = s_sum2[0] / (double)s_cnt[0] - mean * mean;
+                if (var < 0.0) var = 0.0;
+                double sd = sqrt(var);
+                if (sd > 1e-30 && isfinite(sd)) {
+                    snr = (maxval - mean) / sd;
+                }
+            }
+            d_peak_snr[imap] = (float)snr;
+        }
+
+        if (d_hit_boundary) {
+            int margin = search_range > 4 ? 2 : 0;
+            if (abs(posx) >= search_range - margin || abs(posy) >= search_range - margin) {
+                atomicOr(d_hit_boundary, 1);
+            }
+        }
+    }
+}
+
+namespace {
+
+bool runConsecutiveLargeDriftV2Device(
+    float2 *d_Fframes,
+    int n_frames, int pnx, int pny, RFLOAT scaled_B,
+    std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts,
+    int device_id, std::ostream &logfile)
+{
+    if (n_frames < 2) return true;
+    const int n_pairs = n_frames - 1;
+    const int nfx = pnx / 2 + 1, nfy = pny, nfy_half = nfy / 2;
+
+    // Coarse full-window CCF (cap at 512 px per dim to stay tiny & fast while
+    // capturing shifts up to nearly half the detector width per frame pair).
+    int ccf_nx = MotionEngineV2::findGoodSize(std::min(pnx, 512));
+    int ccf_ny = MotionEngineV2::findGoodSize(std::min(pny, 512));
+    if (ccf_nx > pnx) ccf_nx = pnx;
+    if (ccf_ny > pny) ccf_ny = pny;
+    if (ccf_nx % 2 == 1) ccf_nx--;
+    if (ccf_ny % 2 == 1) ccf_ny--;
+    const int ccf_nfx = ccf_nx / 2 + 1, ccf_nfy = ccf_ny, ccf_nfy_half = ccf_ny / 2;
+    const double ccf_scale_x = (double)pnx / (double)ccf_nx;
+    const double ccf_scale_y = (double)pny / (double)ccf_ny;
+    const int search_range = std::max(0, std::min(ccf_nx / 2 - 1, ccf_ny / 2 - 1));
+
+    CudaFailureState fs;
+    mc_cuda::ScopedDeviceMemory<8> mem(&fs);
+    mc_cuda::ScopedCufftPlan plan(&fs);
+
+    float *d_weight = nullptr, *d_Iccs = nullptr;
+    float2 *d_Fccs = nullptr;
+    float *d_dx = nullptr, *d_dy = nullptr, *d_sx = nullptr, *d_sy = nullptr;
+    int *d_hit = nullptr;
+
+    const size_t sz_weight = (size_t)ccf_nfy * ccf_nfx * sizeof(float);
+    const size_t sz_fccs = (size_t)n_pairs * ccf_nfy * ccf_nfx * sizeof(float2);
+    const size_t sz_iccs = (size_t)n_pairs * ccf_ny * ccf_nx * sizeof(float);
+    const size_t sz_pairs = (size_t)n_pairs * sizeof(float);
+    const size_t sz_frames = (size_t)n_frames * sizeof(float);
+
+    HANDLE_ERROR(cudaSetDevice(device_id));
+    HANDLE_ERROR(cudaMalloc(&d_weight, sz_weight)); mem.add(d_weight);
+    HANDLE_ERROR(cudaMalloc(&d_Fccs, sz_fccs)); mem.add(d_Fccs);
+    HANDLE_ERROR(cudaMalloc(&d_Iccs, sz_iccs)); mem.add(d_Iccs);
+    HANDLE_ERROR(cudaMalloc(&d_dx, sz_pairs)); mem.add(d_dx);
+    HANDLE_ERROR(cudaMalloc(&d_dy, sz_pairs)); mem.add(d_dy);
+    HANDLE_ERROR(cudaMalloc(&d_sx, sz_frames)); mem.add(d_sx);
+    HANDLE_ERROR(cudaMalloc(&d_sy, sz_frames)); mem.add(d_sy);
+    HANDLE_ERROR(cudaMalloc(&d_hit, sizeof(int))); mem.add(d_hit);
+    HANDLE_ERROR(cudaMemset(d_hit, 0, sizeof(int)));
+
+    cufftHandle plan_c2r = 0;
+    int n[2] = {ccf_ny, ccf_nx};
+    CUFFT_CHECK(cufftPlanMany(&plan_c2r, 2, n, NULL, 1, ccf_nfy * ccf_nfx,
+                              NULL, 1, ccf_ny * ccf_nx, CUFFT_C2R, n_pairs));
+    plan.take(plan_c2r);
+
+    // Light B-factor matching coarse grid resolution so coarse features align cleanly.
+    const float coarse_B = (float)std::min((double)scaled_B, 250.0);
+    dim3 block2(16, 16);
+    dim3 gridW((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
+    computeWeightsV2Kernel<<<gridW, block2>>>(d_weight, ccf_nfx, ccf_nfy, ccf_nfy_half, (float)pnx, (float)pny, coarse_B);
+    HANDLE_ERROR(cudaGetLastError());
+
+    dim3 gridCCF((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16, n_pairs);
+    computeConsecutiveCCFV2Kernel<<<gridCCF, block2>>>(d_Fframes, d_weight, d_Fccs,
+        ccf_nfx, ccf_nfy, ccf_nfy_half, nfx, nfy, n_pairs);
+    HANDLE_ERROR(cudaGetLastError());
+    HANDLE_ERROR(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_pairs));
+    CUFFT_CHECK(cufftExecC2R(plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs));
+
+    findPeakAndInterpolateV2Kernel<<<n_pairs, 256>>>(d_Iccs, d_dx, d_dy, nullptr, d_hit,
+        ccf_nx, ccf_ny, search_range, (float)ccf_scale_x, (float)ccf_scale_y, n_pairs);
+    HANDLE_ERROR(cudaGetLastError());
+
+    std::vector<float> h_dx(n_pairs), h_dy(n_pairs);
+    HANDLE_ERROR(cudaMemcpy(h_dx.data(), d_dx, sz_pairs, cudaMemcpyDeviceToHost));
+    HANDLE_ERROR(cudaMemcpy(h_dy.data(), d_dy, sz_pairs, cudaMemcpyDeviceToHost));
+
+    std::vector<float> h_sx(n_frames, 0.0f), h_sy(n_frames, 0.0f);
+    double cum_x = 0.0, cum_y = 0.0;
+    for (int i = 1; i < n_frames; ++i) {
+        cum_x += (double)h_dx[i - 1];
+        cum_y += (double)h_dy[i - 1];
+        xshifts[i] += cum_x;
+        yshifts[i] += cum_y;
+        h_sx[i] = (float)(-cum_x / (double)pnx);
+        h_sy[i] = (float)(-cum_y / (double)pny);
+    }
+
+    HANDLE_ERROR(cudaMemcpy(d_sx, h_sx.data(), sz_frames, cudaMemcpyHostToDevice));
+    HANDLE_ERROR(cudaMemcpy(d_sy, h_sy.data(), sz_frames, cudaMemcpyHostToDevice));
+    dim3 gridShift((nfx + 15) / 16, (nfy + 15) / 16, n_frames - 1);
+    fourierShiftKernel<<<gridShift, block2>>>(d_Fframes, d_sx, d_sy, nfx, nfy, nfy_half, n_frames);
+    HANDLE_ERROR(cudaGetLastError());
+
+    logfile << " [v2] Coarse consecutive-frame capture (" << ccf_nx << "x" << ccf_ny
+            << ", total shift = (" << cum_x << ", " << cum_y << ") px)" << std::endl;
+
+    (void)plan.releaseAll();
+    (void)mem.releaseAll();
+    return true;
+}
+
+bool runAlignPatchV2Core(
+    float2 *d_Fframes,
+    int n_frames, int pnx, int pny, RFLOAT scaled_B,
+    std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts,
+    std::vector<double> *confidences,
+    int max_iter, RFLOAT ccf_downsample,
+    int device_id, std::ostream &logfile,
+    bool is_global, bool *out_hit_boundary,
+    void *arena, size_t arena_bytes)
+{
+    if (n_frames == 0) return true;
+    if (pny % 2 == 1 || pnx % 2 == 1) REPORT_ERROR("Patch size must be even");
+
+    const MotionEngineV2::CcfGeometry geo =
+        MotionEngineV2::isotropicCcfGeometry(pnx, pny, (double)scaled_B, (double)ccf_downsample);
+    const int ccf_nx = geo.ccf_nx, ccf_ny = geo.ccf_ny, search_range = geo.search_range;
+    const int ccf_nfx = ccf_nx / 2 + 1, ccf_nfy = ccf_ny, ccf_nfy_half = ccf_ny / 2;
+    const int nfx = pnx / 2 + 1, nfy = pny, nfy_half = pny / 2;
+
+    const size_t sz_fref   = (size_t)ccf_nfy * ccf_nfx * sizeof(float2);
+    const size_t sz_weight = (size_t)ccf_nfy * ccf_nfx * sizeof(float);
+    const size_t sz_fccs   = (size_t)n_frames * ccf_nfy * ccf_nfx * sizeof(float2);
+    const size_t sz_iccs   = (size_t)n_frames * ccf_ny * ccf_nx * sizeof(float);
+    const size_t sz_shifts = (size_t)n_frames * sizeof(float);
+
+    CudaFailureState fs;
+    mc_cuda::ScopedDeviceMemory<10> mem(&fs);
+    mc_cuda::ScopedCufftPlan plan(&fs);
+
+    HANDLE_ERROR(cudaSetDevice(device_id));
+
+    float2 *d_Fref = nullptr, *d_Fccs = nullptr;
+    float *d_weight = nullptr, *d_Iccs = nullptr;
+    float *d_cur_x = nullptr, *d_cur_y = nullptr, *d_snr = nullptr;
+    float *d_sx = nullptr, *d_sy = nullptr;
+    int *d_hit = nullptr;
+
+    auto align_up = [](size_t v) { return (v + 511) / 512 * 512; };
+    char *arena_base = nullptr;
+    size_t arena_usable = 0, arena_need = 0;
+    if (arena) {
+        arena_base = (char*)align_up((size_t)arena);
+        const size_t lost = (size_t)(arena_base - (char*)arena);
+        arena_usable = arena_bytes > lost ? arena_bytes - lost : 0;
+        arena_need = align_up(sz_fref) + align_up(sz_weight) + align_up(sz_fccs) +
+                     align_up(sz_iccs) + 5 * align_up(sz_shifts) + align_up(sizeof(int));
+    }
+    const bool use_arena = (arena && arena_need <= arena_usable);
+    if (use_arena) {
+        char *cur = arena_base;
+        auto carve = [&](size_t b) { char *p = cur; cur += align_up(b); return p; };
+        d_Fref   = (float2*)carve(sz_fref);
+        d_weight = (float*)carve(sz_weight);
+        d_Fccs   = (float2*)carve(sz_fccs);
+        d_Iccs   = (float*)carve(sz_iccs);
+        d_cur_x  = (float*)carve(sz_shifts);
+        d_cur_y  = (float*)carve(sz_shifts);
+        d_snr    = (float*)carve(sz_shifts);
+        d_sx     = (float*)carve(sz_shifts);
+        d_sy     = (float*)carve(sz_shifts);
+        d_hit    = (int*)carve(sizeof(int));
+    } else {
+        HANDLE_ERROR(cudaMalloc(&d_Fref, sz_fref)); mem.add(d_Fref);
+        HANDLE_ERROR(cudaMalloc(&d_weight, sz_weight)); mem.add(d_weight);
+        HANDLE_ERROR(cudaMalloc(&d_Fccs, sz_fccs)); mem.add(d_Fccs);
+        HANDLE_ERROR(cudaMalloc(&d_Iccs, sz_iccs)); mem.add(d_Iccs);
+        HANDLE_ERROR(cudaMalloc(&d_cur_x, sz_shifts)); mem.add(d_cur_x);
+        HANDLE_ERROR(cudaMalloc(&d_cur_y, sz_shifts)); mem.add(d_cur_y);
+        HANDLE_ERROR(cudaMalloc(&d_snr, sz_shifts)); mem.add(d_snr);
+        HANDLE_ERROR(cudaMalloc(&d_sx, sz_shifts)); mem.add(d_sx);
+        HANDLE_ERROR(cudaMalloc(&d_sy, sz_shifts)); mem.add(d_sy);
+        HANDLE_ERROR(cudaMalloc(&d_hit, sizeof(int))); mem.add(d_hit);
+    }
+
+    cufftHandle plan_c2r = 0;
+    int n[2] = {ccf_ny, ccf_nx};
+    CUFFT_CHECK(cufftCreate(&plan_c2r));
+    plan.take(plan_c2r);
+    if (use_arena) CUFFT_CHECK(cufftSetAutoAllocation(plan_c2r, 0));
+    size_t work_bytes = 0;
+    CUFFT_CHECK(cufftMakePlanMany(plan_c2r, 2, n, NULL, 1, ccf_nfy * ccf_nfx,
+                                  NULL, 1, ccf_ny * ccf_nx, CUFFT_C2R, n_frames, &work_bytes));
+    if (use_arena) {
+        size_t actual_work = 0;
+        CUFFT_CHECK(cufftGetSize(plan_c2r, &actual_work));
+        void *v2_cufft_buf = nullptr;
+        if (actual_work <= arena_usable - arena_need) {
+            v2_cufft_buf = arena_base + arena_need;
+        } else {
+            HANDLE_ERROR(cudaMalloc(&v2_cufft_buf, actual_work));
+            mem.add(v2_cufft_buf);
+        }
+        CUFFT_CHECK(cufftSetWorkArea(plan_c2r, v2_cufft_buf));
+    }
+
+    dim3 block2(16, 16);
+    dim3 gridW((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
+    computeWeightsV2Kernel<<<gridW, block2>>>(d_weight, ccf_nfx, ccf_nfy, ccf_nfy_half,
+        (float)pnx, (float)pny, (float)scaled_B);
+    HANDLE_ERROR(cudaGetLastError());
+
+    dim3 gridRef((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
+    dim3 gridCCF((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16, n_frames);
+    dim3 gridShift((nfx + 15) / 16, (nfy + 15) / 16, n_frames - 1);
+
+    std::vector<float> h_cur_x(n_frames, 0.0f), h_cur_y(n_frames, 0.0f);
+    std::vector<float> h_snr(n_frames, 0.0f);
+    std::vector<float> h_sx(n_frames, 0.0f), h_sy(n_frames, 0.0f);
+    int h_hit = 0;
+    bool converged = false;
+
+    for (int iter = 1; iter <= max_iter; ++iter) {
+        HANDLE_ERROR(cudaMemset(d_hit, 0, sizeof(int)));
+        computeReferenceKernel<<<gridRef, block2>>>(d_Fframes, d_Fref, ccf_nfx, ccf_nfy, ccf_nfy_half, nfx, nfy, n_frames);
+        HANDLE_ERROR(cudaGetLastError());
+        computeCCFKernel<<<gridCCF, block2>>>(d_Fframes, d_Fref, d_weight, d_Fccs, ccf_nfx, ccf_nfy, ccf_nfy_half, nfx, nfy, n_frames);
+        HANDLE_ERROR(cudaGetLastError());
+        HANDLE_ERROR(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_frames));
+        CUFFT_CHECK(cufftExecC2R(plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs));
+        findPeakAndInterpolateV2Kernel<<<n_frames, 256>>>(d_Iccs, d_cur_x, d_cur_y, d_snr, d_hit,
+            ccf_nx, ccf_ny, search_range, (float)geo.ccf_scale_x, (float)geo.ccf_scale_y, n_frames);
+        HANDLE_ERROR(cudaGetLastError());
+
+        HANDLE_ERROR(cudaMemcpy(h_cur_x.data(), d_cur_x, sz_shifts, cudaMemcpyDeviceToHost));
+        HANDLE_ERROR(cudaMemcpy(h_cur_y.data(), d_cur_y, sz_shifts, cudaMemcpyDeviceToHost));
+        HANDLE_ERROR(cudaMemcpy(h_snr.data(), d_snr, sz_shifts, cudaMemcpyDeviceToHost));
+        HANDLE_ERROR(cudaMemcpy(&h_hit, d_hit, sizeof(int), cudaMemcpyDeviceToHost));
+        if (h_hit && out_hit_boundary) *out_hit_boundary = true;
+
+        const RFLOAT rmsd = updatePatchShifts(h_cur_x.data(), h_cur_y.data(),
+            h_sx.data(), h_sy.data(), xshifts, yshifts, n_frames, pnx, pny);
+
+        if (n_frames > 1) {
+            HANDLE_ERROR(cudaMemcpy(d_sx, h_sx.data(), sz_shifts, cudaMemcpyHostToDevice));
+            HANDLE_ERROR(cudaMemcpy(d_sy, h_sy.data(), sz_shifts, cudaMemcpyHostToDevice));
+            fourierShiftKernel<<<gridShift, block2>>>(d_Fframes, d_sx, d_sy, nfx, nfy, nfy_half, n_frames);
+            HANDLE_ERROR(cudaGetLastError());
+        }
+
+        logfile << " Iteration " << iter << ": RMSD = " << rmsd << " px" << std::endl;
+        if (rmsd < PATCH_TOLERANCE) {
+            converged = true;
+            break;
+        }
+    }
+
+    if (confidences) {
+        confidences->resize(n_frames);
+        for (int i = 0; i < n_frames; ++i) {
+            (*confidences)[i] = MotionEngineV2::peakSnrToConfidence((double)h_snr[i]);
+        }
+    }
+
+    (void)plan.releaseAll();
+    (void)mem.releaseAll();
+    return converged;
+}
+
+} // namespace
+
+bool cudaAlignPatchDeviceV2(
+    cufftComplex *d_Fframes,
+    const int n_frames,
+    const int pnx, const int pny,
+    const RFLOAT scaled_B,
+    std::vector<RFLOAT> &xshifts,
+    std::vector<RFLOAT> &yshifts,
+    std::vector<double> *confidences,
+    const int max_iter,
+    const RFLOAT ccf_downsample,
+    const int device_id,
+    std::ostream &logfile,
+    bool is_global,
+    void *arena,
+    size_t arena_bytes)
+{
+    bool hit_boundary = false;
+    bool converged = runAlignPatchV2Core((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
+        xshifts, yshifts, confidences, max_iter, ccf_downsample, device_id, logfile,
+        is_global, &hit_boundary, arena, arena_bytes);
+
+    if (is_global && (!converged || hit_boundary) && n_frames >= 2) {
+        logfile << " [v2] Global alignment " << (hit_boundary ? "saturated search_range" : "did not converge")
+                << "; running coarse consecutive-frame capture + refinement." << std::endl;
+        runConsecutiveLargeDriftV2Device((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
+            xshifts, yshifts, device_id, logfile);
+        bool hit2 = false;
+        const int refine_iters = std::max(max_iter, 8);
+        converged = runAlignPatchV2Core((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
+            xshifts, yshifts, confidences, refine_iters, ccf_downsample, device_id, logfile,
+            is_global, &hit2, arena, arena_bytes);
+    }
+
+    const char *stage_name = is_global ? "Global Alignment" : "Patch Alignment";
+    logfile << " [CUDA " << stage_name << " v2] completed; converged="
+            << (converged ? "yes" : "no") << std::endl;
+    return converged;
+}
+
+bool cudaAlignPatchV2(
+    std::vector<MultidimArray<fComplex> > &Fframes,
+    const int pnx, const int pny,
+    const RFLOAT scaled_B,
+    std::vector<RFLOAT> &xshifts,
+    std::vector<RFLOAT> &yshifts,
+    std::vector<double> *confidences,
+    const int max_iter,
+    const RFLOAT ccf_downsample,
+    const int device_id,
+    std::ostream &logfile,
+    bool is_global)
+{
+    const int n_frames = (int)xshifts.size();
+    if (n_frames == 0) return true;
+    const int nfx = XSIZE(Fframes[0]), nfy = YSIZE(Fframes[0]);
+    const size_t sz_fframes = (size_t)n_frames * nfy * nfx * sizeof(float2);
+
+    mc_cuda::ScopedDeviceMemory<1> mem;
+    float2 *d_Fframes = nullptr;
+    HANDLE_ERROR(cudaSetDevice(device_id));
+    HANDLE_ERROR(cudaMalloc(&d_Fframes, sz_fframes));
+    mem.add(d_Fframes);
+
+    for (int i = 0; i < n_frames; ++i) {
+        HANDLE_ERROR(cudaMemcpy(d_Fframes + (size_t)i * nfy * nfx, Fframes[i].data,
+            (size_t)nfy * nfx * sizeof(float2), cudaMemcpyHostToDevice));
+    }
+
+    bool converged = cudaAlignPatchDeviceV2((cufftComplex*)d_Fframes, n_frames, pnx, pny, scaled_B,
+        xshifts, yshifts, confidences, max_iter, ccf_downsample, device_id, logfile, is_global);
+
+    if (is_global) {
+        for (int i = 0; i < n_frames; ++i) {
+            HANDLE_ERROR(cudaMemcpy(Fframes[i].data, d_Fframes + (size_t)i * nfy * nfx,
+                (size_t)nfy * nfx * sizeof(float2), cudaMemcpyDeviceToHost));
+        }
+    }
+
+    HANDLE_ERROR(mem.releaseAll());
     return converged;
 }
 

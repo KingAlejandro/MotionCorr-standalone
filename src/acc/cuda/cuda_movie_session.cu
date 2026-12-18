@@ -2622,6 +2622,43 @@ bool CudaMovieSession::reconstructUnweighted(
     return cudaRealSpaceInterpolationDevice(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state);
 }
 
+bool CudaMovieSession::reconstructDoseWeightedV2(
+    Image<float> &Isum,
+    const std::vector<RFLOAT> &doses,
+    const RFLOAT apix,
+    const ThirdOrderPolynomialModel *model,
+    bool use_blur_weighting,
+    const std::vector<double> *vel_x,
+    const std::vector<double> *vel_y,
+    bool blur_signed,
+    bool consume_real_frames
+) {
+    if (failure_state.isPoisoned() || !is_initialized || !has_plan_c2r || !d_fft_work ||
+        !d_inverse_tile) return false;
+    DoseWeightScratch scratch_v2;
+    scratch_v2.fourier = d_inverse_tile;
+    if (consume_real_frames && d_Iframes &&
+        mc_cuda::doseScratchLayout(nx, ny, n_frames).total_bytes <= (size_t)n_frames * nx * ny * sizeof(float)) {
+        scratch_v2.block = reinterpret_cast<char*>(d_Iframes);
+        real_frames_invalid_reason = "dose weighting v2 consumed it as scratch";
+        logfile << "Dose-weighting v2 scratch borrowed from the consumed real-space movie" << std::endl;
+    }
+    return cudaDoseWeightAndInterpolateDeviceV2(d_Fframes, Isum, nx, ny, n_frames, doses, apix, model,
+                                                device_id, logfile, use_blur_weighting, vel_x, vel_y,
+                                                blur_signed, &failure_state, plan_c2r, &scratch_v2);
+}
+
+bool CudaMovieSession::reconstructUnweightedV2(
+    Image<float> &Isum,
+    Image<float> *Isum_even,
+    Image<float> *Isum_odd,
+    const ThirdOrderPolynomialModel *model
+) {
+    if (failure_state.isPoisoned() || !is_initialized) return false;
+    if (refuseInvalidRealFrames("the unweighted v2 reconstruction")) return false;
+    return cudaRealSpaceInterpolationDeviceV2(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state);
+}
+
 bool CudaMovieSession::downloadFourierFrames(std::vector<MultidimArray<fComplex> > &Fframes) {
     if (failure_state.isPoisoned() || !is_initialized || !d_Fframes) return false;
     HANDLE_ERROR(cudaSetDevice(device_id));

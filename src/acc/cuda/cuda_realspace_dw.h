@@ -128,6 +128,67 @@ bool cudaRealSpaceInterpolationDevice(
     CudaFailureState *failure = nullptr // receives every consumed CUDA/cuFFT status, cleanup included
 );
 
+// ============================================================================
+// MotionCorr v2 CUDA reconstruction entry points (isolated from v1 above).
+// - Per-axis border clamping in double source-cell coordinates.
+// - Optional blur-aware anisotropic frame weighting (Grant-Grigorieff * sinc).
+// ============================================================================
+bool cudaDoseWeightAndInterpolateDeviceV2(
+    const cufftComplex *d_Fframes,
+    Image<float> &Isum,
+    const int nx, const int ny, const int n_frames,
+    const std::vector<RFLOAT> &doses,
+    const RFLOAT apix,
+    const ThirdOrderPolynomialModel *model,
+    const int device_id,
+    std::ostream &logfile,
+    bool use_blur_weighting,
+    const std::vector<double> *vel_x,
+    const std::vector<double> *vel_y,
+    bool blur_signed,
+    CudaFailureState *failure = nullptr,
+    cufftHandle borrowed_c2r = 0,
+    const DoseWeightScratch *scratch = nullptr
+);
+
+bool cudaDoseWeightAndInterpolateV2(
+    const std::vector<MultidimArray<fComplex> > &Fframes,
+    Image<float> &Isum,
+    const std::vector<RFLOAT> &doses,
+    const RFLOAT apix,
+    const ThirdOrderPolynomialModel *model,
+    const int device_id,
+    std::ostream &logfile,
+    bool use_blur_weighting,
+    const std::vector<double> *vel_x,
+    const std::vector<double> *vel_y,
+    bool blur_signed,
+    CudaFailureState *failure = nullptr
+);
+
+bool cudaRealSpaceInterpolationDeviceV2(
+    const float *d_Iframes,
+    Image<float> &Isum,
+    Image<float> *Isum_even,
+    Image<float> *Isum_odd,
+    const int nx, const int ny, const int n_frames,
+    const ThirdOrderPolynomialModel *model,
+    const int device_id,
+    std::ostream &logfile,
+    CudaFailureState *failure = nullptr
+);
+
+bool cudaRealSpaceInterpolationV2(
+    Image<float> &Isum,
+    Image<float> *Isum_even,
+    Image<float> *Isum_odd,
+    const std::vector<Image<float> > &Iframes,
+    const ThirdOrderPolynomialModel *model,
+    const int device_id,
+    std::ostream &logfile,
+    CudaFailureState *failure = nullptr
+);
+
 #endif // _CUDA_ENABLED
 
 #endif // CUDA_REALSPACE_DW_H_

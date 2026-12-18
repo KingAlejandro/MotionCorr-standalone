@@ -326,6 +326,26 @@ public:
         const ThirdOrderPolynomialModel *model
     );
 
+    // MotionCorr v2 resident reconstructions (per-axis border clamping + optional blur weighting).
+    bool reconstructDoseWeightedV2(
+        Image<float> &Isum,
+        const std::vector<RFLOAT> &doses,
+        const RFLOAT apix,
+        const ThirdOrderPolynomialModel *model,
+        bool use_blur_weighting,
+        const std::vector<double> *vel_x,
+        const std::vector<double> *vel_y,
+        bool blur_signed,
+        bool consume_real_frames = false
+    );
+
+    bool reconstructUnweightedV2(
+        Image<float> &Isum,
+        Image<float> *Isum_even,
+        Image<float> *Isum_odd,
+        const ThirdOrderPolynomialModel *model
+    );
+
     // Download Fourier frames to host (used e.g. when grouping_for_ps > 0 or CPU fallback)
     bool downloadFourierFrames(std::vector<MultidimArray<fComplex> > &Fframes);
 

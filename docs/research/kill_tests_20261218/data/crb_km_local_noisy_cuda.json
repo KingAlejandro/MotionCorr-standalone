@@ -1,0 +1,70 @@
+{
+ "crb_px2": 0.24634257794665376,
+ "mse_px2": 1.5695037913780854,
+ "rmse_px": 1.2527983841696497,
+ "crb_rmse_px": 0.4963291024578891,
+ "eta": 0.1569557074662148,
+ "n_replicates": 8,
+ "var_px2": 1.4638229586905933,
+ "bias2_px2": 0.28865870252381653,
+ "eta_var": 0.16828713915445764,
+ "refit_diagnosis": {
+  "motioncorr": {
+   "mse_px2": 1.5695037913780854
+  },
+  "refit": {
+   "mse_px2": 1.569503582421694
+  },
+  "refit_patch_offset": {
+   "mse_px2": 1.045960292632249
+  }
+ },
+ "case": "km_local_noisy",
+ "geometry": {
+  "nx": 512,
+  "ny": 512,
+  "n_frames": 12,
+  "pixel_size_angstrom": 0.885,
+  "voltage_kv": 300.0,
+  "dose_per_frame": 1.277
+ },
+ "noise_sigma": 57.72045672339616,
+ "crb_template_known_px2": 0.07860940795062715,
+ "crb_per_frame_px2": [
+  0.11649847634601226,
+  0.21330532132636854,
+  0.2730626330426394,
+  0.28778854200129433,
+  0.27536755792312956,
+  0.2556476450567638,
+  0.23848875983537837,
+  0.22376285087672548,
+  0.21330532132637417,
+  0.23481795354423016,
+  0.37772329613427547
+ ],
+ "rigid_shift_crb_px2": 0.052344733839188765,
+ "measured_per_frame_mse_px2": [
+  0.59582706464354,
+  1.1506783191470211,
+  1.7615943529620663,
+  1.870449745030652,
+  2.002510942880163,
+  1.9227690687200063,
+  1.771818594008259,
+  1.4787331974328837,
+  1.431943503862908,
+  1.4707981645471127,
+  1.807418751924328
+ ],
+ "stars": [
+  "/mnt/clathrin/alex-research-20261218/trackB/kmruns/cuda/km_local_noisy/km_local_noisy.star",
+  "/mnt/clathrin/alex-research-20261218/trackB/kmruns/cuda/km_local_noisy_r1/km_local_noisy_r1.star",
+  "/mnt/clathrin/alex-research-20261218/trackB/kmruns/cuda/km_local_noisy_r2/km_local_noisy_r2.star",
+  "/mnt/clathrin/alex-research-20261218/trackB/kmruns/cuda/km_local_noisy_r3/km_local_noisy_r3.star",
+  "/mnt/clathrin/alex-research-20261218/trackB/kmruns/cuda/km_local_noisy_r4/km_local_noisy_r4.star",
+  "/mnt/clathrin/alex-research-20261218/trackB/kmruns/cuda/km_local_noisy_r5/km_local_noisy_r5.star",
+  "/mnt/clathrin/alex-research-20261218/trackB/kmruns/cuda/km_local_noisy_r6/km_local_noisy_r6.star",
+  "/mnt/clathrin/alex-research-20261218/trackB/kmruns/cuda/km_local_noisy_r7/km_local_noisy_r7.star"
+ ]
+}

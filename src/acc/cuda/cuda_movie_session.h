@@ -61,7 +61,14 @@ class CudaMovieSession {
 public:
     CudaMovieSession(const CudaMovieSession&) = delete;
     CudaMovieSession& operator=(const CudaMovieSession&) = delete;
-    CudaMovieSession(int nx, int ny, int n_frames, int device_id, std::ostream &log);
+    // nx/ny are the movie's own (raw) dimensions: the ingest, gain, sum and defect
+    // stages always run at that size. bin_nx/bin_ny (both nonzero) select GPU
+    // early binning: computeGlobalForwardFFT() then Fourier-crops every frame's
+    // spectrum straight into a bin_nx x bin_ny spectrum, and from that call on the
+    // session's geometry (nx, ny, nfx, every later stage) is the binned one.
+    // Zero leaves the session unbinned.
+    CudaMovieSession(int nx, int ny, int n_frames, int device_id, std::ostream &log,
+                     int bin_nx = 0, int bin_ny = 0);
     ~CudaMovieSession();
 
     // Allocate persistent buffers and single-frame cuFFT plans
@@ -242,7 +249,11 @@ public:
     // Preprocessing methods cannot be used again until release()/initialize().
     bool releasePreprocessingBuffers();
 
-    // In-VRAM framewise forward FFT: d_Iframes (R2C) -> d_Fframes with 1/(nx*ny) scaling
+    // In-VRAM framewise forward FFT: d_Iframes (R2C) -> d_Fframes with 1/(nx*ny) scaling.
+    // A binned session crops each frame's spectrum to bin_nx x bin_ny (the same
+    // indices as cropInFourierSpace(), with the unbinned 1/(nx*ny) scaling) and
+    // only then switches nx/ny/nfx to the binned size. On failure the geometry
+    // and the raw real-space movie are untouched.
     bool computeGlobalForwardFFT();
 
     // In-VRAM framewise inverse FFT: d_Fframes (C2R) -> d_Iframes
@@ -348,6 +359,11 @@ public:
     float* getDeviceRealFrames() { return d_Iframes; }
     cufftComplex* getDeviceFourierFrames() { return d_Fframes; }
     float* getDeviceUnalignedSum() { return d_Isum; }
+    bool isBinned() const { return bin_nx > 0; }
+    bool binnedGeometryActive() const { return binned_geometry_active; }
+    // Bytes of d_Fframes as allocated, which a binned session sizes for the binned
+    // spectrum rather than for the raw one.
+    size_t getFourierFramesBytes() const { return fframes_bytes; }
     int getNx() const { return nx; }
     int getNy() const { return ny; }
     int getNfx() const { return nfx; }
@@ -385,6 +401,15 @@ private:
     int device_id;
     int nfx;
     std::ostream &logfile;
+    // GPU early binning (see the constructor). Zero when unbinned.
+    int bin_nx = 0;
+    int bin_ny = 0;
+    int raw_nx = 0;
+    int raw_ny = 0;
+    bool binned_geometry_active = false;
+    // d_Fframes allocation size. Unbinned: n_frames * ny * nfx complex, as ever.
+    size_t fframes_bytes = 0;
+    bool computeGlobalForwardFFTBinned();
 
     float *d_Iframes = nullptr;
     cufftComplex *d_Fframes = nullptr;

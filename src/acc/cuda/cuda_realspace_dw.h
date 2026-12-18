@@ -8,9 +8,41 @@
 #include "src/complex.h"
 #include "src/micrograph_model.h"
 
+#include "src/empirical_dose.h"
+
 #ifdef _CUDA_ENABLED
 #include <cufft.h>
 #include "src/acc/cuda/cuda_failure_state.h"
+
+/**
+ * Opt-in reconstruction variants. A null pointer, or a default-constructed
+ * value, selects the original bilinear warp and Grant & Grigorieff weights.
+ * cubic: Keys (a = -0.5) cubic local warp with double-precision source
+ * coordinates (local polynomial model only; global-only motion has no warp).
+ * empirical: per-frame (lns, dB) corrections from src/empirical_dose.h.
+ */
+struct ReconstructionOptions {
+    bool cubic = false;
+    const empdw::Fit *empirical = nullptr;
+};
+
+/**
+ * Reference-free cross-frame shell statistics (src/empirical_dose.h) from
+ * resident Fourier frames. `stats` must already hold its shell geometry
+ * (empdw::initShellGeometry). R = sum_f F_f is summed in float in frame order,
+ * as on the CPU; each shell is reduced in a fixed order, so the result is
+ * run-to-run deterministic. r_scratch, when non-null, is one caller-owned
+ * complex frame used for R; otherwise one is allocated and freed here.
+ */
+bool cudaCrossFrameShellStats(
+    const cufftComplex *d_Fframes,
+    int nx, int ny, int n_frames,
+    empdw::ShellStats &stats,
+    cufftComplex *r_scratch,
+    int device_id,
+    std::ostream &logfile,
+    CudaFailureState *failure = nullptr
+);
 
 /**
  * CUDA implementation of analytical dose weighting, cuFFT inverse transform,
@@ -28,7 +60,8 @@ bool cudaDoseWeightAndInterpolate(
     const ThirdOrderPolynomialModel *model, // nullptr if global motion only
     const int device_id,
     std::ostream &logfile,
-    CudaFailureState *failure = nullptr // receives every consumed CUDA/cuFFT status, cleanup included
+    CudaFailureState *failure = nullptr, // receives every consumed CUDA/cuFFT status, cleanup included
+    const ReconstructionOptions *options = nullptr
 );
 
 /**
@@ -92,7 +125,8 @@ bool cudaDoseWeightAndInterpolateDevice(
     std::ostream &logfile,
     CudaFailureState *failure = nullptr, // receives every consumed status, cleanup included
     cufftHandle borrowed_c2r = 0, // matching session-owned batch-one C2R; never destroyed here
-    const DoseWeightScratch *scratch = nullptr // session mode when non-null; null keeps the original ownership
+    const DoseWeightScratch *scratch = nullptr, // session mode when non-null; null keeps the original ownership
+    const ReconstructionOptions *options = nullptr
 );
 
 /**
@@ -109,7 +143,8 @@ bool cudaRealSpaceInterpolation(
     const ThirdOrderPolynomialModel *model, // nullptr if global motion only
     const int device_id,
     std::ostream &logfile,
-    CudaFailureState *failure = nullptr // receives every consumed CUDA/cuFFT status, cleanup included
+    CudaFailureState *failure = nullptr, // receives every consumed CUDA/cuFFT status, cleanup included
+    const ReconstructionOptions *options = nullptr
 );
 
 /**
@@ -125,7 +160,8 @@ bool cudaRealSpaceInterpolationDevice(
     const ThirdOrderPolynomialModel *model, // nullptr if global motion only
     const int device_id,
     std::ostream &logfile,
-    CudaFailureState *failure = nullptr // receives every consumed CUDA/cuFFT status, cleanup included
+    CudaFailureState *failure = nullptr, // receives every consumed CUDA/cuFFT status, cleanup included
+    const ReconstructionOptions *options = nullptr
 );
 
 #endif // _CUDA_ENABLED

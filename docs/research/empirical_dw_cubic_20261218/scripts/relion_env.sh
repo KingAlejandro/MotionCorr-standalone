@@ -1,0 +1,3 @@
+# Source before any RELION container call: the default wrapper binds only
+# /home/alex/relion-container-tests, so the wave2B scratch must be added.
+export RELION_CONTAINER_RUN_ARGS="--cleanenv --nv --bind /home/alex/relion-container-tests:/home/alex/relion-container-tests --bind /mnt/clathrin/alex-research-20261218/wave2B:/mnt/clathrin/alex-research-20261218/wave2B --env TORCH_HOME=/home/alex/relion-container-tests/cache/torch --env XDG_CACHE_HOME=/home/alex/relion-container-tests/cache/xdg --env MPLCONFIGDIR=/home/alex/relion-container-tests/cache/matplotlib --env HOME=/home/alex/relion-container-tests/cache/home --env TMPDIR=/home/alex/relion-container-tests/tmp/alex/manual"

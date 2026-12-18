@@ -275,6 +275,13 @@ if(BUILD_TESTING)
     # Device-free controls for the exact predicate used by the CUDA border test.
     add_executable(realspace_border_validation tests/test_realspace_border_validation.cpp)
     add_test(NAME RealspaceBorderValidation COMMAND realspace_border_validation)
+    # --local_interp cubic and --empirical_dw (device-free).
+    add_executable(local_interp_cubic tests/test_local_interp_cubic.cpp)
+    target_link_libraries(local_interp_cubic PRIVATE motioncorr_core)
+    add_test(NAME LocalInterpCubic COMMAND local_interp_cubic)
+    add_executable(empirical_dose tests/test_empirical_dose.cpp)
+    target_link_libraries(empirical_dose PRIVATE motioncorr_core)
+    add_test(NAME EmpiricalDose COMMAND empirical_dose)
     set_tests_properties(RealspaceBorderValidation PROPERTIES LABELS "host" TIMEOUT 30)
     # #226 D2: retry lifetime arithmetic, checked without CUDA or a GPU.
     add_executable(patch_retry_admission tests/test_patch_retry_admission.cpp)
@@ -935,6 +942,11 @@ if(BUILD_TESTING AND CUDA)
         target_link_libraries(cuda_realspace_border_branch PRIVATE motioncorr_core)
         add_test(NAME CudaRealspaceBorderBranch COMMAND cuda_realspace_border_branch)
         set_tests_properties(CudaRealspaceBorderBranch PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
+        # --local_interp cubic and --empirical_dw: CPU/CUDA parity and determinism.
+        add_executable(cuda_empirical_cubic tests/cuda_empirical_cubic.cpp)
+        target_link_libraries(cuda_empirical_cubic PRIVATE motioncorr_core)
+        add_test(NAME CudaEmpiricalCubic COMMAND cuda_empirical_cubic)
+        set_tests_properties(CudaEmpiricalCubic PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
         # Mutants restore the float floor in one axis; the other axis and the
         # control cases must still match.
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw x_float
@@ -1209,13 +1221,13 @@ if(BUILD_TESTING AND CUDA)
         set(_runner "${CMAKE_CURRENT_SOURCE_DIR}/src/motioncorr_runner.cpp")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_runner}")
         file(READ "${_runner}" _runner_source)
-        set(_from "poly_model, !pre_dw_sum_needed);")
+        set(_from "poly_model, !pre_dw_sum_needed, &dw_opts);")
         string(FIND "${_runner_source}" "${_from}" _first)
         string(FIND "${_runner_source}" "${_from}" _last REVERSE)
         if(_first EQUAL -1 OR NOT _first EQUAL _last)
             message(FATAL_ERROR "dw alias mutant: target line missing or not unique in motioncorr_runner.cpp")
         endif()
-        string(REPLACE "${_from}" "poly_model, true);" _runner_source "${_runner_source}")
+        string(REPLACE "${_from}" "poly_model, true, &dw_opts);" _runner_source "${_runner_source}")
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/mutants/motioncorr_runner_dw_alias.cpp" "${_runner_source}")
         # The mutant object defines every symbol of the archive's runner object, so
         # the linker never pulls the original from motioncorr_core.

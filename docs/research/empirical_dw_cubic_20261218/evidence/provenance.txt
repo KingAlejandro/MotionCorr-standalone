@@ -1,0 +1,21 @@
+arm=rc2 rc=0 movies=24 wall_s=10.431306904 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=b41bedbe12dcab044f42607e2170b7fc2a289773d788b9a59756149494a5c66a flags=
+arm=baseline rc=0 movies=24 wall_s=10.324761780 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=c0873bc33c6caf74928df8caf297fd7b1cfb9755d193925df64e86ba1976be55 flags=
+arm=cubic rc=0 movies=24 wall_s=11.299338704 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=c0873bc33c6caf74928df8caf297fd7b1cfb9755d193925df64e86ba1976be55 flags=--local_interp cubic
+arm=emp rc=0 movies=24 wall_s=20.588930628 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=c0873bc33c6caf74928df8caf297fd7b1cfb9755d193925df64e86ba1976be55 flags=--empirical_dw
+arm=emp_pool rc=0 movies=24 wall_s=11.771314619 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=c0873bc33c6caf74928df8caf297fd7b1cfb9755d193925df64e86ba1976be55 flags=--empirical_dw_pool /mnt/clathrin/alex-research-20261218/wave2B/exp/runs/emp/MotionCorr/Movies/*_empdw.star
+arm=cubic_emp rc=0 movies=24 wall_s=19.630891349 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=c0873bc33c6caf74928df8caf297fd7b1cfb9755d193925df64e86ba1976be55 flags=--local_interp cubic --empirical_dw
+arm=cubic_emp_pool rc=0 movies=24 wall_s=14.624012941 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=c0873bc33c6caf74928df8caf297fd7b1cfb9755d193925df64e86ba1976be55 flags=--local_interp cubic --empirical_dw_pool /mnt/clathrin/alex-research-20261218/wave2B/exp/runs/emp/MotionCorr/Movies/*_empdw.star
+arm=final_baseline rc=0 movies=24 wall_s=14.651134373 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=7185f8acd32202fbc53b6e4d10e87de75e7870a583657894df7714f3d00deeb6 flags=
+arm=final_emp rc=0 movies=24 wall_s=14.856169076 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=7185f8acd32202fbc53b6e4d10e87de75e7870a583657894df7714f3d00deeb6 flags=--empirical_dw
+arm=final_cubic_emp rc=0 movies=24 wall_s=14.033582147 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=7185f8acd32202fbc53b6e4d10e87de75e7870a583657894df7714f3d00deeb6 flags=--local_interp cubic --empirical_dw
+arm=final_emp_pool rc=0 movies=24 wall_s=11.948001604 gpu_uuid=GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d binary_sha256=7185f8acd32202fbc53b6e4d10e87de75e7870a583657894df7714f3d00deeb6 flags=--empirical_dw_pool /mnt/clathrin/alex-research-20261218/wave2B/exp/runs/final_emp/MotionCorr/Movies/*_empdw.star
+{
+ "baseline": {
+  "all24": 4452,
+  "held22": 4095,
+  "jk_00022": 3932,
+NVIDIA A100 80GB PCIe, 570.86.10
+Build cuda_12.8.r12.8/compiler.35404655_0
+g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
+7185f8acd32202fbc53b6e4d10e87de75e7870a583657894df7714f3d00deeb6  build-final/motioncorr
+c0873bc33c6caf74928df8caf297fd7b1cfb9755d193925df64e86ba1976be55  build/motioncorr

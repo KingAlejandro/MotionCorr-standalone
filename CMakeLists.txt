@@ -275,6 +275,13 @@ if(BUILD_TESTING)
     # Device-free controls for the exact predicate used by the CUDA border test.
     add_executable(realspace_border_validation tests/test_realspace_border_validation.cpp)
     add_test(NAME RealspaceBorderValidation COMMAND realspace_border_validation)
+    # --local_interp cubic and --empirical_dw (device-free).
+    add_executable(local_interp_cubic tests/test_local_interp_cubic.cpp)
+    target_link_libraries(local_interp_cubic PRIVATE motioncorr_core)
+    add_test(NAME LocalInterpCubic COMMAND local_interp_cubic)
+    add_executable(empirical_dose tests/test_empirical_dose.cpp)
+    target_link_libraries(empirical_dose PRIVATE motioncorr_core)
+    add_test(NAME EmpiricalDose COMMAND empirical_dose)
     set_tests_properties(RealspaceBorderValidation PROPERTIES LABELS "host" TIMEOUT 30)
     # #226 D2: retry lifetime arithmetic, checked without CUDA or a GPU.
     add_executable(patch_retry_admission tests/test_patch_retry_admission.cpp)
@@ -935,6 +942,11 @@ if(BUILD_TESTING AND CUDA)
         target_link_libraries(cuda_realspace_border_branch PRIVATE motioncorr_core)
         add_test(NAME CudaRealspaceBorderBranch COMMAND cuda_realspace_border_branch)
         set_tests_properties(CudaRealspaceBorderBranch PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
+        # --local_interp cubic and --empirical_dw: CPU/CUDA parity and determinism.
+        add_executable(cuda_empirical_cubic tests/cuda_empirical_cubic.cpp)
+        target_link_libraries(cuda_empirical_cubic PRIVATE motioncorr_core)
+        add_test(NAME CudaEmpiricalCubic COMMAND cuda_empirical_cubic)
+        set_tests_properties(CudaEmpiricalCubic PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
         # Mutants restore the float floor in one axis; the other axis and the
         # control cases must still match.
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw x_float

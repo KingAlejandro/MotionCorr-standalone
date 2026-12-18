@@ -40,6 +40,7 @@
 static std::atomic<unsigned long long> s_global_gain_generation{1};
 
 #include "src/motioncorr_runner.h"
+#include "src/local_interp.h"
 #include "src/ccf_peak.h"
 #include "src/cpu_dose_symmetry_mode.h"
 #include "src/native_movie_staging.h"
@@ -191,6 +192,20 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	voltage = textToFloat(parser.getOption("--voltage","Voltage (in kV) for dose-weighting", "-1"));
 	dose_per_frame = textToFloat(parser.getOption("--dose_per_frame", "Electron dose (in electrons/A2/frame) for dose-weighting", "1"));
 	pre_exposure = textToFloat(parser.getOption("--preexposure", "Pre-exposure (in electrons/A2) for dose-weighting", "0"));
+	empirical_dw = parser.checkOption("--empirical_dw", "(EXPERIMENTAL) Fit per-frame dose weights (relative scale and B-factor on top of Grant & Grigorieff) from reference-free cross-frame power; requires --dose_weighting");
+	fn_empirical_dw_pool = parser.getOption("--empirical_dw_pool", "(EXPERIMENTAL) Glob of *_empdw.star files from a first --empirical_dw pass; their statistics are pooled and one fit is applied to every movie", "");
+	empirical_dw_lowres = textToFloat(parser.getOption("--empirical_dw_lowres", "(EXPERIMENTAL) Ignore cross-frame power at resolutions coarser than this (A) when fitting", "30"));
+	{
+		const std::string interp = parser.getOption("--local_interp", "Real-space interpolation for local motion: bilinear (default) or cubic (Keys a=-0.5)", "bilinear");
+		if (interp == "bilinear") local_interp_cubic = false;
+		else if (interp == "cubic") local_interp_cubic = true;
+		else REPORT_ERROR("--local_interp must be bilinear or cubic. Got: " + interp);
+	}
+	if (!fn_empirical_dw_pool.empty()) empirical_dw = true;
+	if (empirical_dw && !do_dose_weighting)
+		REPORT_ERROR("--empirical_dw requires --dose_weighting");
+	if (empirical_dw && empirical_dw_lowres <= 0)
+		REPORT_ERROR("--empirical_dw_lowres must be positive");
 
 	parser.addSection("Own motion correction options");
 	do_own = parser.checkOption("--use_own", "Use our own implementation of motion correction");
@@ -319,11 +334,15 @@ void MotioncorrRunner::initialise()
 			// If patch_x == patch_y == 1, the user actually wants global alignment alone, so do not warn.
 			std::cerr << "The number of patches is too small (<= 2). Patch based alignment will be skipped." << std::endl;
 		}
+		if (empirical_dw && !fn_empirical_dw_pool.empty())
+			loadPooledEmpiricalFit();
 	}
 	else
 	{
 		REPORT_ERROR(" ERROR: You have to specify which programme to use through either --use_motioncor2 or --use_own");
 	}
+	if (!do_own && (empirical_dw || local_interp_cubic))
+		REPORT_ERROR("--empirical_dw and --local_interp cubic are available only with --use_own");
 
 	if (!fn_in.isStarFile() && angpix < 0)
 	{
@@ -2279,6 +2298,8 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		logfile << "If you want to ignore remaining frame(s) instead, use --last_frame_sum to discard last frame(s)." << std::endl;
 	}
 	logfile << "interpolate_shifts = " << interpolate_shifts << std::endl;
+	if (local_interp_cubic) logfile << "local_interp = cubic" << std::endl;
+	if (empirical_dw) logfile << "empirical_dw = 1" << (have_pooled_empirical_fit ? " (pooled)" : "") << std::endl;
 	logfile << std::endl;
 
 	// Read gain reference
@@ -4225,7 +4246,9 @@ skip_fitting:
 			Image<float> *p_odd = even_odd_split ? &Iref_odd : nullptr;
 			RCTIC(TIMING_REAL_SPACE_INTERPOLATION);
 			logfile << "Summing frames before dose weighting (CUDA in-VRAM)..." << std::endl;
-			cuda_unweighted_done = movie_session->reconstructUnweighted(Iref, p_even, p_odd, poly_model);
+			ReconstructionOptions sum_opts;
+			sum_opts.cubic = local_interp_cubic;
+			cuda_unweighted_done = movie_session->reconstructUnweighted(Iref, p_even, p_odd, poly_model, &sum_opts);
 			RCTOC(TIMING_REAL_SPACE_INTERPOLATION);
 			if (!cuda_unweighted_done)
 				refuse_fallback_if_fatal(movie_session->getFailureState(), "resident unweighted reconstruction");
@@ -4239,7 +4262,9 @@ skip_fitting:
 			RCTIC(TIMING_REAL_SPACE_INTERPOLATION);
 			logfile << "Summing frames before dose weighting (CUDA)..." << std::endl;
 			CudaFailureState reconstruction_failure;
-			cuda_unweighted_done = cudaRealSpaceInterpolation(Iref, p_even, p_odd, Iframes, poly_model, gpu_id, logfile, &reconstruction_failure);
+			ReconstructionOptions sum_opts;
+			sum_opts.cubic = local_interp_cubic;
+			cuda_unweighted_done = cudaRealSpaceInterpolation(Iref, p_even, p_odd, Iframes, poly_model, gpu_id, logfile, &reconstruction_failure, &sum_opts);
 			RCTOC(TIMING_REAL_SPACE_INTERPOLATION);
 			if (!cuda_unweighted_done)
 				refuse_fallback_if_fatal(reconstruction_failure, "unweighted reconstruction");
@@ -4335,6 +4360,61 @@ skip_fitting:
 			}
 		}
 
+		// Identity (pure GG) unless --empirical_dw produces a successful fit.
+		empdw::Fit emp_fit = empdw::identityFit(n_frames);
+		const std::vector<double> dose_vec(doses.begin(), doses.end());
+		if (empirical_dw) {
+			MC_STAGE("empirical dose statistics");
+			empdw::ShellStats emp_stats;
+			empdw::initShellGeometry(emp_stats, nx, ny, n_frames, angpix * prescaling);
+			bool stats_done = false;
+#ifdef _CUDA_ENABLED
+			if (movie_session) {
+				stats_done = movie_session->crossFrameShellStats(emp_stats);
+				if (!stats_done) {
+					refuse_fallback_if_fatal(movie_session->getFailureState(), "empirical dose statistics");
+					if (!movie_session->downloadFourierFrames(Fframes))
+						REPORT_ERROR("Failed to download aligned Fourier frames for empirical dose statistics");
+				}
+			}
+#endif
+			if (!stats_done) empdw::accumulateCrossPower(Fframes, emp_stats, n_threads);
+			if (have_pooled_empirical_fit) {
+				bool same = pooled_empirical_doses.size() == dose_vec.size();
+				for (size_t i = 0; same && i < dose_vec.size(); i++)
+					same = std::abs(dose_vec[i] - pooled_empirical_doses[i]) <= 1e-6 * std::max(1.0, std::abs(dose_vec[i]));
+				if (!same)
+					REPORT_ERROR("--empirical_dw_pool: this movie's dose series differs from the pooled statistics");
+				emp_fit = pooled_empirical_fit;
+			} else {
+				empdw::FitOptions emp_opt;
+				emp_opt.lowres_A = empirical_dw_lowres;
+				emp_fit = empdw::fitShellStats(emp_stats, dose_vec, emp_opt);
+			}
+			const FileName fn_emp = fn_avg.withoutExtension() + "_empdw.star";
+			empdw::writeStar(fn_emp, emp_stats, dose_vec, emp_fit, have_pooled_empirical_fit);
+			logfile << "Empirical dose weighting (" << (have_pooled_empirical_fit ? "pooled" : "per-movie")
+			        << " fit over " << emp_fit.n_movies << " movie(s), " << emp_fit.n_shells_used << " shells): "
+			        << (emp_fit.ok ? "applied" : "FAILED, using Grant-Grigorieff weights") << " (" << emp_fit.message << ")" << std::endl;
+			logfile << "  tau(lns) = " << emp_fit.tau_log_scale << ", tau(dB) = " << emp_fit.tau_delta_B
+			        << " A^2, chi2 GG = " << emp_fit.chi2_gg << ", chi2 fit = " << emp_fit.chi2_fit
+			        << ", dof = " << emp_fit.dof << "; written to " << fn_emp << std::endl;
+			const std::vector<double> w4 = empdw::normalisedWeights(dose_vec, emp_fit, 0.25);
+			const std::vector<double> g4 = empdw::normalisedWeights(dose_vec, empdw::identityFit(n_frames), 0.25);
+			logfile << "  frame  lns(+-se)  dB/A^2(+-se)  weight@4A  GG@4A" << std::endl;
+			for (int iframe = 0; iframe < n_frames; iframe++)
+				logfile << "  " << std::setw(5) << iframe + 1 << "  " << std::setprecision(4)
+				        << emp_fit.log_scale[iframe] << "(" << emp_fit.se_log_scale[iframe] << ")  "
+				        << emp_fit.delta_B[iframe] << "(" << emp_fit.se_delta_B[iframe] << ")  "
+				        << w4[iframe] << "  " << g4[iframe] << std::endl;
+			logfile << std::setprecision(6);
+		}
+#ifdef _CUDA_ENABLED
+		ReconstructionOptions dw_opts;
+		dw_opts.cubic = local_interp_cubic;
+		dw_opts.empirical = emp_fit.ok ? &emp_fit : nullptr;
+#endif
+
 		// CUDA reconstructDoseWeighted overwrites every pixel on D2H copy, and
 		// the CPU/fallback block below always zeroes Iref() before accumulating.
 		FrameBufferPool::instance().acquire(Iref(), ny, nx);
@@ -4349,7 +4429,7 @@ skip_fitting:
 			logfile << "Dose weighting and summing frames (CUDA in-VRAM)..." << std::endl;
 			// Nothing reads the real-space frames after dose weighting unless the
 			// pre-dose-weighting sum is needed, so DW may use them as scratch.
-			cuda_dw_done = movie_session->reconstructDoseWeighted(Iref, doses, angpix * prescaling, poly_model, !pre_dw_sum_needed);
+			cuda_dw_done = movie_session->reconstructDoseWeighted(Iref, doses, angpix * prescaling, poly_model, !pre_dw_sum_needed, &dw_opts);
 			if (!cuda_dw_done)
 				refuse_fallback_if_fatal(movie_session->getFailureState(), "resident dose-weighted reconstruction");
 		} else if (use_gpu) {
@@ -4359,7 +4439,7 @@ skip_fitting:
 			}
 			logfile << "Dose weighting and summing frames (CUDA)..." << std::endl;
 			CudaFailureState reconstruction_failure;
-			cuda_dw_done = cudaDoseWeightAndInterpolate(Fframes, Iref, doses, angpix * prescaling, poly_model, gpu_id, logfile, &reconstruction_failure);
+			cuda_dw_done = cudaDoseWeightAndInterpolate(Fframes, Iref, doses, angpix * prescaling, poly_model, gpu_id, logfile, &reconstruction_failure, &dw_opts);
 			if (!cuda_dw_done)
 				refuse_fallback_if_fatal(reconstruction_failure, "dose-weighted reconstruction");
 		}
@@ -4378,7 +4458,10 @@ skip_fitting:
 			}
 #endif
 			RCTIC(TIMING_DW_WEIGHT);
-			doseWeighting(Fframes, doses, angpix * prescaling);
+			if (emp_fit.ok)
+				empdw::applyWeights(Fframes, dose_vec, angpix * prescaling, emp_fit, n_threads);
+			else
+				doseWeighting(Fframes, doses, angpix * prescaling);
 			RCTOC(TIMING_DW_WEIGHT);
 
 			// Update real space images
@@ -4434,6 +4517,42 @@ skip_fitting:
 	logfile << "Full movie wall time: " << std::fixed << std::setprecision(3) << movie_wall_sec << " s" << std::endl;
 
 	return true;
+}
+
+void MotioncorrRunner::loadPooledEmpiricalFit() {
+	std::vector<FileName> files;
+	fn_empirical_dw_pool.globFiles(files);
+	if (files.empty())
+		REPORT_ERROR("--empirical_dw_pool matched no files: " + fn_empirical_dw_pool);
+	std::sort(files.begin(), files.end());
+	empdw::ShellStats total;
+	std::vector<double> doses0;
+	for (const FileName &fn : files) {
+		empdw::ShellStats st;
+		std::vector<double> doses;
+		std::string why;
+		if (!empdw::readStar(fn, st, doses, why))
+			REPORT_ERROR("--empirical_dw_pool: " + why);
+		if (doses0.empty()) doses0 = doses;
+		bool same = doses.size() == doses0.size();
+		for (size_t i = 0; same && i < doses.size(); i++)
+			same = std::abs(doses[i] - doses0[i]) <= 1e-6 * std::max(1.0, std::abs(doses0[i]));
+		if (!same)
+			REPORT_ERROR("--empirical_dw_pool: " + fn + " has a different dose series; pool movies with the same exposure only");
+		if (!empdw::addStats(total, st, why))
+			REPORT_ERROR("--empirical_dw_pool: cannot pool " + fn + ": " + why);
+	}
+	empdw::FitOptions opt;
+	opt.lowres_A = empirical_dw_lowres;
+	pooled_empirical_fit = empdw::fitShellStats(total, doses0, opt);
+	if (!pooled_empirical_fit.ok)
+		REPORT_ERROR("--empirical_dw_pool: the pooled fit failed: " + pooled_empirical_fit.message);
+	pooled_empirical_doses = doses0;
+	have_pooled_empirical_fit = true;
+	if (verb > 0)
+		std::cout << " Empirical dose weighting: pooled " << files.size() << " statistics files ("
+		          << total.n_movies << " movies); tau(lns) = " << pooled_empirical_fit.tau_log_scale
+		          << ", tau(dB) = " << pooled_empirical_fit.tau_delta_B << " A^2" << std::endl;
 }
 
 void MotioncorrRunner::recenterShiftsToFirstFrame(std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts) {
@@ -4587,7 +4706,9 @@ void MotioncorrRunner::realSpaceInterpolation_withoutsum(std::vector<Image<float
 
 					const RFLOAT dx0 = LIN_INTERP(fx, d00, d01);
 					const RFLOAT dx1 = LIN_INTERP(fx, d10, d11);
-					const RFLOAT val = LIN_INTERP(fy, dx0, dx1);
+					const RFLOAT val = local_interp_cubic
+						? (RFLOAT)keysCubicSample(MULTIDIM_ARRAY(Iframes[iframe]()), nx, ny, x0, y0, fx, fy)
+						: LIN_INTERP(fy, dx0, dx1);
 #ifdef DEBUG_OWN
 					if (std::isnan(val)) {
 						std::cerr << "ix = " << ix << " xfit = " << x_fitted << " iy = " << iy << " ifit = " << y_fitted << " d00 " << d00 << " d01 " << d01 << " d10 " << d10 << " d11 " << d11 << " dx0 " << dx0 << " dx1 " << dx1 << std::endl;
@@ -4682,7 +4803,9 @@ void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial_withoutsum(st
 
 				const RFLOAT dx0 = LIN_INTERP(fx, d00, d01);
 				const RFLOAT dx1 = LIN_INTERP(fx, d10, d11);
-				const RFLOAT val = LIN_INTERP(fy, dx0, dx1);
+				const RFLOAT val = local_interp_cubic
+					? (RFLOAT)keysCubicSample(MULTIDIM_ARRAY(Iframes[iframe]()), nx, ny, x0, y0, fx, fy)
+					: LIN_INTERP(fy, dx0, dx1);
 #ifdef DEBUG_OWN
 				if (std::isnan(val)) {
 					std::cerr << "ix = " << ix << " xfit = " << x_fitted << " iy = " << iy << " ifit = " << y_fitted << " d00 " << d00 << " d01 " << d01 << " d10 " << d10 << " d11 " << d11 << " dx0 " << dx0 << " dx1 " << dx1 << std::endl;
@@ -4760,7 +4883,9 @@ void MotioncorrRunner::realSpaceInterpolation(Image <float> &Isum, std::vector<I
 
 					const RFLOAT dx0 = LIN_INTERP(fx, d00, d01);
 					const RFLOAT dx1 = LIN_INTERP(fx, d10, d11);
-					const RFLOAT val = LIN_INTERP(fy, dx0, dx1);
+					const RFLOAT val = local_interp_cubic
+						? (RFLOAT)keysCubicSample(MULTIDIM_ARRAY(Iframes[iframe]()), nx, ny, x0, y0, fx, fy)
+						: LIN_INTERP(fy, dx0, dx1);
 #ifdef DEBUG_OWN
 					if (std::isnan(val)) {
 						std::cerr << "ix = " << ix << " xfit = " << x_fitted << " iy = " << iy << " ifit = " << y_fitted << " d00 " << d00 << " d01 " << d01 << " d10 " << d10 << " d11 " << d11 << " dx0 " << dx0 << " dx1 " << dx1 << std::endl;
@@ -4847,7 +4972,9 @@ void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial(Image <float>
 
 				const RFLOAT dx0 = LIN_INTERP(fx, d00, d01);
 				const RFLOAT dx1 = LIN_INTERP(fx, d10, d11);
-				const RFLOAT val = LIN_INTERP(fy, dx0, dx1);
+				const RFLOAT val = local_interp_cubic
+					? (RFLOAT)keysCubicSample(MULTIDIM_ARRAY(Iframes[iframe]()), nx, ny, x0, y0, fx, fy)
+					: LIN_INTERP(fy, dx0, dx1);
 #ifdef DEBUG_OWN
 				if (std::isnan(val)) {
 					std::cerr << "ix = " << ix << " xfit = " << x_fitted << " iy = " << iy << " ifit = " << y_fitted << " d00 " << d00 << " d01 " << d01 << " d10 " << d10 << " d11 " << d11 << " dx0 " << dx0 << " dx1 " << dx1 << std::endl;

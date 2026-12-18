@@ -34,6 +34,7 @@
 #include "src/metadata_table.h"
 #include "src/image.h"
 #include "src/micrograph_model.h"
+#include "src/empirical_dose.h"
 #include <src/jaz/single_particle/obs_model.h>
 #include "src/jaz/tomography/tomogram_set.h"
 
@@ -182,6 +183,19 @@ public:
 	double voltage;
 	double dose_per_frame;
 	double pre_exposure;
+
+	// --local_interp cubic: Keys (a = -0.5) cubic local warp instead of bilinear.
+	bool local_interp_cubic = false;
+	// --empirical_dw: per-frame weights fitted from reference-free cross-frame
+	// power (src/empirical_dose.h). Off by default; GG weights are unchanged.
+	bool empirical_dw = false;
+	FileName fn_empirical_dw_pool;
+	double empirical_dw_lowres = 30.;
+	// Loaded once from --empirical_dw_pool and applied to every movie.
+	bool have_pooled_empirical_fit = false;
+	empdw::Fit pooled_empirical_fit;
+	std::vector<double> pooled_empirical_doses;
+	void loadPooledEmpiricalFit();
 
 	// Gain reference file
 	FileName fn_gain_reference;

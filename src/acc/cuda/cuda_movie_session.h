@@ -16,6 +16,7 @@
 #include "src/acc/cuda/cuda_failure_state.h"
 #include "src/acc/cuda/cuda_alignpatch.h"
 #include "src/acc/cuda/cuda_scoped_resources.h"
+#include "src/acc/cuda/cuda_realspace_dw.h"
 
 /**
  * CudaMovieSession: Manages persistent GPU VRAM allocations across the entire movie lifecycle (Issue #50).
@@ -315,15 +316,21 @@ public:
         const std::vector<RFLOAT> &doses,
         const RFLOAT apix,
         const ThirdOrderPolynomialModel *model,
-        bool consume_real_frames = false
+        bool consume_real_frames = false,
+        const ReconstructionOptions *options = nullptr
     );
+
+    // Reference-free cross-frame shell statistics for --empirical_dw from the
+    // resident aligned Fourier frames; uses the dead inverse tile for R.
+    bool crossFrameShellStats(empdw::ShellStats &stats);
 
     // In-VRAM Unweighted real-space reconstruction: applies polynomial interpolation into Isum
     bool reconstructUnweighted(
         Image<float> &Isum,
         Image<float> *Isum_even,
         Image<float> *Isum_odd,
-        const ThirdOrderPolynomialModel *model
+        const ThirdOrderPolynomialModel *model,
+        const ReconstructionOptions *options = nullptr
     );
 
     // Download Fourier frames to host (used e.g. when grouping_for_ps > 0 or CPU fallback)

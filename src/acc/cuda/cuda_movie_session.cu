@@ -2590,7 +2590,8 @@ bool CudaMovieSession::reconstructDoseWeighted(
     const std::vector<RFLOAT> &doses,
     const RFLOAT apix,
     const ThirdOrderPolynomialModel *model,
-    bool consume_real_frames
+    bool consume_real_frames,
+    const ReconstructionOptions *options
 ) {
     if (failure_state.isPoisoned() || !is_initialized || !has_plan_c2r || !d_fft_work ||
         !d_inverse_tile) return false;
@@ -2608,18 +2609,27 @@ bool CudaMovieSession::reconstructDoseWeighted(
         logfile << "Dose-weighting scratch borrowed from the consumed real-space movie" << std::endl;
     }
     return cudaDoseWeightAndInterpolateDevice(d_Fframes, Isum, nx, ny, n_frames, doses, apix, model,
-                                              device_id, logfile, &failure_state, plan_c2r, &scratch);
+                                              device_id, logfile, &failure_state, plan_c2r, &scratch, options);
+}
+
+bool CudaMovieSession::crossFrameShellStats(empdw::ShellStats &stats) {
+    if (failure_state.isPoisoned() || !is_initialized || !d_Fframes) return false;
+    // d_inverse_tile is one complex frame and is dead once the global inverse
+    // transform has finished (see reconstructDoseWeighted); it holds R here.
+    return cudaCrossFrameShellStats(d_Fframes, nx, ny, n_frames, stats, d_inverse_tile,
+                                    device_id, logfile, &failure_state);
 }
 
 bool CudaMovieSession::reconstructUnweighted(
     Image<float> &Isum,
     Image<float> *Isum_even,
     Image<float> *Isum_odd,
-    const ThirdOrderPolynomialModel *model
+    const ThirdOrderPolynomialModel *model,
+    const ReconstructionOptions *options
 ) {
     if (failure_state.isPoisoned() || !is_initialized) return false;
     if (refuseInvalidRealFrames("the unweighted reconstruction")) return false;
-    return cudaRealSpaceInterpolationDevice(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state);
+    return cudaRealSpaceInterpolationDevice(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state, options);
 }
 
 bool CudaMovieSession::downloadFourierFrames(std::vector<MultidimArray<fComplex> > &Fframes) {

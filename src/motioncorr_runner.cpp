@@ -3612,7 +3612,12 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	RCTIC(TIMING_GLOBAL_IFFT);
 	bool cuda_global_ifft_done = false;
 #ifdef _CUDA_ENABLED
-	if (movie_session) {
+	if (!need_real_space_before_dw) {
+		cuda_global_ifft_done = true;
+		if (movie_session) {
+			logfile << "Skipping global inverse FFT (not needed before dose weighting)." << std::endl;
+		}
+	} else if (movie_session) {
 		logfile << "Reconstructing globally aligned frames (CUDA in-VRAM)..." << std::endl;
 		cuda_global_ifft_done = movie_session->computeGlobalInverseFFT();
 	} else if (use_gpu) {
@@ -3702,7 +3707,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		// other per-patch decision unchanged. Patches it did not align take the
 		// per-patch device path.
 		std::vector<CudaMovieSession::PatchBatchOutcome> batched;
-		if (movie_session && !is_v2) {
+		if (movie_session && !(is_v2 && v2_tukey_window)) {
 			std::vector<CudaMovieSession::PatchBox> boxes;
 			for (int iy = 0; iy < patch_y; iy++) {
 				for (int ix = 0; ix < patch_x; ix++) {
@@ -3713,7 +3718,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 			}
 			RCTIC(TIMING_PATCH_ALIGN);
 			movie_session->alignPatchesBatched(boxes, n_groups, group_start.data(), group_size.data(),
-				bfactor / (prescaling * prescaling), max_iter, ccf_downsample, patchBatchCap(), batched);
+				bfactor / (prescaling * prescaling), max_iter, ccf_downsample, patchBatchCap(), batched, is_v2);
 			RCTOC(TIMING_PATCH_ALIGN);
 		}
 #endif
@@ -3754,17 +3759,19 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					converged = batch_outcome->log.converged;
 					local_xshifts = batch_outcome->xshifts;
 					local_yshifts = batch_outcome->yshifts;
+					if (is_v2 && batch_outcome->log.confidences.size() == (size_t)n_groups) {
+						local_confs = batch_outcome->log.confidences;
+					}
 				} else if (movie_session && !(is_v2 && v2_tukey_window)) {
 					RCTIC(TIMING_PREP_PATCH);
-					// Only each group's CCF window is kept (cudaExtractPatchWindow) in v1.
-					// v2 uses full patch spectrum so isotropic crop geometry matches CPU.
+					// Only each group's CCF window is kept (cudaExtractPatchWindow).
 					int window_nx = 0, window_ny = 0;
-					if (!is_v2) {
+					if (is_v2) {
+						v2PatchSpectrumWindow(patch_w, patch_h, bfactor / (prescaling * prescaling), ccf_downsample, window_nx, window_ny);
+					} else {
 						patchSpectrumWindow(patch_w, patch_h, bfactor / (prescaling * prescaling), ccf_downsample, window_nx, window_ny);
 					}
-					const int alloc_nx = is_v2 ? patch_w : window_nx;
-					const int alloc_ny = is_v2 ? patch_h : window_ny;
-					size_t sz_fpatches = (size_t)n_groups * alloc_ny * (alloc_nx / 2 + 1) * sizeof(cufftComplex);
+					size_t sz_fpatches = (size_t)n_groups * window_ny * (window_nx / 2 + 1) * sizeof(cufftComplex);
 					if (!d_patch_fcomplex_buffer || sz_cached_patch_fcomplex < sz_fpatches) {
 						cufftComplex *stale = d_patch_fcomplex_buffer;
                         d_patch_fcomplex_buffer = nullptr;
@@ -3789,7 +3796,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					if (device_prep_ok) {
 						RCTIC(TIMING_PATCH_ALIGN);
 						if (is_v2) {
-							converged = cudaAlignPatchDeviceV2(d_patch_fcomplex_buffer, n_groups, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, &local_confs, max_iter, ccf_downsample, gpu_id, logfile, false);
+							converged = cudaAlignPatchDeviceV2(d_patch_fcomplex_buffer, n_groups, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, &local_confs, max_iter, ccf_downsample, gpu_id, logfile, false, nullptr, 0, true);
 						} else {
 							movie_session->getPatchAlignmentWorkspace().setSpectrumWindowed(true);
 							converged = cudaAlignPatchDeviceWithWorkspace(movie_session->getPatchAlignmentWorkspace(), d_patch_fcomplex_buffer, n_groups, patch_w, patch_h, bfactor / (prescaling * prescaling), local_xshifts, local_yshifts, max_iter, ccf_downsample, gpu_id, logfile, false);
@@ -3897,6 +3904,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					// from the same state the first attempt started from.
 					local_xshifts.assign(local_xshifts.size(), (RFLOAT)0);
 					local_yshifts.assign(local_yshifts.size(), (RFLOAT)0);
+					if (is_v2) local_confs.assign(local_confs.size(), 1.0);
 #endif
 #ifdef _CUDA_ENABLED
 					// Issue #192: a completed resident attempt that did not converge
@@ -3909,7 +3917,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 					bool resident_retry_prep_done = false;
 					if (movie_session && device_prep_ok &&
 					    !movie_session->admitPatchRetry(patch_w, patch_h, n_groups,
-					        bfactor / (prescaling * prescaling), ccf_downsample)) {
+					        bfactor / (prescaling * prescaling), ccf_downsample, is_v2)) {
 						refuse_fallback_if_fatal(movie_session->getFailureState(), "patch retry admission");
 						// Preserve both globally aligned representations: patch preparation
 						// reads the real frames; dose weighting later reads the spectra.

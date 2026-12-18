@@ -654,16 +654,16 @@ bool cudaRealSpaceInterpolation(
 
 __device__ __forceinline__ double devBlurSinc(double u) {
     const double au = fabs(u);
+    const double pu = 3.14159265358979323846 * u;
     if (au < 1e-4) {
-        const double pu = 3.14159265358979323846 * u;
         return 1.0 - (pu * pu) / 6.0;
     }
-    const double pu = 3.14159265358979323846 * u;
-    return sin(pu) / pu;
+    return sinpi(u) / pu;
 }
 
 __global__ void computeBlurDoseNormalizationKernel(
     float * __restrict__ d_normalization,
+    double * __restrict__ d_inv_Ne,
     int nfx, int nfy, int nfy_half,
     double nx_d, double ny_d, double apix,
     const float * __restrict__ d_doses,
@@ -680,6 +680,7 @@ __global__ void computeBlurDoseNormalizationKernel(
 
     if (x == 0 && ly == 0) {
         d_normalization[idx] = sqrtf((float)n_frames);
+        if (d_inv_Ne) d_inv_Ne[idx] = 0.0;
         return;
     }
 
@@ -687,10 +688,12 @@ __global__ void computeBlurDoseNormalizationKernel(
     double ky = (double)ly / ny_d;
     double dinv = sqrt(kx * kx + ky * ky) / apix;
     double Ne = (0.245 * pow(dinv, -1.665) + 2.81) * 2.0;
+    double inv_Ne = 1.0 / Ne;
+    if (d_inv_Ne) d_inv_Ne[idx] = inv_Ne;
 
     double sum_weight_sq = 0.0;
     for (int j = 0; j < n_frames; j++) {
-        double a = exp(-(double)d_doses[j] / Ne);
+        double a = exp(-(double)d_doses[j] * inv_Ne);
         double h = devBlurSinc(kx * d_vx[j] + ky * d_vy[j]);
         if (!blur_signed && h < 0.0) h = 0.0;
         double w = a * h;
@@ -703,12 +706,13 @@ __global__ void applyBlurDoseWeightKernel(
     const float2 * __restrict__ d_src,
     float2 * __restrict__ d_dst,
     int nfx, int nfy, int nfy_half,
-    double nx_d, double ny_d, double apix,
+    double nx_d, double ny_d,
     const float * __restrict__ d_doses,
     const double * __restrict__ d_vx,
     const double * __restrict__ d_vy,
     int n_frames, int iframe, int blur_signed,
-    const float * __restrict__ d_normalization)
+    const float * __restrict__ d_normalization,
+    const double * __restrict__ d_inv_Ne)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -727,10 +731,7 @@ __global__ void applyBlurDoseWeightKernel(
 
     double kx = (double)x / nx_d;
     double ky = (double)ly / ny_d;
-    double dinv = sqrt(kx * kx + ky * ky) / apix;
-    double Ne = (0.245 * pow(dinv, -1.665) + 2.81) * 2.0;
-
-    double a = exp(-(double)d_doses[iframe] / Ne);
+    double a = exp(-(double)d_doses[iframe] * d_inv_Ne[idx]);
     double h = devBlurSinc(kx * d_vx[iframe] + ky * d_vy[iframe]);
     if (!blur_signed && h < 0.0) h = 0.0;
     float norm_weight = (float)((a * h) / (double)d_normalization[idx]);
@@ -867,7 +868,7 @@ bool cudaDoseWeightAndInterpolateDeviceV2(
     float *d_Isum = nullptr;
     float *d_normalization = nullptr;
     float *d_doses = nullptr;
-    double *d_vx = nullptr, *d_vy = nullptr;
+    double *d_vx = nullptr, *d_vy = nullptr, *d_inv_Ne = nullptr;
 
     if (scratch && scratch->fourier && scratch->block) {
         const auto lay = mc_cuda::doseScratchLayout(nx, ny, n_frames);
@@ -900,8 +901,10 @@ bool cudaDoseWeightAndInterpolateDeviceV2(
 
     if (use_blur) {
         const size_t sz_vel = (size_t)n_frames * sizeof(double);
+        const size_t sz_inv_ne = (size_t)nfy * nfx * sizeof(double);
         HANDLE_ERROR(cudaMalloc((void**)&d_vx, sz_vel)); memory_cleanup.add(d_vx);
         HANDLE_ERROR(cudaMalloc((void**)&d_vy, sz_vel)); memory_cleanup.add(d_vy);
+        HANDLE_ERROR(cudaMalloc((void**)&d_inv_Ne, sz_inv_ne)); memory_cleanup.add(d_inv_Ne);
         HANDLE_ERROR(cudaMemcpy(d_vx, vel_x->data(), sz_vel, cudaMemcpyHostToDevice));
         HANDLE_ERROR(cudaMemcpy(d_vy, vel_y->data(), sz_vel, cudaMemcpyHostToDevice));
     }
@@ -924,7 +927,7 @@ bool cudaDoseWeightAndInterpolateDeviceV2(
 
     if (use_blur) {
         computeBlurDoseNormalizationKernel<<<gridDW, blockDW>>>(
-            d_normalization, nfx, nfy, nfy_half,
+            d_normalization, d_inv_Ne, nfx, nfy, nfy_half,
             (double)nx, (double)ny, (double)apix,
             d_doses, d_vx, d_vy, n_frames, blur_signed ? 1 : 0);
     } else {
@@ -938,8 +941,8 @@ bool cudaDoseWeightAndInterpolateDeviceV2(
         if (use_blur) {
             applyBlurDoseWeightKernel<<<gridDW, blockDW>>>(
                 d_src, d_Ftemp, nfx, nfy, nfy_half,
-                (double)nx, (double)ny, (double)apix,
-                d_doses, d_vx, d_vy, n_frames, iframe, blur_signed ? 1 : 0, d_normalization);
+                (double)nx, (double)ny,
+                d_doses, d_vx, d_vy, n_frames, iframe, blur_signed ? 1 : 0, d_normalization, d_inv_Ne);
         } else {
             applyDoseWeightKernel<<<gridDW, blockDW>>>(
                 d_src, d_Ftemp, nfx, nfy, nfy_half, nfx2, nfy2, (float)apix,

@@ -72,7 +72,8 @@ public:
     // Conditional headroom for the full-spectrum retry and its fresh workspace;
     // the completed resident attempt's workspace remains live during this call.
     bool admitPatchRetry(int patch_w, int patch_h, int n_groups,
-                         RFLOAT scaled_B, RFLOAT ccf_downsample);
+                         RFLOAT scaled_B, RFLOAT ccf_downsample,
+                         bool v2_mode = false);
 
     // Release all persistent GPU allocations and plans
     void release();
@@ -303,7 +304,8 @@ public:
         const std::vector<PatchBox> &boxes,
         int n_groups, const int *group_start, const int *group_size,
         RFLOAT scaled_B, int max_iter, RFLOAT ccf_downsample, int cap,
-        std::vector<PatchBatchOutcome> &outcomes);
+        std::vector<PatchBatchOutcome> &outcomes,
+        bool v2_mode = false);
 
     // In-VRAM Dose-weighted reconstruction: applies DW and polynomial interpolation into Isum
     // consume_real_frames: nothing reads d_Iframes after this call (the caller

@@ -2269,7 +2269,8 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
 }
 
 bool CudaMovieSession::admitPatchRetry(int patch_w, int patch_h, int n_groups,
-                                     RFLOAT scaled_B, RFLOAT ccf_downsample) {
+                                     RFLOAT scaled_B, RFLOAT ccf_downsample,
+                                     bool v2_mode) {
     if (!is_initialized || failure_state.isPoisoned()) return false;
     HANDLE_ERROR(cudaSetDevice(device_id));
     // Only a non-converged patch needs this peak. The retry holds its full
@@ -2288,7 +2289,10 @@ bool CudaMovieSession::admitPatchRetry(int patch_w, int patch_h, int n_groups,
         patch_w % 2 || patch_h % 2 || patch_w > INT_MAX / patch_h)
         return refuse_size();
     int wx = 0, wy = 0;
-    patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    if (v2_mode)
+        v2PatchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    else
+        patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
     if (!mc_cuda::patchRetryRequiredBytes(patch_w, patch_h, n_groups, wx, wy, 0, required))
         return refuse_size();
     // Match the retry's batch-n_groups, out-of-place C2R plan. Do not allocate
@@ -2484,7 +2488,8 @@ void CudaMovieSession::alignPatchesBatched(
     const std::vector<PatchBox> &boxes,
     int n_groups, const int *group_start, const int *group_size,
     RFLOAT scaled_B, int max_iter, RFLOAT ccf_downsample, int cap,
-    std::vector<PatchBatchOutcome> &outcomes)
+    std::vector<PatchBatchOutcome> &outcomes,
+    bool v2_mode)
 {
     const int n_patches = (int)boxes.size();
     outcomes.assign(n_patches, PatchBatchOutcome());
@@ -2514,15 +2519,15 @@ void CudaMovieSession::alignPatchesBatched(
     }
     BatchedPatchAlignmentWorkspace &workspace = batched_patch_alignment_workspace;
     const size_t per_patch = BatchedPatchAlignmentWorkspace::bytesPerPatch(
-        n_groups, patch_w, patch_h, scaled_B, ccf_downsample);
+        n_groups, patch_w, patch_h, scaled_B, ccf_downsample, v2_mode);
     int chunk = choosePatchBatchChunk(n_patches, per_patch, free_bytes, total_bytes, cap);
     // The estimate omits allocator granularity and the cuFFT work area, so a
     // declined reservation is retried smaller before giving up.
     while (chunk > 0 && !workspace.reserve(chunk, n_groups, patch_w, patch_h, scaled_B,
-                                           ccf_downsample, device_id))
+                                           ccf_downsample, device_id, v2_mode))
         chunk /= 2;
     const int n_chunks = chunk > 0 ? (n_patches + chunk - 1) / chunk : 0;
-    logfile << "Batched patch alignment: " << n_patches << " patches, chunk size " << chunk
+    logfile << "Batched patch alignment" << (v2_mode ? " (v2)" : "") << ": " << n_patches << " patches, chunk size " << chunk
             << " (cap " << cap << ", " << n_chunks << " chunk(s)); free device memory "
             << (free_bytes >> 20) << " of " << (total_bytes >> 20) << " MiB";
     if (chunk == 0) {
@@ -2535,7 +2540,10 @@ void CudaMovieSession::alignPatchesBatched(
 
     // Slots hold only each patch's CCF window (cudaAlignPatchBatchDevice).
     int window_nx = 0, window_ny = 0;
-    patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
+    if (v2_mode)
+        v2PatchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
+    else
+        patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
     std::vector<std::vector<RFLOAT> > xs(chunk), ys(chunk);
     std::vector<PatchBatchLog> logs(chunk);
     size_t min_free = free_bytes;
@@ -2565,9 +2573,15 @@ void CudaMovieSession::alignPatchesBatched(
             return;
         }
         for (int j = 0; j < count; j++) xs[j].assign(n_groups, (RFLOAT)0), ys[j].assign(n_groups, (RFLOAT)0);
-        cudaAlignPatchBatchDevice(workspace, count, n_groups, patch_w, patch_h, scaled_B,
-                                  xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
-                                  logs.data());
+        if (v2_mode) {
+            cudaAlignPatchBatchDeviceV2(workspace, count, n_groups, patch_w, patch_h, scaled_B,
+                                        xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
+                                        logs.data());
+        } else {
+            cudaAlignPatchBatchDevice(workspace, count, n_groups, patch_w, patch_h, scaled_B,
+                                      xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
+                                      logs.data());
+        }
         size_t chunk_free = 0, chunk_total = 0;
         if (cudaMemGetInfo(&chunk_free, &chunk_total) == cudaSuccess)
             min_free = std::min(min_free, chunk_free);

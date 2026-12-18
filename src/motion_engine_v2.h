@@ -278,48 +278,71 @@ namespace detail {
 
 using Row = std::vector<double>;
 
-// Column-scaled, column-pivoted Householder QR least squares solver.
-// Returns false on rank deficiency or non-finite values instead of throwing.
-inline bool solveQR(std::vector<Row> a, std::vector<Row> b,
-                    std::vector<Row> &out, std::string &reason) {
-    const std::size_t m = a.size();
-    if (m == 0) {
+// Fast overflow/underflow-safe Euclidean norm (equivalent to std::hypot accumulation,
+// avoiding ~40-60 cycle libm hypot calls in the inner Householder QR loop).
+inline double sliceNorm(const double *x, std::size_t len) {
+    double ss = 0.0;
+    for (std::size_t i = 0; i < len; ++i) {
+        const double v = x[i];
+        ss += v * v;
+    }
+    if (std::isfinite(ss) && ss > 1e-200 && ss < 1e200) {
+        return std::sqrt(ss);
+    }
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < len; ++i) {
+        const double a = std::abs(x[i]);
+        if (!std::isfinite(a)) return std::numeric_limits<double>::quiet_NaN();
+        if (a > max_abs) max_abs = a;
+    }
+    if (max_abs == 0.0) return 0.0;
+    double scaled_ss = 0.0;
+    for (std::size_t i = 0; i < len; ++i) {
+        const double s = x[i] / max_abs;
+        scaled_ss += s * s;
+    }
+    return max_abs * std::sqrt(scaled_ss);
+}
+
+// Column-scaled, column-pivoted Householder QR least squares solver on flat
+// column-major storage (a is m x n, b is m x r). Returns false on rank deficiency
+// or non-finite values instead of throwing.
+inline bool solveQRFlat(std::vector<double> &a, std::vector<double> &b,
+                        std::size_t m, std::size_t n, std::size_t r,
+                        std::vector<double> &out, std::string &reason) {
+    if (m == 0 || n == 0) {
         reason = "empty design matrix";
         return false;
     }
-    const std::size_t n = a[0].size();
-    const std::size_t r = b[0].size();
     if (m < n) {
         reason = "fewer rows than parameters";
         return false;
     }
 
-    Row scale(n, 0.0);
+    std::vector<double> scale(n, 0.0);
     std::vector<std::size_t> perm(n, 0);
     for (std::size_t j = 0; j < n; ++j) {
         perm[j] = j;
-        for (std::size_t i = 0; i < m; ++i) {
-            scale[j] = std::hypot(scale[j], a[i][j]);
-        }
-        if (!(scale[j] > 0.0) || !std::isfinite(scale[j])) {
+        double *col = a.data() + j * m;
+        const double s = sliceNorm(col, m);
+        if (!(s > 0.0) || !std::isfinite(s)) {
             reason = "rank deficient or nonfinite column";
             return false;
         }
-        for (std::size_t i = 0; i < m; ++i) {
-            a[i][j] /= scale[j];
-        }
+        scale[j] = s;
+        const double inv_s = 1.0 / s;
+        for (std::size_t i = 0; i < m; ++i) col[i] *= inv_s;
     }
 
     const double tol = 64.0 * std::numeric_limits<double>::epsilon() *
                        static_cast<double>(std::max(m, n));
+    std::vector<double> v(m, 0.0);
     for (std::size_t k = 0; k < n; ++k) {
+        const std::size_t len = m - k;
         std::size_t pivot = k;
         double best = -1.0;
         for (std::size_t j = k; j < n; ++j) {
-            double norm = 0.0;
-            for (std::size_t i = k; i < m; ++i) {
-                norm = std::hypot(norm, a[i][j]);
-            }
+            const double norm = sliceNorm(a.data() + j * m + k, len);
             if (norm > best) {
                 best = norm;
                 pivot = j;
@@ -330,59 +353,81 @@ inline bool solveQR(std::vector<Row> a, std::vector<Row> b,
             return false;
         }
         if (pivot != k) {
-            for (std::size_t i = 0; i < m; ++i)
-                std::swap(a[i][k], a[i][pivot]);
+            double *ck = a.data() + k * m;
+            double *cp = a.data() + pivot * m;
+            for (std::size_t i = 0; i < m; ++i) std::swap(ck[i], cp[i]);
             std::swap(perm[k], perm[pivot]);
         }
-        Row v(m - k, 0.0);
-        for (std::size_t i = k; i < m; ++i)
-            v[i - k] = a[i][k];
+        double *ck = a.data() + k * m + k;
+        for (std::size_t i = 0; i < len; ++i) v[i] = ck[i];
         const double alpha = -std::copysign(best, v[0]);
         v[0] -= alpha;
-        double vn = 0.0;
-        for (double val : v) vn = std::hypot(vn, val);
+        const double vn = sliceNorm(v.data(), len);
         if (!(vn > 0.0) || !std::isfinite(vn)) {
             reason = "degenerate Householder vector";
             return false;
         }
-        for (double &val : v) val /= vn;
+        const double inv_vn = 1.0 / vn;
+        for (std::size_t i = 0; i < len; ++i) v[i] *= inv_vn;
         for (std::size_t j = k; j < n; ++j) {
+            double *cj = a.data() + j * m + k;
             double dot = 0.0;
-            for (std::size_t i = k; i < m; ++i)
-                dot += v[i - k] * a[i][j];
-            for (std::size_t i = k; i < m; ++i)
-                a[i][j] -= 2.0 * v[i - k] * dot;
+            for (std::size_t i = 0; i < len; ++i) dot += v[i] * cj[i];
+            const double two_dot = 2.0 * dot;
+            for (std::size_t i = 0; i < len; ++i) cj[i] -= v[i] * two_dot;
         }
         for (std::size_t j = 0; j < r; ++j) {
+            double *bj = b.data() + j * m + k;
             double dot = 0.0;
-            for (std::size_t i = k; i < m; ++i)
-                dot += v[i - k] * b[i][j];
-            for (std::size_t i = k; i < m; ++i)
-                b[i][j] -= 2.0 * v[i - k] * dot;
+            for (std::size_t i = 0; i < len; ++i) dot += v[i] * bj[i];
+            const double two_dot = 2.0 * dot;
+            for (std::size_t i = 0; i < len; ++i) bj[i] -= v[i] * two_dot;
         }
-        a[k][k] = alpha;
+        a[k * m + k] = alpha;
     }
 
-    std::vector<Row> x(n, Row(r, 0.0));
-    out.assign(n, Row(r, 0.0));
+    std::vector<double> x(n * r, 0.0);
+    out.assign(n * r, 0.0);
     for (std::size_t kk = n; kk-- > 0;) {
         for (std::size_t j = 0; j < r; ++j) {
-            double val = b[kk][j];
+            double val = b[j * m + kk];
             for (std::size_t k = kk + 1; k < n; ++k)
-                val -= a[kk][k] * x[k][j];
-            x[kk][j] = val / a[kk][kk];
+                val -= a[k * m + kk] * x[j * n + k];
+            x[j * n + kk] = val / a[kk * m + kk];
         }
     }
     for (std::size_t k = 0; k < n; ++k) {
+        const double inv_s = 1.0 / scale[perm[k]];
         for (std::size_t j = 0; j < r; ++j) {
-            const double val = x[k][j] / scale[perm[k]];
+            const double val = x[j * n + k] * inv_s;
             if (!std::isfinite(val)) {
                 reason = "nonfinite fitted coefficient";
                 return false;
             }
-            out[perm[k]][j] = val;
+            out[j * n + perm[k]] = val;
         }
     }
+    return true;
+}
+
+inline bool solveQR(std::vector<Row> a, std::vector<Row> b,
+                    std::vector<Row> &out, std::string &reason) {
+    const std::size_t m = a.size();
+    if (m == 0) {
+        reason = "empty design matrix";
+        return false;
+    }
+    const std::size_t n = a[0].size();
+    const std::size_t r = b[0].size();
+    std::vector<double> af(m * n), bf(m * r), of;
+    for (std::size_t j = 0; j < n; ++j)
+        for (std::size_t i = 0; i < m; ++i) af[j * m + i] = a[i][j];
+    for (std::size_t j = 0; j < r; ++j)
+        for (std::size_t i = 0; i < m; ++i) bf[j * m + i] = b[i][j];
+    if (!solveQRFlat(af, bf, m, n, r, of, reason)) return false;
+    out.assign(n, Row(r, 0.0));
+    for (std::size_t k = 0; k < n; ++k)
+        for (std::size_t j = 0; j < r; ++j) out[k][j] = of[j * n + k];
     return true;
 }
 
@@ -536,7 +581,12 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
 
     // Current combined weights w[i] = w_conf[i] * w_huber[i]
     std::vector<double> w = w_conf;
-    std::vector<detail::Row> theta;
+    std::vector<double> theta_flat(36, 0.0), new_theta_flat;
+    const bool add_ridge = (ridge_cubic > 0.0);
+    const std::size_t n_rows = n_obs + (add_ridge ? 6 : 0);
+    std::vector<double> Aw_flat(n_rows * 18, 0.0);
+    std::vector<double> Bw_flat(n_rows * 2, 0.0);
+    std::vector<double> r_mag(n_obs, 0.0);
     std::vector<std::array<double, 2>> patch_nuisance(n_patches, {0.0, 0.0});
     int last_iter = 0;
     double last_sigma = 0.0;
@@ -547,11 +597,6 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
         last_iter = it + 1;
 
         // Weighted Schur-complement elimination of per-patch intercepts c_p.
-        const bool add_ridge = (ridge_cubic > 0.0);
-        const std::size_t n_rows = n_obs + (add_ridge ? 6 : 0);
-        std::vector<detail::Row> Aw(n_rows, detail::Row(18, 0.0));
-        std::vector<detail::Row> Bw(n_rows, detail::Row(2, 0.0));
-
         double total_w = 0.0;
         for (std::size_t g = 0; g < n_patches; ++g) {
             double wg = 0.0;
@@ -560,8 +605,9 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
             for (std::size_t i : groups[g]) {
                 const double wi = w[i];
                 wg += wi;
+                const auto &ai = A[i];
                 for (int j = 0; j < 18; ++j)
-                    mean_a[j] += wi * A[i][j];
+                    mean_a[j] += wi * ai[j];
                 mean_x += wi * obs[i].x;
                 mean_y += wi * obs[i].y;
             }
@@ -570,17 +616,19 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
                 return res;
             }
             total_w += wg;
+            const double inv_wg = 1.0 / wg;
             for (int j = 0; j < 18; ++j)
-                mean_a[j] /= wg;
-            mean_x /= wg;
-            mean_y /= wg;
+                mean_a[j] *= inv_wg;
+            mean_x *= inv_wg;
+            mean_y *= inv_wg;
 
             for (std::size_t i : groups[g]) {
                 const double sw = std::sqrt(w[i]);
+                const auto &ai = A[i];
                 for (int j = 0; j < 18; ++j)
-                    Aw[i][j] = sw * (A[i][j] - mean_a[j]);
-                Bw[i][0] = sw * (obs[i].x - mean_x);
-                Bw[i][1] = sw * (obs[i].y - mean_y);
+                    Aw_flat[static_cast<std::size_t>(j) * n_rows + i] = sw * (ai[j] - mean_a[j]);
+                Bw_flat[i] = sw * (obs[i].x - mean_x);
+                Bw_flat[n_rows + i] = sw * (obs[i].y - mean_y);
             }
         }
 
@@ -588,17 +636,21 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
             // Penalize the 6 cubic coefficients theta[3*m + 2] (for m = 0..5).
             // Scaling by sqrt(ridge_cubic * (total_w / n_patches)) keeps penalty
             // invariant to observation count and overall confidence scale.
+            for (int j = 0; j < 18; ++j)
+                for (std::size_t r = n_obs; r < n_rows; ++r)
+                    Aw_flat[static_cast<std::size_t>(j) * n_rows + r] = 0.0;
+            for (std::size_t r = n_obs; r < n_rows; ++r) {
+                Bw_flat[r] = 0.0;
+                Bw_flat[n_rows + r] = 0.0;
+            }
             const double pen = std::sqrt(ridge_cubic * (total_w / static_cast<double>(n_patches)));
             for (int m = 0; m < 6; ++m) {
-                Aw[n_obs + static_cast<std::size_t>(m)][3 * m + 2] = pen;
-                Bw[n_obs + static_cast<std::size_t>(m)][0] = 0.0;
-                Bw[n_obs + static_cast<std::size_t>(m)][1] = 0.0;
+                Aw_flat[static_cast<std::size_t>(3 * m + 2) * n_rows + n_obs + static_cast<std::size_t>(m)] = pen;
             }
         }
 
-        std::vector<detail::Row> new_theta;
         std::string qr_reason;
-        if (!detail::solveQR(std::move(Aw), std::move(Bw), new_theta, qr_reason)) {
+        if (!detail::solveQRFlat(Aw_flat, Bw_flat, n_rows, 18, 2, new_theta_flat, qr_reason)) {
             if (it == 0) {
                 res.reason = qr_reason;
                 return res;
@@ -606,7 +658,7 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
             // Keep previous converged iterate if a later IRLS reweight became singular.
             break;
         }
-        theta = std::move(new_theta);
+        theta_flat.swap(new_theta_flat);
 
         // Recover optimal per-patch nuisance intercepts c_p = mean_y - mean_a^T * theta.
         for (std::size_t g = 0; g < n_patches; ++g) {
@@ -614,9 +666,10 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
             double sx_r = 0.0, sy_r = 0.0;
             for (std::size_t i : groups[g]) {
                 double fx = 0.0, fy = 0.0;
+                const auto &ai = A[i];
                 for (int j = 0; j < 18; ++j) {
-                    fx += A[i][j] * theta[j][0];
-                    fy += A[i][j] * theta[j][1];
+                    fx += ai[j] * theta_flat[j];
+                    fy += ai[j] * theta_flat[18 + j];
                 }
                 const double wi = w[i];
                 wg += wi;
@@ -628,18 +681,18 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
         }
 
         // Compute joint 2D radial nuisance-adjusted residuals.
-        std::vector<double> r_mag(n_obs, 0.0);
         double max_r = 0.0;
         for (std::size_t i = 0; i < n_obs; ++i) {
             double fx = 0.0, fy = 0.0;
+            const auto &ai = A[i];
             for (int j = 0; j < 18; ++j) {
-                fx += A[i][j] * theta[j][0];
-                fy += A[i][j] * theta[j][1];
+                fx += ai[j] * theta_flat[j];
+                fy += ai[j] * theta_flat[18 + j];
             }
             const int g = obs_group[i];
             const double rx = obs[i].x - fx - patch_nuisance[g][0];
             const double ry = obs[i].y - fy - patch_nuisance[g][1];
-            const double r = std::hypot(rx, ry);
+            const double r = std::sqrt(rx * rx + ry * ry);
             r_mag[i] = r;
             if (r > max_r) max_r = r;
         }
@@ -685,12 +738,12 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
     const double invT2 = invT * invT;
     const double invT3 = invT2 * invT;
     for (int m = 0; m < 6; ++m) {
-        res.coeff_x[3 * m + 0] = theta[3 * m + 0][0] * invT;
-        res.coeff_x[3 * m + 1] = theta[3 * m + 1][0] * invT2;
-        res.coeff_x[3 * m + 2] = theta[3 * m + 2][0] * invT3;
-        res.coeff_y[3 * m + 0] = theta[3 * m + 0][1] * invT;
-        res.coeff_y[3 * m + 1] = theta[3 * m + 1][1] * invT2;
-        res.coeff_y[3 * m + 2] = theta[3 * m + 2][1] * invT3;
+        res.coeff_x[3 * m + 0] = theta_flat[3 * m + 0] * invT;
+        res.coeff_x[3 * m + 1] = theta_flat[3 * m + 1] * invT2;
+        res.coeff_x[3 * m + 2] = theta_flat[3 * m + 2] * invT3;
+        res.coeff_y[3 * m + 0] = theta_flat[18 + 3 * m + 0] * invT;
+        res.coeff_y[3 * m + 1] = theta_flat[18 + 3 * m + 1] * invT2;
+        res.coeff_y[3 * m + 2] = theta_flat[18 + 3 * m + 2] * invT3;
     }
 
     // Compute diagnostics across all observations in obs_in (nuisance=0 for any dropped patch).
@@ -701,9 +754,10 @@ inline LocalFitResultV2 fitLocalModelB2IRLS(const std::vector<LocalObsV2> &obs_i
     double sum_w = 0.0;
     for (std::size_t i = 0; i < n_obs; ++i) {
         double fx = 0.0, fy = 0.0;
+        const auto &ai = A[i];
         for (int j = 0; j < 18; ++j) {
-            fx += A[i][j] * theta[j][0];
-            fy += A[i][j] * theta[j][1];
+            fx += ai[j] * theta_flat[j];
+            fy += ai[j] * theta_flat[18 + j];
         }
         const int g = obs_group[i];
         res.nuisance[orig_indices[i]] = patch_nuisance[g];

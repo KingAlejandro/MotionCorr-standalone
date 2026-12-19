@@ -147,8 +147,9 @@ public:
      * holds until release(): the frame buffers, both whole-frame cuFFT plans,
      * their shared work area and the inverse tile.
      *
-     * The key is (device, nx, ny, n_frames); every size and both plans are a
-     * function of it. Unlike the gain, the entry is taken, not borrowed: a
+     * The key is (device, nx, ny, n_frames, bin_nx, bin_ny); every size and both
+     * plans are a function of it (bin_nx=bin_ny=0 for unbinned sessions). Unlike
+     * the gain, the entry is taken, not borrowed: a
      * session moves the resources out on a key hit and the slot stays empty
      * until a healthy session returns them, so no two sessions can alias one
      * buffer and no lease is needed. The contents are not part of the key and
@@ -160,6 +161,8 @@ public:
         GeometryEntry(const GeometryEntry &) = delete;
         GeometryEntry &operator=(const GeometryEntry &) = delete;
         int device_id = -1, nx = 0, ny = 0, n_frames = 0;
+        int bin_nx = 0, bin_ny = 0;
+        size_t fframes_bytes = 0;
         // Cleared before a checked drop; an owned but invalid entry is never taken.
         bool valid = false;
         cufftHandle plan_r2c = 0, plan_c2r = 0;
@@ -177,14 +180,15 @@ public:
             return has_plan_r2c || has_plan_c2r || fft_work != nullptr ||
                    inverse_tile != nullptr || iframes != nullptr || fframes != nullptr;
         }
-        bool matches(int device, int x, int y, int frames) const {
+        bool matches(int device, int x, int y, int frames, int bx = 0, int by = 0) const {
             return valid && held() && device_id == device && nx == x && ny == y &&
-                   n_frames == frames;
+                   n_frames == frames && bin_nx == bx && bin_ny == by;
         }
         size_t retainedBytes() const { return held() ? bytes : (size_t)0; }
 
         void clearKey() {
             valid = false; device_id = -1; nx = ny = n_frames = 0;
+            bin_nx = bin_ny = 0; fframes_bytes = 0;
             r2c_work_bytes = c2r_work_bytes = work_bytes = 0; bytes = 0;
         }
 

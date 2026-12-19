@@ -4,6 +4,7 @@
 #include "src/acc/cuda/cuda_realspace_dw.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/error.h"
+#include "src/warp_floor.h"
 
 #include <cuda_runtime.h>
 #include <cufft.h>
@@ -40,19 +41,21 @@
 } while (0)
 
 namespace {
+// Frame polynomial coefficients stay in double, as the CPU's RFLOAT sums do (#259); the
+// kernel narrows them itself where it needs float. Narrowed here they would perturb the
+// fitted shift by ~1e-6 px and flip the border branch of a pixel that close to nx-1 / ny-1.
 struct FramePolynomial {
-    float x[6];
-    float y[6];
+    double x[6];
+    double y[6];
 };
 
 FramePolynomial polynomialForFrame(const ThirdOrderPolynomialModel &model, int iframe) {
-    const float z = (float)iframe, z2 = z * z, z3 = z * z2;
+    const double z = (double)iframe, z2 = z * z, z3 = z * z2;
     FramePolynomial result;
     for (int i = 0; i < 6; ++i) {
         const int c = 3 * i;
-        // Preserve RFLOAT coefficient arithmetic and cast only the completed sum.
-        result.x[i] = (float)(model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3);
-        result.y[i] = (float)(model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3);
+        result.x[i] = model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;
+        result.y[i] = model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;
     }
     return result;
 }
@@ -128,42 +131,54 @@ __global__ void applyDoseWeightKernel(
     float Ne = (0.245f * powf(dinv, -1.665f) + 2.81f) * 2.0f;
 
     float cur_weight = expf(-d_doses[iframe] / Ne);
-    float norm_weight = cur_weight / d_normalization[idx];
+    float norm_weight = cur_weight / __ldg(&d_normalization[idx]);
 
-    const float2 v = d_src[idx];
+    const float2 v = __ldg(&d_src[idx]);
     d_dst[idx].x = v.x * norm_weight;
     d_dst[idx].y = v.y * norm_weight;
 }
 
-// Polynomial real-space bilinear interpolation & accumulation kernel
+// Polynomial real-space bilinear interpolation & accumulation kernel.
+//
+// The border decision (x0, y0 and the validity tests) is made from coordinates, a
+// polynomial and frame coefficients evaluated in double, as on the CPU (#259): a float
+// evaluation is off by ~1e-6 px, enough to send a pixel whose source lies that close to
+// nx-1 / ny-1 to the other branch. The interpolation weights and the sum stay in float,
+// byte for byte as before, because the dose-weighting oracles freeze that arithmetic; a
+// double weight would move every interior pixel by float rounding.
 __global__ void interpolateAndAccumulatePolynomialKernel(
     float * __restrict__ d_Isum,
     float * __restrict__ d_Isum_sub,
     const float * __restrict__ d_Iframe,
     int nx, int ny,
-    float x_C0, float x_C1, float x_C2, float x_C3, float x_C4, float x_C5,
-    float y_C0, float y_C1, float y_C2, float y_C3, float y_C4, float y_C5)
+    double x_C0, double x_C1, double x_C2, double x_C3, double x_C4, double x_C5,
+    double y_C0, double y_C1, double y_C2, double y_C3, double y_C4, double y_C5)
 {
     int ix = blockIdx.x * blockDim.x + threadIdx.x;
     int iy = blockIdx.y * blockDim.y + threadIdx.y;
     if (ix >= nx || iy >= ny) return;
 
-    float x = (float)ix / (float)nx - 0.5f;
-    float y = (float)iy / (float)ny - 0.5f;
-
-    float x_fitted = x_C0 + (x_C1 + x_C2 * x) * x + (x_C3 + x_C4 * y + x_C5 * x) * y;
-    float y_fitted = y_C0 + (y_C1 + y_C2 * x) * x + (y_C3 + y_C4 * y + y_C5 * x) * y;
-
-    float x_target = (float)ix - x_fitted;
-    float y_target = (float)iy - y_fitted;
-
-    // Branch decision in double, as on the CPU: near nx-1 a float step is 2.4e-4 px, so a smaller
-    // shift rounds away in x_target and sends an interpolable pixel to the border fallback (#259).
-    // The weights below keep the float x_target.
-    int x0 = (int)floor((double)ix - (double)x_fitted);
-    int y0 = (int)floor((double)iy - (double)y_fitted);
+    // Branch decision: all double.
+    const double xd = (double)ix / (double)nx - 0.5;
+    const double yd = (double)iy / (double)ny - 0.5;
+    const double x_fitted_d = x_C0 + (x_C1 + x_C2 * xd) * xd + (x_C3 + x_C4 * yd + x_C5 * xd) * yd;
+    const double y_fitted_d = y_C0 + (y_C1 + y_C2 * xd) * xd + (y_C3 + y_C4 * yd + y_C5 * xd) * yd;
+    int x0 = mc_warp::floorToInt((double)ix - x_fitted_d);
+    int y0 = mc_warp::floorToInt((double)iy - y_fitted_d);
     int x1 = x0 + 1;
     int y1 = y0 + 1;
+
+    // Weights: the original float arithmetic.
+    const float x = (float)ix / (float)nx - 0.5f;
+    const float y = (float)iy / (float)ny - 0.5f;
+    const float fx_C0 = (float)x_C0, fx_C1 = (float)x_C1, fx_C2 = (float)x_C2,
+                fx_C3 = (float)x_C3, fx_C4 = (float)x_C4, fx_C5 = (float)x_C5;
+    const float fy_C0 = (float)y_C0, fy_C1 = (float)y_C1, fy_C2 = (float)y_C2,
+                fy_C3 = (float)y_C3, fy_C4 = (float)y_C4, fy_C5 = (float)y_C5;
+    const float x_fitted = fx_C0 + (fx_C1 + fx_C2 * x) * x + (fx_C3 + fx_C4 * y + fx_C5 * x) * y;
+    const float y_fitted = fy_C0 + (fy_C1 + fy_C2 * x) * x + (fy_C3 + fy_C4 * y + fy_C5 * x) * y;
+    const float x_target = (float)ix - x_fitted;
+    const float y_target = (float)iy - y_fitted;
 
     bool valid = true;
     if (x0 < 0 || x1 < 0) { x0 = 0; valid = false; }
@@ -173,15 +188,15 @@ __global__ void interpolateAndAccumulatePolynomialKernel(
 
     float val;
     if (!valid) {
-        val = d_Iframe[(size_t)y0 * nx + x0];
+        val = __ldg(&d_Iframe[(size_t)y0 * nx + x0]);
     } else {
         float fx = x_target - (float)x0;
         float fy = y_target - (float)y0;
 
-        float d00 = d_Iframe[(size_t)y0 * nx + x0];
-        float d01 = d_Iframe[(size_t)y0 * nx + x1];
-        float d10 = d_Iframe[(size_t)y1 * nx + x0];
-        float d11 = d_Iframe[(size_t)y1 * nx + x1];
+        float d00 = __ldg(&d_Iframe[(size_t)y0 * nx + x0]);
+        float d01 = __ldg(&d_Iframe[(size_t)y0 * nx + x1]);
+        float d10 = __ldg(&d_Iframe[(size_t)y1 * nx + x0]);
+        float d11 = __ldg(&d_Iframe[(size_t)y1 * nx + x1]);
 
         float dx0 = d00 + (d01 - d00) * fx;
         float dx1 = d10 + (d11 - d10) * fx;
@@ -340,11 +355,11 @@ bool cudaDoseWeightAndInterpolateDevice(
         total_vram_allocated += cufft_work_size;
     }
 
-    dim3 blockDW(16, 16);
-    dim3 gridDW((nfx + 15) / 16, (nfy + 15) / 16);
+    dim3 blockDW(32, 8);
+    dim3 gridDW((nfx + 31) / 32, (nfy + 7) / 8);
 
-    dim3 blockInterp(16, 16);
-    dim3 gridInterp((nx + 15) / 16, (ny + 15) / 16);
+    dim3 blockInterp(32, 8);
+    dim3 gridInterp((nx + 31) / 32, (ny + 7) / 8);
 
     // Complete normalization before any frame consumes its plane. This stays
     // inside setup-inclusive reconstruction timing and dose-kernel telemetry.
@@ -555,8 +570,8 @@ bool cudaRealSpaceInterpolationDevice(
         HANDLE_ERROR(cudaMemset(d_Isum_odd, 0, sz_iframe));
     }
 
-    dim3 blockInterp(16, 16);
-    dim3 gridInterp((nx + 15) / 16, (ny + 15) / 16);
+    dim3 blockInterp(32, 8);
+    dim3 gridInterp((nx + 31) / 32, (ny + 7) / 8);
 
     for (int iframe = 0; iframe < n_frames; iframe++) {
         const float *d_Iframe = d_Iframes + (size_t)iframe * ny * nx;

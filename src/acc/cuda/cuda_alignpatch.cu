@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <sstream>
 #include <vector>
+#include <climits>
 #include <cstring>
 #include <algorithm>
 
@@ -188,72 +189,96 @@ __global__ void computeCCFKernel(
     }
 }
 
-__global__ void findPeakAndInterpolateKernel(
-    const float *d_Iccs,
-    float *d_cur_xshifts,
-    float *d_cur_yshifts,
+__device__ __forceinline__ void findPeakAndInterpolateDevice(
+    const float * __restrict__ map,
+    float *d_out_x,
+    float *d_out_y,
     int ccf_nx, int ccf_ny,
     int search_range,
-    float ccf_scale_x, float ccf_scale_y,
-    int n_frames)
+    float ccf_scale_x, float ccf_scale_y)
 {
-    int iframe = blockIdx.x;
-    if (iframe >= n_frames) return;
-
-    size_t frame_offset = (size_t)iframe * ccf_ny * ccf_nx;
-    int range_len = 2 * search_range + 1;
-    int total_pts = range_len * range_len;
+    const int range_len = 2 * search_range + 1;
+    const int total_pts = range_len * range_len;
 
     float local_max = -1e30f;
     int local_idx = search_range * range_len + search_range;
-    const float *map = d_Iccs + frame_offset;
+    float thread_max = -INFINITY;
     for (int idx = threadIdx.x; idx < total_pts; idx += blockDim.x) {
-        int sy = idx / range_len - search_range;
-        int sx = idx % range_len - search_range;
-        float val = mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
+        const int sy = idx / range_len - search_range;
+        const int sx = idx % range_len - search_range;
+        const float val = mc_ccf::sample(map, ccf_nx, ccf_ny, sx, sy);
+        if (val > thread_max) thread_max = val;
         if (val > local_max) {
             local_max = val;
             local_idx = idx;
         }
     }
 
-    __shared__ float s_max[256];
-    __shared__ int s_idx[256];
-    __shared__ int first;
-    s_max[threadIdx.x] = local_max;
-    s_idx[threadIdx.x] = local_idx;
-    __syncthreads();
-
     // An exact tie belongs to the first signed raster index, not the first lane.
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            int other = threadIdx.x + stride;
-            if (s_max[other] > s_max[threadIdx.x] ||
-                (s_max[other] == s_max[threadIdx.x] && s_idx[other] < s_idx[threadIdx.x])) {
-                s_max[threadIdx.x] = s_max[other];
-                s_idx[threadIdx.x] = s_idx[other];
-            }
+    const unsigned mask = 0xffffffffu;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float o_max = __shfl_down_sync(mask, local_max, offset);
+        const int o_idx = __shfl_down_sync(mask, local_idx, offset);
+        if (o_max > local_max || (o_max == local_max && o_idx < local_idx)) {
+            local_max = o_max;
+            local_idx = o_idx;
         }
-        __syncthreads();
     }
 
-    const int winner = s_idx[0];
-    const int mx = winner % range_len - search_range, my = winner / range_len - search_range;
-    if (threadIdx.x == 0) first = winner;
+    __shared__ float s_max[8];
+    __shared__ int s_idx[8];
+    __shared__ int first;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        s_max[warp] = local_max;
+        s_idx[warp] = local_idx;
+    }
     __syncthreads();
-    for (int i = threadIdx.x; i < winner; i += blockDim.x) {
-        int x = i % range_len - search_range, y = i / range_len - search_range;
-        if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, mx, my, s_max[0])) {
-            atomicMin(&first, i);
-            break;
+
+    if (warp == 0) {
+        float w_max = (lane < 8) ? s_max[lane] : -INFINITY;
+        int w_idx = (lane < 8) ? s_idx[lane] : INT_MAX;
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            const float o_max = __shfl_down_sync(mask, w_max, offset);
+            const int o_idx = __shfl_down_sync(mask, w_idx, offset);
+            if (o_max > w_max || (o_max == w_max && o_idx < w_idx)) {
+                w_max = o_max;
+                w_idx = o_idx;
+            }
+        }
+        if (lane == 0) {
+            s_max[0] = w_max;
+            s_idx[0] = w_idx;
+            first = w_idx;
+        }
+    }
+    __syncthreads();
+
+    const float peak_val = s_max[0];
+    const int winner = s_idx[0];
+    const float tol = (4.f * FLT_EPSILON) * fabsf(peak_val);
+    // Every non-NaN pixel visited by this thread satisfies val <= thread_max, so
+    // peak_val - val >= peak_val - thread_max; threads with no near-peak pixel
+    // cannot satisfy reflectedPeak() and skip the second memory scan exactly.
+    if (fabsf(peak_val) <= FLT_MAX && (peak_val - thread_max <= tol)) {
+        const int mx = winner % range_len - search_range;
+        const int my = winner / range_len - search_range;
+        for (int i = threadIdx.x; i < winner; i += blockDim.x) {
+            const int x = i % range_len - search_range;
+            const int y = i / range_len - search_range;
+            if (mc_ccf::reflectedPeak(map, ccf_nx, ccf_ny, x, y, mx, my, peak_val)) {
+                atomicMin(&first, i);
+                break;
+            }
         }
     }
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        int posx = first % range_len - search_range;
-        int posy = first / range_len - search_range;
-        const double maxval = first == winner ? s_max[0] : mc_ccf::sample(map, ccf_nx, ccf_ny, posx, posy);
+        const int posx = first % range_len - search_range;
+        const int posy = first / range_len - search_range;
+        const double maxval = first == winner ? peak_val : mc_ccf::sample(map, ccf_nx, ccf_ny, posx, posy);
 
         int ipx_n = posx - 1; if (ipx_n < 0) ipx_n = ccf_nx + ipx_n;
         int ipx   = posx;     if (ipx < 0)   ipx   = ccf_nx + ipx;
@@ -265,19 +290,170 @@ __global__ void findPeakAndInterpolateKernel(
         // Promote before arithmetic: the float CCF can carry a large DC pedestal.
         // Keep the existing guard threshold; only its curvature evaluation changes.
         const float EPS = 1e-15f;
-        double vp_x = d_Iccs[frame_offset + ipy * ccf_nx + ipx_p];
-        double vn_x = d_Iccs[frame_offset + ipy * ccf_nx + ipx_n];
+        double vp_x = map[(size_t)ipy * ccf_nx + ipx_p];
+        double vn_x = map[(size_t)ipy * ccf_nx + ipx_n];
         double denom_x = vp_x + vn_x - 2.0 * maxval;
         double cur_x = (fabs(denom_x) > EPS) ? (posx - 0.5 * (vp_x - vn_x) / denom_x) : posx;
 
-        double vp_y = d_Iccs[frame_offset + ipy_p * ccf_nx + ipx];
-        double vn_y = d_Iccs[frame_offset + ipy_n * ccf_nx + ipx];
+        double vp_y = map[(size_t)ipy_p * ccf_nx + ipx];
+        double vn_y = map[(size_t)ipy_n * ccf_nx + ipx];
         double denom_y = vp_y + vn_y - 2.0 * maxval;
         double cur_y = (fabs(denom_y) > EPS) ? (posy - 0.5 * (vp_y - vn_y) / denom_y) : posy;
 
-        d_cur_xshifts[iframe] = cur_x * ccf_scale_x;
-        d_cur_yshifts[iframe] = cur_y * ccf_scale_y;
+        *d_out_x = cur_x * ccf_scale_x;
+        *d_out_y = cur_y * ccf_scale_y;
     }
+}
+
+__global__ void findPeakAndInterpolateKernel(
+    const float *d_Iccs,
+    float *d_cur_xshifts,
+    float *d_cur_yshifts,
+    int ccf_nx, int ccf_ny,
+    int search_range,
+    float ccf_scale_x, float ccf_scale_y,
+    int n_frames)
+{
+    const int iframe = blockIdx.x;
+    if (iframe >= n_frames) return;
+    const float *map = d_Iccs + (size_t)iframe * ccf_ny * ccf_nx;
+    findPeakAndInterpolateDevice(map, d_cur_xshifts + iframe, d_cur_yshifts + iframe,
+                                 ccf_nx, ccf_ny, search_range, ccf_scale_x, ccf_scale_y);
+}
+
+// Active patch index list passed by value in kernel arguments (no extra device
+// allocation or H2D copy, preserving BatchedPatchAlignmentWorkspace's 7-malloc layout).
+struct ActivePatchList {
+    static constexpr int MAX_BATCH = 64;
+    int idx[MAX_BATCH];
+    int count;
+};
+
+// Cross-patch reference accumulation across all active windowed slots in one launch.
+// Every element computes the exact same ascending frame sum as computeReferenceKernel.
+__global__ void computeReferenceBatchedKernel(
+    const float2 * __restrict__ d_Fpatches,
+    size_t fframes_slot,
+    float2 * __restrict__ d_Fref_all,
+    size_t fref_slot,
+    ActivePatchList active,
+    int ccf_nfx, int ccf_nfy,
+    int n_frames)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int a = blockIdx.z;
+    if (x >= ccf_nfx || y >= ccf_nfy || a >= active.count) return;
+
+    const int p = active.idx[a];
+    const float2 *d_Fframes = d_Fpatches + (size_t)p * fframes_slot;
+    float2 *d_Fref = d_Fref_all + (size_t)p * fref_slot;
+    const size_t frame_stride = (size_t)ccf_nfy * ccf_nfx;
+    const size_t pix = (size_t)y * ccf_nfx + x;
+
+    float sum_r = 0.0f;
+    float sum_i = 0.0f;
+    for (int iframe = 0; iframe < n_frames; iframe++) {
+        const float2 val = d_Fframes[(size_t)iframe * frame_stride + pix];
+        sum_r += val.x;
+        sum_i += val.y;
+    }
+    d_Fref[pix] = make_float2(sum_r, sum_i);
+}
+
+// Cross-patch weighted CCF across all active patches and frames in one launch
+// (grid.z = active.count * n_frames) so each frame reads d_Fframes once in parallel.
+__global__ void computeCCFBatchedKernel(
+    const float2 * __restrict__ d_Fpatches,
+    size_t fframes_slot,
+    const float2 * __restrict__ d_Fref_all,
+    size_t fref_slot,
+    const float * __restrict__ d_weight,
+    float2 * __restrict__ d_Fccs_all,
+    size_t fccs_slot,
+    ActivePatchList active,
+    int ccf_nfx, int ccf_nfy,
+    int n_frames)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int a = blockIdx.z / n_frames;
+    const int iframe = blockIdx.z % n_frames;
+    if (x >= ccf_nfx || y >= ccf_nfy || a >= active.count) return;
+
+    const int p = active.idx[a];
+    const size_t frame_stride = (size_t)ccf_nfy * ccf_nfx;
+    float2 *d_Fccs = d_Fccs_all + (size_t)p * fccs_slot;
+    if (x == 0 && y == 0) {
+        d_Fccs[(size_t)iframe * frame_stride] = make_float2(0.f, 0.f);
+        return;
+    }
+    const size_t pix = (size_t)y * ccf_nfx + x;
+    const float2 fref = __ldg(&d_Fref_all[(size_t)p * fref_slot + pix]);
+    const float2 fframe = d_Fpatches[(size_t)p * fframes_slot + (size_t)iframe * frame_stride + pix];
+    const float w = __ldg(&d_weight[pix]);
+    const float dr = fref.x - fframe.x;
+    const float di = fref.y - fframe.y;
+    const float ccf_r = (dr * fframe.x + di * fframe.y) * w;
+    const float ccf_i = (di * fframe.x - dr * fframe.y) * w;
+    d_Fccs[(size_t)iframe * frame_stride + pix] = make_float2(ccf_r, ccf_i);
+}
+
+__global__ void findPeakAndInterpolateBatchedKernel(
+    const float * __restrict__ d_Iccs_all,
+    size_t iccs_slot,
+    float * __restrict__ d_cur_x_all,
+    float * __restrict__ d_cur_y_all,
+    int shift_stride,
+    ActivePatchList active,
+    int ccf_nx, int ccf_ny,
+    int search_range,
+    float ccf_scale_x, float ccf_scale_y,
+    int n_frames)
+{
+    const int iframe = blockIdx.x;
+    const int a = blockIdx.y;
+    if (iframe >= n_frames || a >= active.count) return;
+    const int p = active.idx[a];
+    const float *map = d_Iccs_all + (size_t)p * iccs_slot + (size_t)iframe * ccf_ny * ccf_nx;
+    findPeakAndInterpolateDevice(map,
+                                 d_cur_x_all + (size_t)p * shift_stride + iframe,
+                                 d_cur_y_all + (size_t)p * shift_stride + iframe,
+                                 ccf_nx, ccf_ny, search_range, ccf_scale_x, ccf_scale_y);
+}
+
+__global__ void fourierShiftBatchedKernel(
+    float2 * __restrict__ d_Fpatches,
+    size_t fframes_slot,
+    const float * __restrict__ d_shiftx_all,
+    const float * __restrict__ d_shifty_all,
+    int shift_stride,
+    ActivePatchList active,
+    int nfx, int nfy, int nfy_half,
+    int n_frames)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int n_shifted = n_frames - 1;
+    const int a = blockIdx.z / n_shifted;
+    const int iframe = (blockIdx.z % n_shifted) + 1;
+    if (x >= nfx || y >= nfy || a >= active.count || iframe >= n_frames) return;
+
+    const int p = active.idx[a];
+    const int ly = (y > nfy_half) ? (y - nfy) : y;
+    const float sx = d_shiftx_all[(size_t)p * shift_stride + iframe];
+    const float sy = d_shifty_all[(size_t)p * shift_stride + iframe];
+    const float phase = 2.0f * (float)M_PI * (x * sx + ly * sy);
+    float sin_p, cos_p;
+    __sincosf(phase, &sin_p, &cos_p);
+
+    float2 *d_Fframes = d_Fpatches + (size_t)p * fframes_slot;
+    const size_t idx = (size_t)iframe * ((size_t)nfy * nfx) + (size_t)y * nfx + x;
+    const float2 val = d_Fframes[idx];
+    d_Fframes[idx] = make_float2(
+        cos_p * val.x - sin_p * val.y,
+        sin_p * val.x + cos_p * val.y
+    );
 }
 
 __global__ void fourierShiftKernel(
@@ -338,8 +514,8 @@ cudaError_t cudaExtractPatchWindow(const cufftComplex *d_full, cufftComplex *d_w
                                    int n_frames, int pnx, int pny, int ccf_nx, int ccf_ny,
                                    float scale) {
     const int win_nfx = ccf_nx / 2 + 1, win_nfy = ccf_ny;
-    dim3 block(16, 16, 1);
-    dim3 grid((win_nfx + 15) / 16, (win_nfy + 15) / 16, n_frames);
+    dim3 block(32, 8, 1);
+    dim3 grid((win_nfx + 31) / 32, (win_nfy + 7) / 8, n_frames);
     extractPatchWindowKernel<<<grid, block>>>((const float2*)d_full, (float2*)d_window,
         pnx / 2 + 1, pny, win_nfx, win_nfy, ccf_ny / 2, scale);
     return cudaGetLastError();
@@ -580,8 +756,8 @@ bool cudaAlignPatchDeviceWithWorkspace(
             }
             ALIGN_CUFFT(cufftSetWorkArea(w.plan_c2r, work));
         }
-        dim3 blockWeights(16, 16);
-        dim3 gridWeights((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
+        dim3 blockWeights(32, 8);
+        dim3 gridWeights((ccf_nfx + 31) / 32, (ccf_nfy + 7) / 8);
         computeWeightsKernel<<<gridWeights, blockWeights>>>(w.d_weight,
             ccf_nfx, ccf_nfy, ccf_nfy_half, nfx, nfy, (float)scaled_B);
         ALIGN_LAUNCH(cudaGetLastError());
@@ -600,12 +776,12 @@ bool cudaAlignPatchDeviceWithWorkspace(
     const size_t total_vram_allocated = sz_fframes + sz_fref + sz_weight +
         sz_fccs + sz_iccs + 4 * sz_shifts + cufft_work_size;
 
-    dim3 blockRef(16, 16);
-    dim3 gridRef((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
-    dim3 blockCCF(16, 16, 1);
-    dim3 gridCCF((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16, n_frames);
-    dim3 blockShift(16, 16, 1);
-    dim3 gridShift((data_nfx + 15) / 16, (data_nfy + 15) / 16, n_frames - 1);
+    dim3 blockRef(32, 8);
+    dim3 gridRef((ccf_nfx + 31) / 32, (ccf_nfy + 7) / 8);
+    dim3 blockCCF(32, 8, 1);
+    dim3 gridCCF((ccf_nfx + 31) / 32, (ccf_nfy + 7) / 8, n_frames);
+    dim3 blockShift(32, 8, 1);
+    dim3 gridShift((data_nfx + 31) / 32, (data_nfy + 7) / 8, n_frames - 1);
 
     std::vector<float> h_cur_xshifts(n_frames, 0.0f);
     std::vector<float> h_cur_yshifts(n_frames, 0.0f);
@@ -789,6 +965,33 @@ BatchSlots batchSlots(int n_frames, int pnx, int pny, const PatchCcfGeometry &ge
     s.iccs = paddedElements((size_t)n_frames * geo.ccf_ny * geo.ccf_nx, sizeof(float));
     return s;
 }
+// Worker-lifetime pinned host buffer for batched shift D2H/H2D transfers so
+// reserve()/release() never pay per-movie OS page-pinning (mlock/munlock) overhead.
+struct BatchedShiftPinnedPool {
+    float *ptr = nullptr;
+    size_t floats = 0;
+    ~BatchedShiftPinnedPool() {
+        if (ptr) { (void)cudaFreeHost(ptr); ptr = nullptr; floats = 0; }
+    }
+    float *acquire(size_t needed_floats) {
+        if (needed_floats <= floats && ptr) return ptr;
+        if (ptr) { (void)cudaFreeHost(ptr); ptr = nullptr; floats = 0; }
+        void *fresh = nullptr;
+        if (cudaHostAlloc(&fresh, needed_floats * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        ptr = static_cast<float *>(fresh);
+        floats = needed_floats;
+        return ptr;
+    }
+};
+
+BatchedShiftPinnedPool &getBatchedShiftPinnedPool() {
+    static thread_local BatchedShiftPinnedPool pool;
+    return pool;
+}
+
 } // namespace
 
 struct BatchedPatchAlignmentWorkspace::Impl {
@@ -809,6 +1012,7 @@ struct BatchedPatchAlignmentWorkspace::Impl {
     cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
     cufftHandle plan_c2r = 0;
     size_t cufft_work_size = 0, buffer_bytes = 0;
+    float *h_pinned = nullptr; // borrowed from thread-local BatchedShiftPinnedPool
     std::vector<float> h_cur, h_shift;
     explicit Impl(CudaFailureState *state)
         : failure(state ? state : &local_failure), memory(failure),
@@ -824,6 +1028,7 @@ struct BatchedPatchAlignmentWorkspace::Impl {
         const cufftResult plan_error = plan.releaseAll();
         const cudaError_t memory_error = memory.releaseAll();
         const cudaError_t event_error = events.releaseAll();
+        h_pinned = nullptr;
         resource_device = -1;
         capacity = 0;
         d_Fpatches = d_Fref = d_Fccs = nullptr;
@@ -935,13 +1140,19 @@ bool BatchedPatchAlignmentWorkspace::reserve(int capacity, int n_frames, int pnx
                 ccf_ny * ccf_nx, CUFFT_C2R, n_frames, &plan_work_bytes) != CUFFT_SUCCESS ||
             cufftGetSize(w.plan_c2r, &w.cufft_work_size) != CUFFT_SUCCESS)
             return w.decline();
-        dim3 blockWeights(16, 16);
-        dim3 gridWeights((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
+        dim3 blockWeights(32, 8);
+        dim3 gridWeights((ccf_nfx + 31) / 32, (ccf_nfy + 7) / 8);
         computeWeightsKernel<<<gridWeights, blockWeights>>>(w.d_weight,
             ccf_nfx, ccf_nfy, ccf_ny / 2, pnx / 2 + 1, pny, (float)scaled_B);
         ALIGN_LAUNCH(cudaGetLastError());
-        w.h_cur.assign(2 * K * n, 0.0f);
-        w.h_shift.assign(2 * K * n, 0.0f);
+        const size_t shift_floats = 2 * K * n;
+        w.h_pinned = getBatchedShiftPinnedPool().acquire(2 * shift_floats);
+        if (w.h_pinned) {
+            std::memset(w.h_pinned, 0, 2 * shift_floats * sizeof(float));
+        } else {
+            w.h_cur.assign(shift_floats, 0.0f);
+            w.h_shift.assign(shift_floats, 0.0f);
+        }
         w.capacity = capacity; w.device = device_id; w.pnx = pnx; w.pny = pny;
         w.n_frames = n_frames; w.scaled_B = scaled_B; w.downsample = ccf_downsample;
         w.valid = true;
@@ -975,17 +1186,16 @@ void cudaAlignPatchBatchDevice(
     const int ccf_nfy_half = ccf_ny / 2;
     const size_t n = n_frames, K = w.capacity;
 
-    dim3 blockRef(16, 16);
-    dim3 gridRef((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
-    dim3 blockCCF(16, 16, 1);
-    dim3 gridCCF((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16, n_frames);
-    dim3 blockShift(16, 16, 1);
-    dim3 gridShift((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16, n_frames - 1);
+    dim3 block2D(32, 8, 1);
+    const int gx = (ccf_nfx + 31) / 32;
+    const int gy = (ccf_nfy + 7) / 8;
 
     float *d_cur_x = w.d_cur, *d_cur_y = w.d_cur + K * n;
     float *d_shift_x = w.d_shift, *d_shift_y = w.d_shift + K * n;
-    float *h_cur_x = w.h_cur.data(), *h_cur_y = w.h_cur.data() + K * n;
-    float *h_shift_x = w.h_shift.data(), *h_shift_y = w.h_shift.data() + K * n;
+    float *h_cur_base = w.h_pinned ? w.h_pinned : w.h_cur.data();
+    float *h_shift_base = w.h_pinned ? (w.h_pinned + 2 * K * n) : w.h_shift.data();
+    float *h_cur_x = h_cur_base, *h_cur_y = h_cur_base + K * n;
+    float *h_shift_x = h_shift_base, *h_shift_y = h_shift_base + K * n;
     const size_t sz_all_shifts = 2 * K * n * sizeof(float);
 
     std::vector<int> active(n_patches);
@@ -995,27 +1205,41 @@ void cudaAlignPatchBatchDevice(
     }
     ALIGN_CUDA(cudaEventRecord(w.ev_start));
     for (int iter = 1; iter <= max_iter && !active.empty(); iter++) {
-        for (const int p : active) {
-            float2 *d_Fframes = w.d_Fpatches + p * w.slots.fframes;
-            float2 *d_Fref = w.d_Fref + p * w.slots.fref;
-            float2 *d_Fccs = w.d_Fccs + p * w.slots.fccs;
-            float *d_Iccs = w.d_Iccs + p * w.slots.iccs;
-            // Window slots: the frame dims are the window's, the remap the identity.
-            computeReferenceKernel<<<gridRef, blockRef>>>(d_Fframes, d_Fref, ccf_nfx, ccf_nfy, ccf_nfy_half, ccf_nfx, ccf_nfy, n_frames);
+        // 1+2. Cross-patch reference + parallel weighted CCF across all active patches.
+        for (size_t off = 0; off < active.size(); off += ActivePatchList::MAX_BATCH) {
+            ActivePatchList list = {};
+            const size_t end = std::min(active.size(), off + (size_t)ActivePatchList::MAX_BATCH);
+            for (size_t idx = off; idx < end; ++idx) list.idx[list.count++] = active[idx];
+            computeReferenceBatchedKernel<<<dim3(gx, gy, list.count), block2D>>>(
+                w.d_Fpatches, w.slots.fframes, w.d_Fref, w.slots.fref,
+                list, ccf_nfx, ccf_nfy, n_frames);
             ALIGN_LAUNCH(cudaGetLastError());
-            computeCCFKernel<<<gridCCF, blockCCF>>>(d_Fframes, d_Fref, w.d_weight, d_Fccs, ccf_nfx, ccf_nfy, ccf_nfy_half, ccf_nfx, ccf_nfy, n_frames);
-            ALIGN_LAUNCH(cudaGetLastError());
-            ALIGN_LAUNCH(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_frames));
-            ALIGN_CUFFT(cufftExecC2R(w.plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs));
-            findPeakAndInterpolateKernel<<<n_frames, 256>>>(
-                d_Iccs, d_cur_x + p * n, d_cur_y + p * n,
-                ccf_nx, ccf_ny, search_range,
-                (float)w.geo.ccf_scale_x, (float)w.geo.ccf_scale_y, n_frames
-            );
+            computeCCFBatchedKernel<<<dim3(gx, gy, list.count * n_frames), block2D>>>(
+                w.d_Fpatches, w.slots.fframes, w.d_Fref, w.slots.fref, w.d_weight,
+                w.d_Fccs, w.slots.fccs, list, ccf_nfx, ccf_nfy, n_frames);
             ALIGN_LAUNCH(cudaGetLastError());
         }
-        // The iteration's one wait, for every active patch at once.
-        ALIGN_CUDA(cudaMemcpy(w.h_cur.data(), w.d_cur, sz_all_shifts, cudaMemcpyDeviceToHost));
+        // 3. Hermitian projection + batch-n_frames C2R per active patch (exact per-patch plan).
+        for (const int p : active) {
+            float2 *d_Fccs = w.d_Fccs + p * w.slots.fccs;
+            float *d_Iccs = w.d_Iccs + p * w.slots.iccs;
+            ALIGN_LAUNCH(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_frames));
+            ALIGN_CUFFT(cufftExecC2R(w.plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs));
+        }
+        // 4. Cross-patch peak finding + subpixel double-precision quadratic fit.
+        for (size_t off = 0; off < active.size(); off += ActivePatchList::MAX_BATCH) {
+            ActivePatchList list = {};
+            const size_t end = std::min(active.size(), off + (size_t)ActivePatchList::MAX_BATCH);
+            for (size_t idx = off; idx < end; ++idx) list.idx[list.count++] = active[idx];
+            findPeakAndInterpolateBatchedKernel<<<dim3(n_frames, list.count), 256>>>(
+                w.d_Iccs, w.slots.iccs, d_cur_x, d_cur_y, (int)n, list,
+                ccf_nx, ccf_ny, search_range,
+                (float)w.geo.ccf_scale_x, (float)w.geo.ccf_scale_y, n_frames);
+            ALIGN_LAUNCH(cudaGetLastError());
+        }
+        // The iteration's one wait, for every active patch at once (pinned async D2H).
+        ALIGN_CUDA(cudaMemcpyAsync(h_cur_base, w.d_cur, sz_all_shifts, cudaMemcpyDeviceToHost, 0));
+        ALIGN_CUDA(cudaStreamSynchronize(0));
         for (const int p : active) {
             const RFLOAT rmsd = updatePatchShifts(h_cur_x + p * n, h_cur_y + p * n,
                 h_shift_x + p * n, h_shift_y + p * n, xshifts[p], yshifts[p],
@@ -1026,12 +1250,22 @@ void cudaAlignPatchBatchDevice(
         // Patches converging now are still shifted: the per-patch loop applies
         // the shift before its convergence test.
         if (n_frames > 1) {
-            ALIGN_CUDA(cudaMemcpy(w.d_shift, w.h_shift.data(), sz_all_shifts, cudaMemcpyHostToDevice));
-            for (int j = 0; j < (int)active.size(); ++j) { const int p = active[j];
-                fourierShiftKernel<<<gridShift, blockShift>>>(w.d_Fpatches + p * w.slots.fframes,
-                    d_shift_x + p * n, d_shift_y + p * n, ccf_nfx, ccf_nfy, ccf_nfy_half, n_frames);
+            ALIGN_CUDA(cudaMemcpyAsync(w.d_shift, h_shift_base, sz_all_shifts, cudaMemcpyHostToDevice, 0));
+            ActivePatchList shift_list = {};
+            auto flush_shift = [&]() {
+                if (shift_list.count == 0) return;
+                dim3 gridShiftBatch(gx, gy, (n_frames - 1) * shift_list.count);
+                fourierShiftBatchedKernel<<<gridShiftBatch, block2D>>>(
+                    w.d_Fpatches, w.slots.fframes, d_shift_x, d_shift_y, (int)n, shift_list,
+                    ccf_nfx, ccf_nfy, ccf_nfy_half, n_frames);
                 ALIGN_LAUNCH(cudaGetLastError());
+                shift_list.count = 0;
+            };
+            for (int j = 0; j < (int)active.size(); ++j) { const int p = active[j];
+                shift_list.idx[shift_list.count++] = p;
+                if (shift_list.count == ActivePatchList::MAX_BATCH) flush_shift();
             }
+            flush_shift();
         }
         // Retired patches are never launched or shifted again.
         active.erase(std::remove_if(active.begin(), active.end(),

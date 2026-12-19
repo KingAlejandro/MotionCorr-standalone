@@ -272,7 +272,7 @@ def run_movie_batch_cuda(
             if not skip_defect:
                 defect_stats = session.get_defect_stats()
                 if defect_stats["n_total"] > 0:
-                    defect_mask = session.get_defect_mask()
+                    defect_mask = session.get_defect_coords()
             res = run_motion_correction_on_session(
                 session=session,
                 pixel_size=movie_apix,

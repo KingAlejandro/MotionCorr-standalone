@@ -274,6 +274,9 @@ class CudaBackend:
         self.lib.ngmc_session_get_defect_stats.argtypes = [ctypes.c_void_p, _c_int_p]
         self.lib.ngmc_session_get_defect_stats.restype = ctypes.c_int
 
+        self.lib.ngmc_session_get_defect_coords.argtypes = [ctypes.c_void_p, _c_int_p]
+        self.lib.ngmc_session_get_defect_coords.restype = ctypes.c_int
+
         self.lib.ngmc_session_get_defect_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
         self.lib.ngmc_session_get_defect_mask.restype = ctypes.c_int
 
@@ -947,6 +950,19 @@ class MovieSession:
             "overflow_hot_cold": int(arr[4]),
             "n_total": int(arr[5]),
         }
+
+    def get_defect_coords(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        st = self.get_defect_stats()
+        n = st["n_total"]
+        if n <= 0:
+            return None
+        buf = np.empty((n, 2), dtype=np.int32)
+        rc = self.backend.lib.ngmc_session_get_defect_coords(
+            ctypes.c_void_p(self.ptr), buf.ctypes.data_as(_c_int_p)
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_get_defect_coords failed rc={rc}")
+        return buf[:, 0], buf[:, 1]
 
     def get_defect_mask(self) -> Optional[np.ndarray]:
         st = self.get_defect_stats()

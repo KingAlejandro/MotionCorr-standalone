@@ -153,24 +153,30 @@ def build_fisher_hessian(
     Q = basis.Q_global  # (N, ng)
     Psi = basis.Psi  # (N, Rt)
 
-    # Fast factored assembly: uniform-rho Kronecker base + exact delta only on outlier tiles
+    # Fast factored assembly: per-tile base weight bw[w] = rho_wt[w, 0] (when uniform in t)
+    # is absorbed into the Kronecker spatial Gram matrix; only tiles whose frame weights
+    # vary across time (Huber outliers) run the exact per-tile delta loop.
+    bw = np.median(rho_wt, axis=1)
+    bw2 = bw * bw
+    bw2_sum = float(np.sum(bw2))
+    outlier_tiles = np.nonzero(np.any(np.abs(rho_wt - bw[:, None]) > 1e-12, axis=1))[0]
+
     def _block_from_K(K_mat: np.ndarray) -> np.ndarray:
         F1 = np.diag(K_mat.sum(axis=1)) - K_mat  # (N, N) exact PSD
-        H_gg = float(n_tiles) * (Q.T @ F1 @ Q)
-        s_sum = Phi_s.sum(axis=0)  # (Ms,)
+        H_gg = bw2_sum * (Q.T @ F1 @ Q)
+        s_sum = bw2 @ Phi_s  # (Ms,)
         QFP1 = Q.T @ F1 @ Psi  # (ng, Rt)
         H_gl = np.einsum("m,gr->gmr", s_sum, QFP1).reshape(ng, -1)
-        S_gram = Phi_s.T @ Phi_s  # (Ms, Ms)
+        S_gram = (Phi_s * bw2[:, None]).T @ Phi_s  # (Ms, Ms)
         PFP1 = Psi.T @ F1 @ Psi  # (Rt, Rt)
         H_ll = np.kron(S_gram, PFP1)
 
-        outlier_tiles = np.nonzero(np.any(np.abs(rho_wt - 1.0) > 1e-7, axis=1))[0]
         if outlier_tiles.size > 0:
             for w in outlier_tiles.tolist():
                 rw = rho_wt[w]
                 phi_w = Phi_s[w]
                 d_w = rw * (K_mat @ rw)
-                dF = np.diag(d_w) - (rw[:, None] * K_mat * rw[None, :]) - F1
+                dF = np.diag(d_w) - (rw[:, None] * K_mat * rw[None, :]) - bw2[w] * F1
                 H_gg += Q.T @ dF @ Q
                 QFP_d = Q.T @ dF @ Psi
                 H_gl += np.einsum("m,gr->gmr", phi_w, QFP_d).reshape(ng, -1)

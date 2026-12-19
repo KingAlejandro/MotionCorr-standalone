@@ -278,6 +278,38 @@ def inpaint_defects(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+def compute_tile_valid_fraction_from_coords(
+    ys: Optional[np.ndarray],
+    xs: Optional[np.ndarray],
+    y0s: np.ndarray,
+    x0s: np.ndarray,
+    tile_h: int,
+    tile_w: int,
+    min_valid_frac: float = 0.5,
+) -> np.ndarray:
+    """Fast sparse exact per-tile valid pixel fraction from defect coordinates (ys, xs)."""
+    n_tiles = len(y0s)
+    if ys is None or xs is None or ys.size == 0:
+        return np.ones(n_tiles, dtype=np.float64)
+    area = float(tile_h * tile_w)
+    # Vectorized containment check: (W, n_bad) is tiny (~196 x 2514 bytes) for real movies;
+    # fall back to per-tile loop if n_bad is huge.
+    if n_tiles * int(ys.size) <= 4_000_000:
+        y_ok = (ys[None, :] >= y0s[:, None]) & (ys[None, :] < (y0s + tile_h)[:, None])
+        x_ok = (xs[None, :] >= x0s[:, None]) & (xs[None, :] < (x0s + tile_w)[:, None])
+        bad_cnt = np.sum(y_ok & x_ok, axis=1, dtype=np.int64)
+    else:
+        bad_cnt = np.empty(n_tiles, dtype=np.int64)
+        for w in range(n_tiles):
+            y0 = int(y0s[w])
+            x0 = int(x0s[w])
+            bad_cnt[w] = int(
+                np.sum((ys >= y0) & (ys < y0 + tile_h) & (xs >= x0) & (xs < x0 + tile_w))
+            )
+    frac = np.maximum(0.0, 1.0 - bad_cnt.astype(np.float64) / max(1.0, area))
+    return np.where(frac >= min_valid_frac, frac, 0.0)
+
+
 def compute_tile_valid_fraction(
     defect_mask: Optional[np.ndarray],
     y0s: np.ndarray,
@@ -292,14 +324,16 @@ def compute_tile_valid_fraction(
     heavily corrupted regions cannot influence alignment or likelihood.
     """
     n_tiles = len(y0s)
-    if defect_mask is None or not np.any(defect_mask):
+    if defect_mask is None:
         return np.ones(n_tiles, dtype=np.float64)
-    area = float(tile_h * tile_w)
-    weights = np.empty(n_tiles, dtype=np.float64)
-    for w in range(n_tiles):
-        y0 = int(y0s[w])
-        x0 = int(x0s[w])
-        bad_cnt = int(defect_mask[y0 : y0 + tile_h, x0 : x0 + tile_w].sum())
-        frac = max(0.0, 1.0 - float(bad_cnt) / max(1.0, area))
-        weights[w] = frac if frac >= min_valid_frac else 0.0
-    return weights
+    # Accept either sparse (ys, xs) tuple or dense boolean mask.
+    if isinstance(defect_mask, tuple) and len(defect_mask) == 2:
+        return compute_tile_valid_fraction_from_coords(
+            defect_mask[0], defect_mask[1], y0s, x0s, tile_h, tile_w, min_valid_frac=min_valid_frac
+        )
+    if not np.any(defect_mask):
+        return np.ones(n_tiles, dtype=np.float64)
+    ys, xs = np.nonzero(defect_mask)
+    return compute_tile_valid_fraction_from_coords(
+        ys, xs, y0s, x0s, tile_h, tile_w, min_valid_frac=min_valid_frac
+    )

@@ -601,6 +601,44 @@ __global__ void k_defect_select_az_seeds(
     if (sb) atomicAdd(seed_b_count, 1ULL);
 }
 
+// Sparse 8-connected growth step over ONLY raw_az coordinates (orders of magnitude faster
+// than scanning all H*W pixels per step).
+__global__ void k_defect_grow_az_sparse(
+    const int* __restrict__ az_coords,
+    int n_az,
+    const uint8_t* __restrict__ grown_in,
+    uint8_t* __restrict__ grown_out,
+    int H, int W,
+    uint32_t* __restrict__ changed_count
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_az) return;
+    int y = az_coords[2 * i];
+    int x = az_coords[2 * i + 1];
+    size_t idx = (size_t)y * W + x;
+    if (grown_in[idx] != 0u) {
+        grown_out[idx] = 1u;
+        return;
+    }
+    bool hit = false;
+    for (int dy = -1; dy <= 1 && !hit; ++dy) {
+        int yy = y + dy;
+        if (yy < 0 || yy >= H) continue;
+        size_t row = (size_t)yy * W;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 0 && dx == 0) continue;
+            int xx = x + dx;
+            if (xx < 0 || xx >= W) continue;
+            if (grown_in[row + xx] != 0u) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    grown_out[idx] = hit ? 1u : 0u;
+    if (hit) atomicAdd(changed_count, 1u);
+}
+
 // One 8-connected dilation step growing `grown` into `raw_az_mask`.
 __global__ void k_defect_grow_az_step(
     const uint8_t* __restrict__ raw_az_mask,
@@ -1912,6 +1950,17 @@ struct MovieGPUSession {
     int                               s3_ring_idx = 0;
     // Per-movie defect stats: [n_gain_bad, n_all_zero, n_hot_cold, ov_az, ov_hc, n_total]
     int                               last_defect_stats[6] = {0, 0, 0, 0, 0, 0};
+    // Persistent grow-only defect scratch buffers (zero cudaMalloc/cudaFree per movie).
+    ngmc_res::DeviceBuf<uint8_t>      d_def_gain_bad;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_all_zero;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_seed_a;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_seed_b;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_grown;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_az_final;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_next_bad;
+    ngmc_res::DeviceBuf<int>          d_def_az_coords;
+    ngmc_res::DeviceBuf<float>        d_def_tmp_j;
+    ngmc_res::DeviceBuf<unsigned long long> d_def_cnts;
 };
 
 #endif // NGMC_RESIDENT_SESSION_CUH_

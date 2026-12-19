@@ -460,7 +460,7 @@ def run_stage1(
     if remove_fixed_pattern:
         if cuda_backend is not None:
             b_map, fp_rel = cuda_backend.estimate_fixed_pattern(frames, global_shifts)
-            if defect_mask is not None and np.any(defect_mask) and b_map is not None and b_map.shape == defect_mask.shape:
+            if isinstance(defect_mask, np.ndarray) and np.any(defect_mask) and b_map is not None and b_map.shape == defect_mask.shape:
                 b_map = b_map.copy()
                 b_map[defect_mask] = 0.0
                 if frames is not None:

@@ -633,8 +633,15 @@ class TestV2Engine(unittest.TestCase):
                 )
 
         self.assertEqual(len(seen_masks), 1)
-        self.assertIsNotNone(seen_masks[0], "run_movie_batch_cuda dropped defect_mask!")
-        self.assertTrue(np.all(seen_masks[0][10:50, 10:26]))
+        m0 = seen_masks[0]
+        self.assertIsNotNone(m0, "run_movie_batch_cuda dropped defect_mask!")
+        if isinstance(m0, tuple):
+            ys, xs = m0
+            dense = np.zeros((ny, nx), dtype=bool)
+            dense[ys, xs] = True
+            self.assertTrue(np.all(dense[10:50, 10:26]))
+        else:
+            self.assertTrue(np.all(m0[10:50, 10:26]))
 
 
 if __name__ == "__main__":

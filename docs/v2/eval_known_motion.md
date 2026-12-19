@@ -45,7 +45,9 @@ and `w_f` normalized per-frame dose weights (`sum_f w_f = 1`; uniform here).
   `frames5`/`frames9`), **42.22 GiB** on scratch at
   `/mnt/clathrin/alex-research-20261219/evalTruth/test_fixtures`.
   Fresh `scene_seed = 918273`, single shared synthesis halo `margin = 112 px` (covers
-  `large_drift` without clipping so every movie shares the same `truth_scene_2d.npy`), and
+  `large_drift` without clipping so every movie shares the same `truth_scene_2d.npy`; its
+  `truth_scene_2d.json` sidecar records the `scene_key`, and `score_arm` reuses the cache only on an
+  exact key match, otherwise re-synthesizing, ~18 s per scene), and
   fresh `noise_seed`s (`s10–s12`, derived via SHA-256 offset `>= 100000`).
   Classes:
   - `inmodel_d05`, `inmodel_d1`, `inmodel_d2`, `inmodel_d4` (3 seeds each; `0.5/1/2/4 e/Å²/frame`)
@@ -146,7 +148,7 @@ Full per-movie results and scoreboards are committed under `tools/mceval/truth/r
 
 ## Self-validation
 
-`tools/mceval/truth/test_harness.py` (8/8 passing on `4GPUs`):
+`tools/mceval/truth/test_harness.py` (10/10 passing):
 - `truth` oracle scores exact `0.0` on all field metrics and `0` failures.
 - Injected `N(0, 0.1 px)` per axis matches predicted `RMS(r)` and `B_mot`.
 - Sign-flipped field fails catastrophically (`drift_err_max_px > 1.0`).
@@ -155,6 +157,7 @@ Full per-movie results and scoreboards are committed under `tools/mceval/truth/r
 - NaN field, nonzero exit code, and `> 1 px` global drift each trigger failure.
 - `field_npz` and `motion_star` adapters round-trip accurately on non-square geometry.
 - `exp_r3_doming` and `large_drift` inverse closures stay `< 1e-7 px` and `large_drift > 50 px`.
+- A cached truth scene is reused only when its sidecar `scene_key` matches; a stale or missing sidecar forces re-synthesis.
 
 ## Limitations
 

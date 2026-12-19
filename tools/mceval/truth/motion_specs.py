@@ -117,6 +117,18 @@ def scene_margin(r: dict) -> int:
     return max(32, int(np.ceil(max_displacement_px(r) + 20.0)))
 
 
+def scene_key(r: dict) -> dict:
+    """Parameters that determine the synthetic 2D scene; identifies a cached truth scene."""
+    return {
+        "scene_seed": int(r["scene_seed"]),
+        "nx": int(r["nx"]),
+        "ny": int(r["ny"]),
+        "margin": int(scene_margin(r)),
+        "oversample": int(r["oversample"]),
+        "texture_rms": float(r["texture_rms"]),
+    }
+
+
 def make_scene(r: dict) -> Tuple[np.ndarray, int]:
     """Continuous 2x-oversampled cubic B-spline scene.
 

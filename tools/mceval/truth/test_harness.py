@@ -180,5 +180,41 @@ class TestKnownMotionTruthHarness(unittest.TestCase):
         self.assertGreater(float(np.hypot(d_end[0], d_end[1])), 50.0)
 
 
+
+class TestTruthSceneCache(unittest.TestCase):
+    """score_arm must reuse a cached truth scene only when its sidecar scene_key matches."""
+
+    def _run(self, sidecar):
+        import json
+        from unittest import mock
+
+        import tools.mceval.truth.score_arm as sa
+        from tools.mceval.truth.motion_specs import scene_key
+
+        r = _make_recipe(nx=64, ny=48, frames=4)
+        r.update(scene_seed=7, oversample=2, texture_rms=0.3, margin=8)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            manifest = {"split": "unit", "lattice": {"n": 5, "margin": 4}, "movies": [
+                {"id": "m0", "movie_class": "c", "seed_label": "s0", "recipe": r, "crb_applicable": False}]}
+            (d / "manifest.json").write_text(json.dumps(manifest))
+            np.save(d / "truth_scene_2d.npy", np.zeros((48, 64), np.float32))
+            if sidecar == "match":
+                (d / "truth_scene_2d.json").write_text(json.dumps(scene_key(r)))
+            elif sidecar == "stale":
+                (d / "truth_scene_2d.json").write_text(json.dumps(dict(scene_key(r), scene_seed=8)))
+            synth = mock.Mock(return_value=np.ones((48, 64), np.float32))
+            with mock.patch.object(sa, "make_scene", return_value=(None, 8)), \
+                    mock.patch.object(sa, "truth_scene_2d", synth):
+                sa.score_arm(d / "manifest.json", d, None, "truth", "truth", d / "out.json")
+            return synth.call_count
+
+    def test_matching_sidecar_reuses_cache(self):
+        self.assertEqual(self._run("match"), 0)
+
+    def test_stale_or_missing_sidecar_resynthesizes(self):
+        self.assertEqual(self._run("stale"), 1)
+        self.assertEqual(self._run(None), 1)
+
 if __name__ == "__main__":
     unittest.main()

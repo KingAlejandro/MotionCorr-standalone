@@ -29,6 +29,7 @@ from tools.mceval.truth.motion_specs import (
     digest,
     generate_movie,
     make_scene,
+    scene_key,
     scene_margin,
     truth_scene_2d,
 )
@@ -136,7 +137,10 @@ def generate_test_census(out_root: Path, out_manifest: Path, keep_expectations: 
 
     # Save cached truth_scene_2d once (small: 3838x3710 float32 ~ 57 MB) for fast spectral transfer scoring.
     truth_2d_path = out_root / "truth_scene_2d.npy"
-    if not truth_2d_path.exists() and specs:
+    truth_2d_side = truth_2d_path.with_suffix(".json")
+    key0 = scene_key(specs[0]["recipe"]) if specs else None
+    side_ok = truth_2d_side.is_file() and json.loads(truth_2d_side.read_text()) == key0
+    if specs and not (truth_2d_path.exists() and side_ok):
         r0 = specs[0]["recipe"]
         sc_key = (r0["scene_seed"], r0["nx"], r0["ny"], scene_margin(r0), r0["oversample"], r0["texture_rms"])
         if sc_key in scene_cache:
@@ -145,6 +149,7 @@ def generate_test_census(out_root: Path, out_manifest: Path, keep_expectations: 
         else:
             t2d = truth_scene_2d(r0)
         np.save(truth_2d_path, t2d)
+        truth_2d_side.write_text(json.dumps(key0, indent=1) + "\n")
         print(f"[truth2d] saved {truth_2d_path} ({truth_2d_path.stat().st_size/1e6:.1f} MB)", flush=True)
 
     gen_src = Path(__file__).with_name("motion_specs.py")

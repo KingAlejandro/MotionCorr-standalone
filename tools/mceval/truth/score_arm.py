@@ -36,7 +36,7 @@ from tools.mceval.truth.adapters import load_arm_output, read_sum_2d  # noqa: E4
 from tools.mceval.truth.crb import compute_poisson_crb_spec, poisson_fisher_moments_from_unit_scene  # noqa: E402
 from tools.mceval.truth.manifest import load_manifest, manifest_sha256  # noqa: E402
 from tools.mceval.truth.metrics import field_metrics, interior_lattice, transfer_metrics  # noqa: E402
-from tools.mceval.truth.motion_specs import displacement, make_scene, scene_margin, truth_scene_2d  # noqa: E402
+from tools.mceval.truth.motion_specs import displacement, make_scene, scene_key, scene_margin, truth_scene_2d  # noqa: E402
 
 
 def _mean_finite(vals: List[Optional[float]]) -> Optional[float]:
@@ -104,15 +104,19 @@ def score_arm(
     fisher_cache: Dict[tuple, np.ndarray] = {}
     crb_cache: Dict[tuple, dict] = {}
 
-    # Preload cached 2D truth scene if present next to fixtures_root.
-    if truth_2d_override and truth_2d_override.exists():
-        t2d_pre = np.load(truth_2d_override)
-    elif (fixtures_root / "truth_scene_2d.npy").exists():
-        t2d_pre = np.load(fixtures_root / "truth_scene_2d.npy")
-    elif (fixtures_root / "expectations" / "truth_scene_4096.npy").exists():
-        t2d_pre = np.load(fixtures_root / "expectations" / "truth_scene_4096.npy")
-    else:
-        t2d_pre = None
+    # Preload a cached 2D truth scene if present next to fixtures_root. It is reused only
+    # when its sidecar JSON records the same scene_key as the recipe; shape alone cannot
+    # tell a stale cache from another census apart.
+    t2d_pre, t2d_pre_key = None, None
+    for cand in (truth_2d_override, fixtures_root / "truth_scene_2d.npy",
+                 fixtures_root / "expectations" / "truth_scene_4096.npy"):
+        if cand is not None and cand.exists():
+            side = cand.with_suffix(".json")
+            if side.is_file():
+                t2d_pre, t2d_pre_key = np.load(cand), json.loads(side.read_text())
+            else:
+                print(f"[truth2d] ignoring {cand}: no {side.name} scene_key sidecar", flush=True)
+            break
 
     rows = []
     provenance_commits = set()
@@ -129,7 +133,7 @@ def score_arm(
         m_key = int(r.get("margin", scene_margin(r)))
         sc_key = (int(r["scene_seed"]), nx, ny, m_key, int(r["oversample"]), float(r["texture_rms"]))
         if sc_key not in truth_cache:
-            if t2d_pre is not None and t2d_pre.shape == (ny, nx):
+            if t2d_pre is not None and t2d_pre_key == scene_key(r) and t2d_pre.shape == (ny, nx):
                 truth_cache[sc_key] = t2d_pre
             else:
                 print(f"[truth2d] synthesizing scene seed={sc_key[0]} {nx}x{ny}...", flush=True)

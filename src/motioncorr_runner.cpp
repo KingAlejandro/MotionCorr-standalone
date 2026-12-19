@@ -4599,7 +4599,7 @@ void MotioncorrRunner::realSpaceInterpolation_withoutsum(std::vector<Image<float
 					if (x0 < 0 || x1 < 0) {x0 = 0; valid = false;}
 					if (y0 < 0 || y1 < 0) {y0 = 0; valid = false;}
 					if (x1 >= nx || x0 >= nx - 1) {x0 = nx - 1; valid = false;}
-					if (y1 >= ny || y0 >= ny - 1) {y0 = ny - 1; valid = false;}
+					if (y1 >= ny || y1 >= ny - 1) {y0 = ny - 1; valid = false;}
 					if (!valid) {
 /*						DIRECT_A2D_ELEM(Isum(), iy, ix) += DIRECT_A2D_ELEM(Iframes[iframe](), y0, x0);
 						if (std::isnan(DIRECT_A2D_ELEM(Isum(), iy, ix))) {
@@ -4777,7 +4777,7 @@ void MotioncorrRunner::realSpaceInterpolation(Image <float> &Isum, std::vector<I
 					if (x0 < 0 || x1 < 0) {x0 = 0; valid = false;}
 					if (y0 < 0 || y1 < 0) {y0 = 0; valid = false;}
 					if (x1 >= nx || x0 >= nx - 1) {x0 = nx - 1; valid = false;}
-					if (y1 >= ny || y0 >= ny - 1) {y0 = ny - 1; valid = false;}
+					if (y1 >= ny || y1 >= ny - 1) {y0 = ny - 1; valid = false;}
 					if (!valid) {
 						DIRECT_A2D_ELEM(Isum(), iy, ix) += DIRECT_A2D_ELEM(Iframes[iframe](), y0, x0);
 						if (std::isnan(DIRECT_A2D_ELEM(Isum(), iy, ix))) {

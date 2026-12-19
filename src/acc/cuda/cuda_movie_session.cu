@@ -1018,11 +1018,13 @@ bool CudaMovieSession::applyGainDefectsAndSumNative(
     constexpr size_t kMaxPipelineFrameBytes = 64u << 20;
     char *h_pinned = nullptr;
     bool pipelined = false;
+    last_native_ingest_pipelined = false;
     if (n_frames >= 2 && sz_native >= kMinPipelineBytes && sz_native <= kMaxPipelineFrameBytes &&
         d_Fframes != nullptr && sz_native <= fframes_bytes && fourier_guard.beginIngestScratch()) {
         h_pinned = getNativePinnedStage().acquire(2 * sz_native);
         if (h_pinned != nullptr) {
             pipelined = true;
+            last_native_ingest_pipelined = true;
         } else {
             fourier_guard.finishIngestScratch();
         }

@@ -4,7 +4,7 @@ Branch: `perf/v1-optimizations-backport-20261219` off `main` (`031ccc93`, `v0.1.
 
 ## Summary
 
-This branch backports proven sprint optimizations and correctness fixes onto `v1` without changing any `v1` motion model, CCF geometry/weighting, reflected-peak tie-breaking, dose-weighting curve, bilinear warp weight arithmetic, STAR/MRC metadata format, or failure/publication semantics:
+This branch backports proven sprint optimizations and correctness fixes onto `v1` without changing any `v1` motion model, CCF geometry/weighting, reflected-peak tie-breaking, dose-weighting curve, bilinear warp weight arithmetic, or STAR/MRC metadata format (preserving failure/publication semantics except for the two PR #308 input/logging fixes noted below: rejecting `--bfactor <= 0`/NaN/inf and logging per-micrograph `mic.pre_exposure`):
 
 1. **GPU-resident early binning (`--bin_factor > 1`, from PR #311) + binned geometry retention:**
    - Keeps `CudaMovieSession` resident under default early binning, Fourier-cropping each frame directly into binned `d_Fframes` (`cropScaleFourierKernel`) with the exact `cropInFourierSpace()` index map and unbinned `1/(nx*ny)` float scale.
@@ -12,7 +12,7 @@ This branch backports proven sprint optimizations and correctness fixes onto `v1
 2. **CUDA global-IFFT elision + `#259` double-precision warp border decision + safety guards (from PR #308):**
    - Skips `computeGlobalInverseFFT()` when `!need_real_space_before_dw` (uses PR #308's cleaner elision and single `GlobalIfftElisionCuda` test, avoiding PR #311's duplicate).
    - Evaluates CUDA real-space polynomial coordinates, frame coefficients, and `mc_warp::floorToInt` in double so border branch decisions match the CPU (`#259`), while preserving exact float interpolation weights so `CudaDoseNormalization` and `CudaDoseSessionPlan` remain bit-identical.
-   - Adds `mc_warp::floorToInt` NaN/overflow saturation on CPU and CUDA, `--bfactor` positive/finite validation, `mic.pre_exposure` log fix, general-model `y0 >= ny - 1` fix, and `#pragma omp parallel for` on the CPU even/odd sum loop.
+   - Adds `mc_warp::floorToInt` NaN/overflow saturation on CPU and CUDA, `--bfactor` positive/finite validation, `mic.pre_exposure` log fix, and `#pragma omp parallel for` on the CPU even/odd sum loop. (The RELION-inherited general-model `y1 >= ny - 1` branch in `src/motioncorr_runner.cpp` is left untouched.)
 3. **`v1`-safe GPU kernel & pipeline optimizations (bit-identical to `main`):**
    - **Cross-patch batched `v1` alignment (`src/acc/cuda/cuda_alignpatch.cu`):** replaces per-patch serial kernel loops with cross-patch `computeReferenceBatchedKernel`, parallel `computeCCFBatchedKernel`, `findPeakAndInterpolateBatchedKernel`, and `fourierShiftBatchedKernel` (passing active patch indices by value to keep the 7-allocation workspace contract intact); retains a `thread_local` pinned host buffer for async shift D2H/H2D transfers; optimizes `findPeakAndInterpolateDevice` with warp-shuffle reductions and a mathematically exact `thread_max` guard that skips the second reflected-peak scan for non-near-peak threads; tunes default `MOTIONCORR_PATCH_BATCH` from `4` to `8` (lowest combined alignment + teardown latency on A100 while preserving `#226` VRAM admission and halving on smaller GPUs).
    - **Coalesced `(32, 8)` 2D thread blocks and `__ldg` read-only loads (`cuda_alignpatch.cu`, `cuda_realspace_dw.cu`, `cuda_movie_session.cu`).**
@@ -42,7 +42,7 @@ This branch backports proven sprint optimizations and correctness fixes onto `v1
 ### Full CTest Suite (`4GPUs`, real git clone)
 
 - **CPU suite (`ctest -LE "cuda|hardware" -j8 --output-on-failure`):** **96/96 passed**, 1 skipped (`CompressedMrcStatus_bz2`, `pbzip2` absent), 0 failed — including `CiFailClosedControls`, `CpuWarpGuards`, `RunnerExposure`, and `Runner_invalid`.
-- **CUDA/hardware suite (`ctest -L "cuda|hardware" -j1 --output-on-failure`):** **68/68 passed**, 0 failed — including all frozen oracles and compiled mutants:
+- **CUDA/hardware suite (`ctest -L "cuda|hardware" -j1 --output-on-failure`):** **69/69 passed**, 0 failed — including all frozen oracles and compiled mutants:
   - `CudaDoseNormalization`, `CudaDoseSessionPlan`
   - `CudaRealspaceBorderBranch` + 8 `CudaRealspaceBorderBranchMutant_*`
   - `CudaHermitianInverse` + `CudaHermitianCCF` + all Hermitian mutants
@@ -50,7 +50,7 @@ This branch backports proven sprint optimizations and correctness fixes onto `v1
   - `CudaVramAlias` + 4 `CudaVramAliasMutant_*`
   - `CudaEarlyBinning` + 5 `CudaEarlyBinningMutant_*` + `CudaEarlyBinningRunner`
   - `CudaGeometryRetention` (extended with `testBinnedReuseAndEviction`) + 3 `CudaGeometryRetentionMutant_*`
-  - `CudaU16StagingEquivalence` (extended with `runPipelinedU16Check`)
+  - `CudaU16StagingEquivalence` (extended with `runPipelinedU16Check`, asserting `lastNativeIngestUsedPipeline()`) + `CudaU16StagingEquivalenceMutant_wrong_slot`
   - `GlobalIfftElisionCuda`, `CudaLocalAdmission`, `CudaDeviceGainPool`, `CudaDeviceGainCleanupFatal`, and all fault-injection suites.
 
 ### 24-Movie Numerical Parity vs `main` (`031ccc93`)
@@ -77,7 +77,7 @@ Values are `median [Q1, Q3]` across 5 pairs on 24 movies; engine time excludes `
 | `bin2` `5x5` DW | `main` | `85.682 [84.950, 89.534]` | — | `80326.7 [79528.6, 83883.7]` | — | 1033 |
 | `bin2` `5x5` DW | `cand` | **`8.067 [8.065, 8.127]`** | **10.62×** | **`3348.6 [3322.9, 3417.8]`** | **23.99×** | 2353 |
 
-*\*In `bin1` `5x5` DW, the −117.5 ms net engine saving (after paying +33.1 ms for `#259` double-precision polynomial border checks) is smaller than host TIFF decode jitter (`host read movie` median delta +119.7 ms).*
+*\*In `bin1` `5x5` DW, wall time is neutral (`0.99×` with overlapping IQRs) and the −117.5 ms non-I/O engine difference (after paying +33.1 ms for `#259` double-precision polynomial border checks) has nearly touching IQRs (`[4918.9, 5028.6]` vs `[4744.0, 4922.5] ms`) and is smaller than host TIFF decode jitter (`host read movie` median delta +119.7 ms).*
 
 ### Key Per-Stage Medians (24-Movie Total ms / Steady-State Movie Median ms)
 
@@ -104,6 +104,7 @@ Three candidate micro-optimizations were measured on idle GPU 3 and dropped befo
 
 ## Limitations
 
-- `nvCOMP` (`USE_NVCOMP`) was not built or run on `4GPUs`; the compact uint16 host-staging route was exercised.
+- `nvCOMP` (`USE_NVCOMP`) was not built or run on `4GPUs` (including with binned sessions); the compact uint16 host-staging route was exercised.
 - `CompressedMrcStatus_bz2` was skipped because `pbzip2` is not installed on `4GPUs`.
 - `--bin_factor 2` timings use the cropped `3708 x 3836` tutorial inputs (identical across `main` and candidate); fractional bin factors (e.g. `1.5`) are covered by `CudaEarlyBinning` unit tests, not end-to-end 24-movie runs.
+- No direct paired `MOTIONCORR_PATCH_BATCH=4` vs `8` ablation was run on the final commit (parity across `4` and `25` was verified 24/24 byte-identical).

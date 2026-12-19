@@ -64,16 +64,18 @@ the full spectrum of the patch being prepared lives in session scratch.
 
 K is chosen per movie by `choosePatchBatchChunk`: as many patches as fit in
 `cudaMemGetInfo` free memory after a headroom of max(1 GiB, 10% of total),
-capped by `MOTIONCORR_PATCH_BATCH` (default **4**). A declined reservation is
-retried at K/2 down to 1. The log states the chunk size, free memory, workspace
-size and the rise in device memory use. The workspace is released at the
-existing checked "release alignment" point, before reconstruction.
+capped by `MOTIONCORR_PATCH_BATCH` (default **8**, raised from 4 after
+introducing cross-patch batched alignment kernels and a worker-retained pinned
+shift buffer). A declined reservation is retried at K/2 down to 1. The log
+states the chunk size, free memory, workspace size and the rise in device
+memory use. The workspace is released at the existing checked "release
+alignment" point, before reconstruction.
 
-The default is 4 because larger chunks did not pay on the tutorial data. The
-stage gain was flat above K≈3, while freeing a larger workspace cost more in
-"release alignment" (+1.4 ms at K=25) and the following dose weighting ran
-slower (+3.1 ms at K=25, none measurable at K=4). The cause of the
-dose-weighting slowdown was not established.
+Earlier single-patch-loop measurements used default 4 because freeing a larger
+workspace cost more in "release alignment" (+1.4 ms at K=25) and the following
+dose weighting ran slower (+3.1 ms at K=25, none measurable at K=4); default 8
+keeps peak workspace VRAM modest (+42 MiB on the 24-movie tutorial geometry)
+while reducing chunk rounds from 7 to 4 on 5×5 patch grids.
 
 `MOTIONCORR_PATCH_BATCH=0` disables the batched path; `=1` runs it one patch
 per chunk.

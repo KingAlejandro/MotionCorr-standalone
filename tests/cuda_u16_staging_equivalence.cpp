@@ -362,10 +362,13 @@ int runPipelinedU16Check() {
             cudaMemset(s.getDeviceRealFrames(), 0xA5, npix * pframes * sizeof(float)) != cudaSuccess ||
             cudaMemset(s.getDeviceUnalignedSum(), 0xA5, npix * sizeof(float)) != cudaSuccess ||
             !s.applyGainDefectsAndSumU16(u16, &gain, sum_pipe, true) ||
+            !s.lastNativeIngestUsedPipeline() ||
             !s.downloadRealFrames(frames_pipe) ||
             !s.releasePreprocessingBuffers() ||
             !s.computeGlobalForwardFFT()) {
-            std::cerr << "FAIL pipelined uint16 arm\n" << log_pipe.str();
+            std::cerr << "FAIL pipelined uint16 arm (pipelined="
+                      << (s.lastNativeIngestUsedPipeline() ? "true" : "false") << ")\n"
+                      << log_pipe.str();
             return 1;
         }
     }

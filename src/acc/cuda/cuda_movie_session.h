@@ -370,6 +370,8 @@ public:
     int getNFrames() const { return n_frames; }
     int getDeviceId() const { return device_id; }
     bool isInitialized() const { return is_initialized; }
+    // Diagnostic accessor for tests verifying the 2-stream native upload path ran.
+    bool lastNativeIngestUsedPipeline() const { return last_native_ingest_pipelined; }
 
 private:
     // The shared body of the four native-sample overloads above. Private: callers
@@ -407,6 +409,7 @@ private:
     int raw_nx = 0;
     int raw_ny = 0;
     bool binned_geometry_active = false;
+    bool last_native_ingest_pipelined = false;
     // d_Fframes allocation size. Unbinned: n_frames * ny * nfx complex, as ever.
     size_t fframes_bytes = 0;
     bool computeGlobalForwardFFTBinned();

@@ -1,17 +1,13 @@
-// Host regressions for two guards in the CPU real-space warp. Both drive the
-// production methods of MotioncorrRunner (through the friend accessor also used
-// by test_cpu_unweighted_stream.cpp), not a retyped copy of their arithmetic.
+// Host regression for the non-finite / out-of-int-range guard in the CPU
+// real-space warp. Drives the production methods of MotioncorrRunner (through
+// the friend accessor also used by test_cpu_unweighted_stream.cpp), not a
+// retyped copy of their arithmetic.
 //
-//  1. A non-finite or out-of-int-range source coordinate must take the border
-//     fallback instead of an undefined (int)floor(). Without the guard the
-//     result depends on the host: arm64 turns NaN into 0 and interpolates with a
-//     NaN weight (NaN pixels); x86 turns anything out of range into INT_MIN
-//     (always the left edge) and a huge positive coordinate lands on the wrong
-//     side.
-//  2. In the general-model branch the last row used `y1 >= ny - 1`, i.e.
-//     y0 >= ny - 2, and discarded a valid interpolation between rows ny-2 and
-//     ny-1. The test model is a constant shift so that the polynomial path and a
-//     closed form give the same expected image.
+// A non-finite or out-of-int-range source coordinate must take the border
+// fallback instead of an undefined (int)floor(). Without the guard the result
+// depends on the host: arm64 turns NaN into 0 and interpolates with a NaN
+// weight (NaN pixels); x86 turns anything out of range into INT_MIN (always the
+// left edge) and a huge positive coordinate lands on the wrong side.
 #include "src/motioncorr_runner.h"
 #include "src/warp_floor.h"
 
@@ -40,21 +36,6 @@ namespace {
 void require(bool ok, const std::string &message) {
     if (!ok) throw std::runtime_error(message);
 }
-
-// Model version 2 takes the general branch of both interpolation entry points.
-class ConstantShift : public MotionModel {
-public:
-    double sx, sy;
-    ConstantShift(double x, double y) : sx(x), sy(y) {}
-    void fit() override {}
-    void read(std::ifstream &, std::string) override {}
-    void write(std::ostream &, std::string) override {}
-    int getModelVersion() const override { return 2; }
-    int getShiftAt(RFLOAT, RFLOAT, RFLOAT, RFLOAT &x, RFLOAT &y) const override {
-        x = sx; y = sy; return 0;
-    }
-    MotionModel *clone() const override { return new ConstantShift(*this); }
-};
 
 constexpr int NX = 8, NY = 8;
 
@@ -102,36 +83,6 @@ void testNonFinite(const char *name, double cx, double cy, int expect_x_edge, in
                     std::to_string(x) + ") is " + std::to_string(got) + ", want " + std::to_string(want));
         }
 }
-
-// frames[0] holds I(y, x) = 10 y + x + 1; shift (0, 0.5): out(y) = I(y - 0.5) for
-// y >= 1 away from the last column, and row 0 reads the border fallback.
-void testLastRow(const char *name, bool direct) {
-    ConstantShift model(0.0, 0.5);
-    MotioncorrRunner runner; runner.n_threads = 1;
-    auto frames = makeFrame();
-    Image<float> sum;
-    sum().initZeros(NY, NX);
-    std::ostringstream log;
-    if (direct) {
-        MotioncorrRunnerTestAccess::direct(runner, sum, frames, &model, log);
-    } else {
-        std::vector<Image<float>> aligned(1);
-        aligned[0]().initZeros(frames[0]());
-        MotioncorrRunnerTestAccess::materialize(runner, aligned, frames, &model, log, 0);
-        sum = aligned[0];
-    }
-    for (int y = 0; y < NY; ++y)
-        for (int x = 0; x < NX; ++x) {
-            // The last column has x0 = nx-1, which is the nearest-pixel fallback for both axes
-            // (inherited border policy): it reads row floor(y - 0.5).
-            const double want = x == NX - 1 ? pixel(y == 0 ? 0 : y - 1, x)
-                              : y == 0 ? pixel(0, x) : 10.0 * (y - 0.5) + x + 1.0;
-            require(std::fabs(sum()(y, x) - want) < 1e-5,
-                    std::string(name) + ": pixel (" + std::to_string(y) + "," + std::to_string(x) +
-                    ") is " + std::to_string(sum()(y, x)) + ", want " + std::to_string(want) +
-                    (y == NY - 1 ? " (last row: interpolation discarded)" : ""));
-        }
-}
 } // namespace
 
 int main() try {
@@ -148,8 +99,6 @@ int main() try {
     testNonFinite("NaN y shift", 0.0, nan, -1, 0);
     testNonFinite("+1e300 y shift", 0.0, 1e300, -1, 0);
     testNonFinite("-1e300 y shift", 0.0, -1e300, -1, NY - 1);
-    testLastRow("general model, withoutsum", false);
-    testLastRow("general model, direct", true);
     std::cout << "PASS cpu warp guards\n";
     return 0;
 } catch (const std::exception &e) {

@@ -898,6 +898,9 @@ if(BUILD_TESTING AND CUDA)
             "r.y = v.y * scale;" "r.y = v.y;")
         mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session binned_size_scale
             "const float binned_inv_size = 1.0f / ((float)nx * ny);" "const float binned_inv_size = 1.0f / ((float)bin_nx * bin_ny);")
+        mc_cuda_mutant(CudaU16StagingEquivalenceMutant tests/cuda_u16_staging_equivalence.cpp cuda_movie_session wrong_slot
+            "d_stage[slot], d_Iframes + (size_t)iframe * num_pixels"
+            "d_stage[slot ^ 1], d_Iframes + (size_t)iframe * num_pixels")
         add_executable(cuda_hermitian_ccf tests/cuda_patch_batch.cpp)
         target_compile_definitions(cuda_hermitian_ccf PRIVATE MC_CHECK_HERMITIAN)
         target_link_libraries(cuda_hermitian_ccf PRIVATE motioncorr_core)

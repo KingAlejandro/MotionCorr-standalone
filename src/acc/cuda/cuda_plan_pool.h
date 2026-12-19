@@ -228,6 +228,98 @@ public:
         }
     } geometry;
 
+    /**
+     * Cached cuFFT workspace sizes for admitLocalAlignment() (pure host
+     * metadata, 0 device bytes). Saves creating and destroying two cuFFT plans
+     * per movie while cudaMemGetInfo() is still queried on every call.
+     */
+    struct LocalAdmissionCache {
+        bool valid = false;
+        int device_id = -1, patch_w = 0, patch_h = 0, n_groups = 0, wx = 0, wy = 0;
+        size_t prep_work = 0, align_work = 0;
+
+        bool matches(int dev, int pw, int ph, int ng, int cx, int cy) const {
+            return valid && device_id == dev && patch_w == pw && patch_h == ph &&
+                   n_groups == ng && wx == cx && wy == cy;
+        }
+        void clear() {
+            valid = false; device_id = -1;
+            patch_w = patch_h = n_groups = wx = wy = 0;
+            prep_work = align_work = 0;
+        }
+    } local_admission;
+
+    /**
+     * Opt-in multi-movie retention of patch preparation resources
+     * (plan_patch_r2c, d_Ipatches, d_group_start, d_group_size). Populated
+     * only when a session enables retain_alignment_plans (MotioncorrRunner::run
+     * on multi-movie jobs) so direct unit tests keep fresh per-session counts.
+     */
+    struct PatchPrepEntry {
+        int device_id = -1;
+        int patch_w = 0, patch_h = 0, n_groups = 0;
+        cufftHandle plan_patch_r2c = 0;
+        bool has_plan_patch_r2c = false;
+        float *d_Ipatches = nullptr;
+        size_t sz_Ipatches = 0;
+        int *d_group_start = nullptr;
+        int *d_group_size = nullptr;
+        int ngroups_alloc = 0;
+        bool valid = false;
+
+        ~PatchPrepEntry() { (void)drop(nullptr); }
+
+        bool held() const {
+            return has_plan_patch_r2c || d_Ipatches || d_group_start || d_group_size;
+        }
+        bool matches(int dev, int pw, int ph, int ng) const {
+            return valid && held() && device_id == dev &&
+                   patch_w == pw && patch_h == ph && n_groups == ng;
+        }
+        bool drop(CudaFailureState *failure = nullptr) {
+            valid = false;
+            if (!held()) {
+                device_id = -1; patch_w = patch_h = n_groups = 0;
+                sz_Ipatches = 0; ngroups_alloc = 0;
+                return true;
+            }
+            RetirementContext context(device_id, failure, "dropPatchPrep");
+            if (!context.selected())
+                return false;
+            bool ok = true;
+            if (has_plan_patch_r2c) {
+                const cufftResult res = cufftDestroy(plan_patch_r2c);
+                plan_patch_r2c = 0; has_plan_patch_r2c = false;
+                if (res != CUFFT_SUCCESS) {
+                    ok = false;
+                    if (failure) {
+                        failure->recordCufft(res, "dropPatchPrep cufftDestroy", __LINE__);
+                        failure->record(cudaPeekAtLastError(), "dropPatchPrep cufftDestroy", __LINE__);
+                    }
+                }
+            }
+            auto free_ptr = [&](void *p) {
+                if (!p) return;
+                const cudaError_t err = cudaFree(p);
+                if (err != cudaSuccess) {
+                    ok = false;
+                    if (failure) failure->record(err, "dropPatchPrep cudaFree", __LINE__);
+                }
+            };
+            void *ptrs[3] = {d_Ipatches, d_group_start, d_group_size};
+            d_Ipatches = nullptr; d_group_start = nullptr; d_group_size = nullptr;
+            for (void *p : ptrs) free_ptr(p);
+            device_id = -1; patch_w = patch_h = n_groups = 0;
+            sz_Ipatches = 0; ngroups_alloc = 0;
+            return context.finish(ok);
+        }
+    } patch_prep;
+
+    // Optional drop callback for retained batched patch workspace (owned in
+    // cuda_movie_session.cu to keep cuda_plan_pool.h decoupled from cuda_alignpatch.h).
+    bool (*extra_drop_fn)(void *, CudaFailureState *) = nullptr;
+    void *extra_drop_ctx = nullptr;
+
     // MOTIONCORR_RETAIN_GEOMETRY=0 restores per-movie allocation of the geometry entry.
     static bool geometryRetentionEnabled() {
         const char *env = std::getenv("MOTIONCORR_RETAIN_GEOMETRY");
@@ -281,6 +373,9 @@ public:
             return false;
         }
         bool ok = true;
+        local_admission.clear();
+        if (extra_drop_fn != nullptr && !extra_drop_fn(extra_drop_ctx, failure)) ok = false;
+        if (!patch_prep.drop(failure)) ok = false;
         if (!gain.drop(failure)) ok = false;
         if (!geometry.drop(failure)) ok = false;
         return ok;

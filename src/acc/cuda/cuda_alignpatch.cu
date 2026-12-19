@@ -871,6 +871,28 @@ BatchedPatchAlignmentWorkspace::BatchedPatchAlignmentWorkspace(CudaFailureState 
 BatchedPatchAlignmentWorkspace::~BatchedPatchAlignmentWorkspace() { (void)release(); }
 bool BatchedPatchAlignmentWorkspace::release() noexcept { return impl_->release(); }
 bool BatchedPatchAlignmentWorkspace::isValid() const { return impl_->valid; }
+bool BatchedPatchAlignmentWorkspace::matches(int capacity, int n_frames, int pnx, int pny,
+    RFLOAT scaled_B, RFLOAT ccf_downsample, int device_id) const {
+    const Impl &w = *impl_;
+    return w.valid && w.capacity == capacity && w.n_frames == n_frames &&
+           w.pnx == pnx && w.pny == pny && w.device == device_id &&
+           std::memcmp(&w.scaled_B, &scaled_B, sizeof(RFLOAT)) == 0 &&
+           std::memcmp(&w.downsample, &ccf_downsample, sizeof(RFLOAT)) == 0;
+}
+void BatchedPatchAlignmentWorkspace::swap(BatchedPatchAlignmentWorkspace &other) noexcept {
+    CudaFailureState *my_sink = impl_->failure;
+    CudaFailureState *other_sink = other.impl_->failure;
+    impl_.swap(other.impl_);
+    setFailureState(my_sink);
+    other.setFailureState(other_sink);
+}
+void BatchedPatchAlignmentWorkspace::setFailureState(CudaFailureState *failure) noexcept {
+    Impl &w = *impl_;
+    w.failure = failure ? failure : &w.local_failure;
+    w.memory.setFailureState(w.failure);
+    w.events.setFailureState(w.failure);
+    w.plan.setFailureState(w.failure);
+}
 int BatchedPatchAlignmentWorkspace::capacity() const { return impl_->valid ? impl_->capacity : 0; }
 size_t BatchedPatchAlignmentWorkspace::bufferBytes() const { return impl_->buffer_bytes; }
 size_t BatchedPatchAlignmentWorkspace::cufftWorkBytes() const { return impl_->cufft_work_size; }

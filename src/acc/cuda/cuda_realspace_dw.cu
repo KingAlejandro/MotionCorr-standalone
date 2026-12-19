@@ -92,6 +92,44 @@ __global__ void computeDoseNormalizationKernel(
     d_normalization[idx] = sqrtf(sum_weight_sq);
 }
 
+// Same arithmetic as computeDoseNormalizationKernel, also caching Ne(dinv)
+// into d_ne so applyDoseWeightWithNeKernel avoids repeating sqrtf/powf per frame.
+__global__ void computeDoseNormalizationWithNeKernel(
+    float * __restrict__ d_normalization,
+    float * __restrict__ d_ne,
+    int nfx, int nfy, int nfy_half,
+    float nfx2, float nfy2, float apix,
+    const float * __restrict__ d_doses,
+    int n_frames)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= nfx || y >= nfy) return;
+
+    size_t idx = (size_t)y * nfx + x;
+    int ly = (y > nfy_half) ? (y - nfy) : y;
+
+    if (x == 0 && ly == 0) {
+        d_normalization[idx] = sqrtf((float)n_frames);
+        d_ne[idx] = 1.0f;
+        return;
+    }
+
+    float ly2 = (float)ly * (float)ly / nfy2;
+    float dinv2 = ly2 + (float)x * (float)x / nfx2;
+    float dinv = sqrtf(dinv2) / apix;
+    float Ne = (0.245f * powf(dinv, -1.665f) + 2.81f) * 2.0f;
+    d_ne[idx] = Ne;
+
+    float sum_weight_sq = 0.0f;
+    for (int j = 0; j < n_frames; j++) {
+        float w = expf(-d_doses[j] / Ne);
+        sum_weight_sq += w * w;
+    }
+
+    d_normalization[idx] = sqrtf(sum_weight_sq);
+}
+
 // Dose weighting kernel implementing Grant & Grigorieff (2015) model.
 // Out of place: reads the resident Fourier frame and writes the weighted frame
 // straight into the C2R input scratch, so no per-frame copy of the frame is
@@ -128,7 +166,40 @@ __global__ void applyDoseWeightKernel(
     float Ne = (0.245f * powf(dinv, -1.665f) + 2.81f) * 2.0f;
 
     float cur_weight = expf(-d_doses[iframe] / Ne);
-    float norm_weight = cur_weight / d_normalization[idx];
+    float norm_weight = cur_weight / __ldg(&d_normalization[idx]);
+
+    const float2 v = d_src[idx];
+    d_dst[idx].x = v.x * norm_weight;
+    d_dst[idx].y = v.y * norm_weight;
+}
+
+__global__ void applyDoseWeightWithNeKernel(
+    const float2 * __restrict__ d_src,
+    float2 * __restrict__ d_dst,
+    int nfx, int nfy, int nfy_half,
+    const float * __restrict__ d_doses,
+    int n_frames, int iframe,
+    const float * __restrict__ d_normalization,
+    const float * __restrict__ d_ne)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= nfx || y >= nfy) return;
+
+    size_t idx = (size_t)y * nfx + x;
+    int ly = (y > nfy_half) ? (y - nfy) : y;
+
+    if (x == 0 && ly == 0) {
+        float norm_weight = 1.0f / sqrtf((float)n_frames);
+        const float2 v = d_src[idx];
+        d_dst[idx].x = v.x * norm_weight;
+        d_dst[idx].y = v.y * norm_weight;
+        return;
+    }
+
+    const float Ne = __ldg(&d_ne[idx]);
+    float cur_weight = expf(-d_doses[iframe] / Ne);
+    float norm_weight = cur_weight / __ldg(&d_normalization[idx]);
 
     const float2 v = d_src[idx];
     d_dst[idx].x = v.x * norm_weight;
@@ -173,15 +244,15 @@ __global__ void interpolateAndAccumulatePolynomialKernel(
 
     float val;
     if (!valid) {
-        val = d_Iframe[(size_t)y0 * nx + x0];
+        val = __ldg(&d_Iframe[(size_t)y0 * nx + x0]);
     } else {
         float fx = x_target - (float)x0;
         float fy = y_target - (float)y0;
 
-        float d00 = d_Iframe[(size_t)y0 * nx + x0];
-        float d01 = d_Iframe[(size_t)y0 * nx + x1];
-        float d10 = d_Iframe[(size_t)y1 * nx + x0];
-        float d11 = d_Iframe[(size_t)y1 * nx + x1];
+        float d00 = __ldg(&d_Iframe[(size_t)y0 * nx + x0]);
+        float d01 = __ldg(&d_Iframe[(size_t)y0 * nx + x1]);
+        float d10 = __ldg(&d_Iframe[(size_t)y1 * nx + x0]);
+        float d11 = __ldg(&d_Iframe[(size_t)y1 * nx + x1]);
 
         float dx0 = d00 + (d01 - d00) * fx;
         float dx1 = d10 + (d11 - d10) * fx;
@@ -278,6 +349,7 @@ bool cudaDoseWeightAndInterpolateDevice(
     float *d_Isum = nullptr;
     float *d_doses = nullptr;
     float *d_normalization = nullptr;
+    float *d_ne = (scratch != nullptr) ? scratch->ne : nullptr;
 
     size_t total_vram_allocated = 0;
     if (scratch == nullptr) {
@@ -340,32 +412,33 @@ bool cudaDoseWeightAndInterpolateDevice(
         total_vram_allocated += cufft_work_size;
     }
 
-    dim3 blockDW(16, 16);
-    dim3 gridDW((nfx + 15) / 16, (nfy + 15) / 16);
+    dim3 blockDW(32, 8);
+    dim3 gridDW((nfx + 31) / 32, (nfy + 7) / 8);
 
-    dim3 blockInterp(16, 16);
-    dim3 gridInterp((nx + 15) / 16, (ny + 15) / 16);
+    dim3 blockInterp(32, 8);
+    dim3 gridInterp((nx + 31) / 32, (ny + 7) / 8);
+
+    const bool timed = StageProfile::instance().deviceTiming();
+    float total_dw_ms = 0.0f;
+    float total_cufft_ms = 0.0f;
+    float total_interp_ms = 0.0f;
 
     // Complete normalization before any frame consumes its plane. This stays
     // inside setup-inclusive reconstruction timing and dose-kernel telemetry.
     HANDLE_ERROR(cudaEventRecord(ev_start_dw));
-    computeDoseNormalizationKernel<<<gridDW, blockDW>>>(
-        d_normalization, nfx, nfy, nfy_half, nfx2, nfy2, (float)apix, d_doses, n_frames
-    );
+    if (d_ne != nullptr) {
+        computeDoseNormalizationWithNeKernel<<<gridDW, blockDW>>>(
+            d_normalization, d_ne, nfx, nfy, nfy_half, nfx2, nfy2, (float)apix, d_doses, n_frames
+        );
+    } else {
+        computeDoseNormalizationKernel<<<gridDW, blockDW>>>(
+            d_normalization, nfx, nfy, nfy_half, nfx2, nfy2, (float)apix, d_doses, n_frames
+        );
+    }
     LAUNCH_HANDLE_ERROR(cudaGetLastError());
     HANDLE_ERROR(cudaEventRecord(ev_stop_dw));
     HANDLE_ERROR(cudaEventSynchronize(ev_stop_dw));
-    float total_dw_ms = 0.0f;
     HANDLE_ERROR(cudaEventElapsedTime(&total_dw_ms, ev_start_dw, ev_stop_dw));
-    float total_cufft_ms = 0.0f;
-    float total_interp_ms = 0.0f;
-    // Per-frame event timing exists only for the log; each timed stage forces a
-    // host wait. Without --profile the frames queue in order on stream 0: the
-    // weight, C2R and accumulate are stream-ordered, the checked
-    // normalization completion above still precedes the first frame, and the
-    // final blocking download is the completion point. #139 measured this shape
-    // at -2.31 ms/movie (161/168 movies faster) with bit-exact products.
-    const bool timed = StageProfile::instance().deviceTiming();
 
     for (int iframe = 0; iframe < n_frames; iframe++) {
         // The weight kernel reads the resident frame and writes the weighted
@@ -375,9 +448,15 @@ bool cudaDoseWeightAndInterpolateDevice(
 
         // Dose weighting
         if (timed) HANDLE_ERROR(cudaEventRecord(ev_start_dw));
-        applyDoseWeightKernel<<<gridDW, blockDW>>>(
-            src_frame, d_Fframe, nfx, nfy, nfy_half, nfx2, nfy2, (float)apix, d_doses, n_frames, iframe, d_normalization
-        );
+        if (d_ne != nullptr) {
+            applyDoseWeightWithNeKernel<<<gridDW, blockDW>>>(
+                src_frame, d_Fframe, nfx, nfy, nfy_half, d_doses, n_frames, iframe, d_normalization, d_ne
+            );
+        } else {
+            applyDoseWeightKernel<<<gridDW, blockDW>>>(
+                src_frame, d_Fframe, nfx, nfy, nfy_half, nfx2, nfy2, (float)apix, d_doses, n_frames, iframe, d_normalization
+            );
+        }
         LAUNCH_HANDLE_ERROR(cudaGetLastError());
         if (timed) {
             HANDLE_ERROR(cudaEventRecord(ev_stop_dw));
@@ -555,8 +634,8 @@ bool cudaRealSpaceInterpolationDevice(
         HANDLE_ERROR(cudaMemset(d_Isum_odd, 0, sz_iframe));
     }
 
-    dim3 blockInterp(16, 16);
-    dim3 gridInterp((nx + 15) / 16, (ny + 15) / 16);
+    dim3 blockInterp(32, 8);
+    dim3 gridInterp((nx + 31) / 32, (ny + 7) / 8);
 
     for (int iframe = 0; iframe < n_frames; iframe++) {
         const float *d_Iframe = d_Iframes + (size_t)iframe * ny * nx;

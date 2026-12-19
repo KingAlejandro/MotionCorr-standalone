@@ -72,6 +72,8 @@ static std::atomic<unsigned long long> s_global_gain_generation{1};
 #include "src/renderEER.h"
 #include "src/stage_profile.h"
 #include "src/frame_buffer_pool.h"
+#include "src/tiff_movie_reader.h"
+#include "src/movie_prefetcher.h"
 
 //#define TIMING
 #ifdef TIMING
@@ -1046,6 +1048,29 @@ void MotioncorrRunner::run()
 	// main thread computes movie N+1. See src/output_writer.h for the order,
 	// fail-closed and memory-bound properties this relies on.
 	output_writer = std::unique_ptr<OutputWriter>(new OutputWriter(!sync_output));
+
+	// Bounded 2-slot pinned compact staging + 1-movie background prefetcher.
+	// Overlaps Movie N+1 CPU decode with Movie N GPU compute while capping
+	// host staging memory via MOTIONCORR_PREFETCH_MAX_MB (default 1024 MiB).
+	const int max_io = (max_io_threads > 0 && n_threads > max_io_threads) ? max_io_threads : n_threads;
+	const bool allow_pinned_stage = do_own && use_gpu && !early_binning &&
+	                                ingest_mode != INGEST_FLOAT && ingest_mode != INGEST_NVCOMP;
+	const bool allow_bg_prefetch = allow_pinned_stage && fn_micrographs.size() > 1 && max_io >= 2;
+	std::unique_ptr<mc_prefetch::MoviePrefetcher> prefetcher_owner(
+		new mc_prefetch::MoviePrefetcher(max_io, allow_pinned_stage, allow_bg_prefetch));
+	struct PrefetcherScope {
+		mc_prefetch::MoviePrefetcher *&slot;
+		mc_prefetch::PrefetchedMovie *&prefetched;
+		std::function<void()> &kick;
+		~PrefetcherScope() {
+			if (slot) slot->cancelAndJoin();
+			slot = nullptr;
+			prefetched = nullptr;
+			kick = nullptr;
+		}
+	} prefetcher_scope{active_prefetcher, active_prefetched, launch_next_prefetch};
+	active_prefetcher = prefetcher_owner.get();
+
 	StageProfile::instance().setNote("host_allocator", host_allocator_mode);
 	StageProfile::instance().beginRun();
 
@@ -1061,10 +1086,8 @@ void MotioncorrRunner::run()
 		// Abort through the pipeline_control system
 		if (pipeline_control_check_abort_job())
 		{
-			// exit() does not unwind, so the writer thread would be cut off
-			// mid-product. Resume would reject the truncated file, but there
-			// is no reason to leave one: the previous movie's writes are
-			// milliseconds from done.
+			// exit() does not unwind, so drain background threads before exit.
+			if (active_prefetcher) active_prefetcher->cancelAndJoin();
 			if (output_writer) output_writer->drain();
 			exit(RELION_EXIT_ABORTED);
 		}
@@ -1072,25 +1095,76 @@ void MotioncorrRunner::run()
 		if (!do_own && !do_motioncor2)
 			REPORT_ERROR("Bug: by now it should be clear whether to use MotionCor2 or own implementation ...");
 		bool result = false;
+		mc_prefetch::PrefetchedMovie prefetched_holder;
 		// Before header parsing, so a movie that fails to open is still recorded.
 		StageProfile::instance().beginMovie(imic, fn_micrographs[imic]);
 		try
 		{
 			if (!fn_eer_gain_reference.empty())
 				fn_gain_reference = EERRenderer::isEER(fn_micrographs[imic]) ? fn_eer_gain_reference : regular_gain;
+			const bool has_prefetched =
+				active_prefetcher && active_prefetcher->takePrefetched(imic, prefetched_holder);
+			if (has_prefetched && prefetched_holder.error)
+				std::rethrow_exception(prefetched_holder.error);
+
+			const int exp_frames = (imic < (long int)expected_frames_micrographs.size())
+			                     ? expected_frames_micrographs[imic] : expected_frames;
 			// Header parsing is also a per-movie failure, not a batch abort.
-			Micrograph mic(fn_micrographs[imic], fn_gain_reference, bin_factor, eer_upsampling, eer_grouping);
-			int exp_frames = (imic < (long int)expected_frames_micrographs.size()) ? expected_frames_micrographs[imic] : expected_frames;
-			if (exp_frames > 0 && mic.getNframes() != exp_frames)
-			{
-				REPORT_ERROR("Movie " + fn_micrographs[imic] + " frame count mismatch: expected " +
-				             integerToString(exp_frames) + " frames, but decoded " +
-				             integerToString(mic.getNframes()) + " frames.");
+			std::unique_ptr<Micrograph> mic_owner;
+			if (has_prefetched && prefetched_holder.ready && prefetched_holder.mic) {
+				mic_owner = std::move(prefetched_holder.mic);
+			} else {
+				mic_owner = std::make_unique<Micrograph>(
+					fn_micrographs[imic], fn_gain_reference, bin_factor, eer_upsampling, eer_grouping);
+				if (exp_frames > 0 && mic_owner->getNframes() != exp_frames)
+				{
+					REPORT_ERROR("Movie " + fn_micrographs[imic] + " frame count mismatch: expected " +
+					             integerToString(exp_frames) + " frames, but decoded " +
+					             integerToString(mic_owner->getNframes()) + " frames.");
+				}
 			}
+			Micrograph &mic = *mic_owner;
 			mic.pre_exposure = pre_exposure + pre_exposure_micrographs[imic];
 			obsModel.opticsMdt.getValue(EMDL_CTF_VOLTAGE, voltage, optics_group_micrographs[imic]-1);
 			obsModel.opticsMdt.getValue(EMDL_MICROGRAPH_ORIGINAL_PIXEL_SIZE, angpix, optics_group_micrographs[imic]-1);
+
+			active_prefetched = (has_prefetched && prefetched_holder.ready) ? &prefetched_holder : nullptr;
+			launch_next_prefetch = nullptr;
+			if (active_prefetcher && active_prefetcher->backgroundEnabled() &&
+			    imic + 1 < (long int)fn_micrographs.size()) {
+				const long int next_imic = imic + 1;
+				mc_prefetch::PrefetchRequest req;
+				req.movie_index = next_imic;
+				req.fn_mic = fn_micrographs[next_imic];
+				req.fn_gain = (!fn_eer_gain_reference.empty() && EERRenderer::isEER(req.fn_mic))
+				            ? fn_eer_gain_reference : regular_gain;
+				req.bin_factor = bin_factor;
+				req.eer_upsampling = eer_upsampling;
+				req.eer_grouping = eer_grouping;
+				req.first_frame_sum = first_frame_sum;
+				req.last_frame_sum = last_frame_sum;
+				req.group = group;
+				req.expected_frames = (next_imic < (long int)expected_frames_micrographs.size())
+				                    ? expected_frames_micrographs[next_imic] : expected_frames;
+				// Leave 1 core free for the GPU main thread (and 2 when >=12 threads
+				// so OutputWriter also avoids competing with patch alignment).
+				req.n_threads = (max_io >= 12) ? (max_io - 2) : std::max(1, max_io - 1);
+#if defined(_NVCOMP_ENABLED)
+				req.skip_deflate_u16_for_nvcomp = (ingest_mode != INGEST_COMPACT);
+#else
+				req.skip_deflate_u16_for_nvcomp = false;
+#endif
+				launch_next_prefetch = [this, req]() {
+					if (!active_prefetcher) return;
+					const size_t active_cap = active_prefetcher->activeSlot().capacity();
+					if (active_cap > 0 && active_prefetcher->ensureSpareSlot(active_cap))
+						active_prefetcher->startPrefetch(req);
+				};
+			}
+
 			result = do_own ? executeOwnMotionCorrection(mic, exp_frames) : executeMotioncor2(mic);
+			active_prefetched = nullptr;
+			launch_next_prefetch = nullptr;
 			MC_STAGE("submit model and plot");
 			if (result) {
 				RCTIC(TIMING_SAVE_MODEL_PLOT);
@@ -1112,6 +1186,8 @@ void MotioncorrRunner::run()
 		}
 		catch (RelionError &XE)
 		{
+			active_prefetched = nullptr;
+			launch_next_prefetch = nullptr;
 			// Retain successful per-movie outputs, but fail the job and withhold
 			// joint STAR/PDF outputs if any movie failed.
 			std::cerr << XE;
@@ -1123,6 +1199,7 @@ void MotioncorrRunner::run()
 			movie_failed[imic] = 1;
 		collectWriteFailures(movie_failed);
 	}
+	if (active_prefetcher) active_prefetcher->cancelAndJoin();
 
 	// Every product is on disk and closed after this, which the joint STAR
 	// scan below depends on: it decides membership from exists(fn_avg).
@@ -2190,6 +2267,22 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	NativeU8MovieStaging u8_staging;
 	NativeS16MovieStaging s16_staging;
 	NativeS8MovieStaging s8_staging;
+	// If frames alias the prefetcher's reusable pinned activeSlot(), unbind
+	// them on any exit before the frame vectors are destroyed.
+	bool pinned_active_bound = false;
+	auto unbind_pinned_active = [&]() {
+		if (!pinned_active_bound || !active_prefetcher) return;
+		mc_prefetch::CompactStagingSlot &slot = active_prefetcher->activeSlot();
+		slot.unbind(Iframes_u16);
+		slot.unbind(Iframes_u8);
+		slot.unbind(Iframes_s16);
+		slot.unbind(Iframes_s8);
+		pinned_active_bound = false;
+	};
+	struct PinnedActiveGuard {
+		std::function<void()> fn;
+		~PinnedActiveGuard() { fn(); }
+	} pinned_active_guard{unbind_pinned_active};
 	std::vector<int> frames; // 0-indexed
 
 	RFLOAT output_angpix = angpix * bin_factor;
@@ -2198,9 +2291,19 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	const int hotpixel_sigma = 6;
 	const int fit_rmsd_threshold = 10; // px
 	int nx, ny, nn;
+	const bool prefetched_available =
+		(active_prefetched != nullptr && active_prefetched->ready && !isCompressedMRC);
+	int head_datatype = Unknown_Type;
 
 	// Check image size
-	if (isEER)
+	if (prefetched_available)
+	{
+		nx = active_prefetched->nx;
+		ny = active_prefetched->ny;
+		nn = active_prefetched->nn;
+		head_datatype = active_prefetched->data_type;
+	}
+	else if (isEER)
 	{
 		renderer.read(fn_mic, eer_upsampling);
 		nx = renderer.getWidth(); ny = renderer.getHeight();
@@ -2216,7 +2319,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	{
 		Ihead.read(fn_mic, false, -1, false, true); // select_img -1, mmap false, is_2D true
 		nx = XSIZE(Ihead()); ny = YSIZE(Ihead()); nn = NSIZE(Ihead());
-
+		head_datatype = Ihead.dataType();
 	}
 
 	if (effective_expected_frames > 0 && nn != effective_expected_frames)
@@ -2286,8 +2389,10 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	RCTIC(TIMING_READ_GAIN);
 	// Bound to the cached array; empty when no gain was requested.
 	static const MultidimArray<float> no_gain;
+	EERRenderer &active_eer_renderer =
+		(prefetched_available && active_prefetched->eer_renderer) ? *active_prefetched->eer_renderer : renderer;
 	const MultidimArray<float> &Igain = (fn_gain_reference != "")
-	                                  ? gainReferenceFor(isEER, renderer, nx, ny)
+	                                  ? gainReferenceFor(isEER, active_eer_renderer, nx, ny)
 	                                  : no_gain;
 	if (fn_gain_reference != "") {
 		// Checked on every movie, hit or miss. This is the only guard that the
@@ -2370,6 +2475,8 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	if (use_gpu && !early_binning) {
 		StageScope session_scope("session setup");
 		movie_session = std::make_unique<CudaMovieSession>(nx, ny, n_frames, gpu_id, logfile);
+		if (fn_micrographs.size() > 1)
+			movie_session->setRetainAlignmentPlans(true);
 		// The device gain copy may outlive this session; the generation is what
 		// makes reusing it safe across movies. It is only an identity because
 		// gainReferenceFor() ran earlier in this function, for this movie's
@@ -2447,18 +2554,75 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	// one. So a group holds at most eer_grouping counts, or 4 * eer_grouping at
 	// upsampling -1. Anything that could exceed uint16 stays on the float path,
 	// because the renderer's ++ would wrap silently.
+	bool used_prefetched_frames = false;
+	auto bind_compact_buffer = [&](auto &vec, auto &fallback_staging, size_t elem_bytes, size_t &staged_bytes_out) {
+		size_t stride = 0, want = 0;
+		if (active_prefetcher &&
+		    mc_prefetch::CompactStagingSlot::computeBytes(n_frames, ny, nx, elem_bytes, stride, want) &&
+		    active_prefetcher->ensureActiveSlot(want) &&
+		    active_prefetcher->activeSlot().bind(vec, n_frames, ny, nx)) {
+			pinned_active_bound = true;
+			staged_bytes_out = want;
+		} else {
+			fallback_staging.bind(vec, n_frames, ny, nx);
+			staged_bytes_out = fallback_staging.bytes();
+		}
+	};
 	const long long eer_max_count = (long long)eer_grouping * (eer_upsampling == -1 ? 4 : 1);
 	const bool eer_fits_u16 = isEER && eer_max_count <= 65535;
 	if (isEER && !eer_fits_u16 && ingest_mode != INGEST_FLOAT && movie_session)
 		logfile << "EER grouping " << eer_grouping << " at upsampling " << eer_upsampling
 		        << " can exceed 65535 counts per pixel; using the float movie." << std::endl;
-	if (ingest_mode != INGEST_FLOAT &&
+	if (prefetched_available && ingest_mode != INGEST_FLOAT && !nvcomp_ingested && movie_session) {
+		const char *width_name = "";
+		switch (active_prefetched->kind) {
+		case mc_prefetch::CompactKind::U16:
+			compact_stage = COMPACT_U16;
+			Iframes_u16.swap(active_prefetched->frames_u16);
+			width_name = "unsigned 16-bit";
+			break;
+		case mc_prefetch::CompactKind::S16:
+			compact_stage = COMPACT_S16;
+			Iframes_s16.swap(active_prefetched->frames_s16);
+			width_name = "signed 16-bit";
+			break;
+		case mc_prefetch::CompactKind::S8:
+			compact_stage = COMPACT_S8;
+			Iframes_s8.swap(active_prefetched->frames_s8);
+			width_name = "signed 8-bit";
+			break;
+		case mc_prefetch::CompactKind::U8:
+			compact_stage = COMPACT_U8;
+			Iframes_u8.swap(active_prefetched->frames_u8);
+			width_name = "unsigned 8-bit";
+			break;
+		default:
+			break;
+		}
+		if (compact_stage != COMPACT_NONE) {
+			pinned_active_bound = true;
+			active_prefetched->slot = nullptr; // ownership of bound aliases transferred
+			used_prefetched_frames = true;
+			logfile << "Staging this movie as native " << width_name
+			        << "; the integer to float "
+			        << "expansion and the gain are applied on the device; host staging is one "
+			        << "mapping of " << active_prefetched->staged_bytes << " bytes for " << n_frames
+			        << " x " << nx << " x " << ny << " samples, released before any float "
+			        << "movie is materialized." << std::endl;
+		}
+	} else if (prefetched_available) {
+		// Resident CUDA session unavailable or float/nvCOMP forced: release
+		// prefetched compact aliases before reading on the fallback path.
+		active_prefetched->reset();
+	}
+	if (!used_prefetched_frames && ingest_mode != INGEST_FLOAT &&
 	    !nvcomp_ingested && movie_session && eer_fits_u16) {
 		compact_stage = COMPACT_U16;
-		u16_staging.bind(Iframes_u16, n_frames, ny, nx);
+		size_t staged_bytes = 0;
+		bind_compact_buffer(Iframes_u16, u16_staging, sizeof(unsigned short), staged_bytes);
 		logfile << "Staging this movie as native unsigned 16-bit; the integer to float "
 		        << "expansion and the gain are applied on the device; host staging is one "
-		        << "mapping of " << u16_staging.bytes() << " bytes for " << n_frames
+		        << "mapping of " << staged_bytes << " bytes for " << n_frames
 		        << " x " << nx << " x " << ny << " samples, released before any float "
 		        << "movie is materialized." << std::endl;
 	}
@@ -2467,38 +2631,34 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	// Those two are staged in their own signed type, so the device sign-extends
 	// exactly as castPage2T does on the host. Float MRC gains nothing from staging.
 	const bool compact_tif = ((FileName)fn_mic.getFileFormat()).contains("tif") &&
-	                         (Ihead.dataType() == UShort || Ihead.dataType() == UChar);
+	                         (head_datatype == UShort || head_datatype == UChar);
 	const bool compact_mrc = ((FileName)fn_mic.getFileFormat()).contains("mrc") &&
-	                         (Ihead.dataType() == UShort || Ihead.dataType() == SChar ||
-	                          Ihead.dataType() == SShort);
-	if (ingest_mode != INGEST_FLOAT &&
+	                         (head_datatype == UShort || head_datatype == SChar ||
+	                          head_datatype == SShort);
+	if (!used_prefetched_frames && ingest_mode != INGEST_FLOAT &&
 	    !nvcomp_ingested && movie_session && !isEER && !isCompressedMRC &&
 	    (compact_tif || compact_mrc)) {
 		size_t staged_bytes = 0;
 		const char *width_name = "";
-		switch (Ihead.dataType()) {
+		switch (head_datatype) {
 		case UShort:
 			compact_stage = COMPACT_U16;
-			u16_staging.bind(Iframes_u16, n_frames, ny, nx);
-			staged_bytes = u16_staging.bytes();
+			bind_compact_buffer(Iframes_u16, u16_staging, sizeof(unsigned short), staged_bytes);
 			width_name = "unsigned 16-bit";
 			break;
 		case SShort:
 			compact_stage = COMPACT_S16;
-			s16_staging.bind(Iframes_s16, n_frames, ny, nx);
-			staged_bytes = s16_staging.bytes();
+			bind_compact_buffer(Iframes_s16, s16_staging, sizeof(short), staged_bytes);
 			width_name = "signed 16-bit";
 			break;
 		case SChar:
 			compact_stage = COMPACT_S8;
-			s8_staging.bind(Iframes_s8, n_frames, ny, nx);
-			staged_bytes = s8_staging.bytes();
+			bind_compact_buffer(Iframes_s8, s8_staging, sizeof(signed char), staged_bytes);
 			width_name = "signed 8-bit";
 			break;
 		default:
 			compact_stage = COMPACT_U8;
-			u8_staging.bind(Iframes_u8, n_frames, ny, nx);
-			staged_bytes = u8_staging.bytes();
+			bind_compact_buffer(Iframes_u8, u8_staging, sizeof(unsigned char), staged_bytes);
 			width_name = "unsigned 8-bit";
 			break;
 		}
@@ -2608,9 +2768,29 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	RCTIC(TIMING_READ_MOVIE);
 	bool do_host_read = true;
 #ifdef _CUDA_ENABLED
-	if (nvcomp_ingested) do_host_read = false;
+	if (nvcomp_ingested || used_prefetched_frames) do_host_read = false;
 #endif
 	if (do_host_read) {
+		// Fast single-open, strip-parallel TIFF reader (Deflate/LZW/Uncompressed).
+		// Falls back unconditionally to LibTIFF's per-frame Image::read() on any
+		// unsupported tag or corrupt/truncated strip.
+		bool fast_tiff_done = false;
+		if (!isEER && !isCompressedMRC) {
+			mc_tiff::TeamExecutor exec = active_prefetcher ? active_prefetcher->teamExecutor() : nullptr;
+#ifdef _CUDA_ENABLED
+			if (compact_stage == COMPACT_U16)
+				fast_tiff_done = mc_tiff::readTiffMovieFrames(fn_mic, frames, nx, ny, Iframes_u16, n_io_threads, exec);
+			else if (compact_stage == COMPACT_U8)
+				fast_tiff_done = mc_tiff::readTiffMovieFrames(fn_mic, frames, nx, ny, Iframes_u8, n_io_threads, exec);
+			else if (compact_stage == COMPACT_S16)
+				fast_tiff_done = mc_tiff::readTiffMovieFrames(fn_mic, frames, nx, ny, Iframes_s16, n_io_threads, exec);
+			else if (compact_stage == COMPACT_S8)
+				fast_tiff_done = mc_tiff::readTiffMovieFrames(fn_mic, frames, nx, ny, Iframes_s8, n_io_threads, exec);
+			else
+#endif
+				fast_tiff_done = mc_tiff::readTiffMovieFrames(fn_mic, frames, nx, ny, Iframes, n_io_threads, exec);
+		}
+		if (!fast_tiff_done) {
 		// Every reader here can REPORT_ERROR on a damaged movie, and an exception
 		// that leaves an OpenMP structured block is undefined behaviour: the runtime
 		// calls std::terminate, so one truncated movie used to abort the whole run
@@ -2668,8 +2848,23 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		}
 		if (isCompressedMRC && n_frames == nn)
 			compressedMRCreader.finish();
+		}
 	}
 	RCTOC(TIMING_READ_MOVIE);
+#ifdef _CUDA_ENABLED
+	// Register the active compact staging slot once per slot lifetime now that
+	// its pages have been parallel-faulted by decoding (eliminates serial page
+	// faulting inside cudaHostRegister and avoids Linux THP compaction stalls).
+	if (pinned_active_bound && active_prefetcher)
+		active_prefetcher->pinActiveSlot();
+	// Movie N's host frames are ready and GPU work is about to start; overlap
+	// Movie N+1's CPU decode into the spare pinned slot with Movie N on the GPU.
+	if (launch_next_prefetch && movie_session && !nvcomp_ingested &&
+	    compact_stage != COMPACT_NONE && pinned_active_bound) {
+		launch_next_prefetch();
+		launch_next_prefetch = nullptr;
+	}
+#endif
 	MC_STAGE("allocate host sum");
 
 	// Issue #85 lane C: every path other than the resident device one consumes float
@@ -2694,9 +2889,10 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 				for (long int pixel = 0; pixel < (long int)num_pixels; pixel++)
 					dst[pixel] = (float)src[pixel];
 				native[iframe].clear();
-				staging.discardThrough(iframe + 1);
+				if (!pinned_active_bound) staging.discardThrough(iframe + 1);
 			}
-			staging.release();
+			if (pinned_active_bound) unbind_pinned_active();
+			else staging.release();
 		};
 		switch (compact_stage) {
 		case COMPACT_U8:  widen(Iframes_u8, u8_staging);     break;
@@ -2719,11 +2915,15 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		// still holds is added to that. munmap makes the release unconditional, so
 		// this no longer depends on an allocator returning arena pages.
 		const CompactStage was = compact_stage;
-		switch (was) {
-		case COMPACT_U8:  u8_staging.release();  break;
-		case COMPACT_U16: u16_staging.release(); break;
-		case COMPACT_S8:  s8_staging.release();  break;
-		default:          s16_staging.release(); break;
+		if (pinned_active_bound) {
+			unbind_pinned_active();
+		} else {
+			switch (was) {
+			case COMPACT_U8:  u8_staging.release();  break;
+			case COMPACT_U16: u16_staging.release(); break;
+			case COMPACT_S8:  s8_staging.release();  break;
+			default:          s16_staging.release(); break;
+			}
 		}
 		compact_stage = COMPACT_NONE;
 		logfile << "Released native " << compactStageName(was)
@@ -3580,7 +3780,9 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	RCTIC(TIMING_GLOBAL_IFFT);
 	bool cuda_global_ifft_done = false;
 #ifdef _CUDA_ENABLED
-	if (movie_session) {
+	if (!need_real_space_before_dw && (movie_session || use_gpu)) {
+		cuda_global_ifft_done = true;
+	} else if (movie_session) {
 		logfile << "Reconstructing globally aligned frames (CUDA in-VRAM)..." << std::endl;
 		cuda_global_ifft_done = movie_session->computeGlobalInverseFFT();
 	} else if (use_gpu) {

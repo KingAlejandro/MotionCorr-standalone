@@ -39,6 +39,11 @@
 
 class EERRenderer;
 
+namespace mc_prefetch {
+class MoviePrefetcher;
+struct PrefetchedMovie;
+}
+
 #ifdef _CUDA_ENABLED
 #include <cufft.h>
 #include "src/acc/cuda/cuda_movie_session.h"
@@ -365,6 +370,12 @@ private:
 	// not run() keeps the plain serial behaviour.
 	std::unique_ptr<OutputWriter> output_writer;
 	long int output_movie_index = -1;
+
+	// Run-scoped bounded 2-slot pinned compact staging & 1-movie prefetcher.
+	// Non-owning pointers populated only for the duration of run().
+	mc_prefetch::MoviePrefetcher *active_prefetcher = nullptr;
+	mc_prefetch::PrefetchedMovie *active_prefetched = nullptr;
+	std::function<void()> launch_next_prefetch;
 
 	// Hand one output product to the writer, or write it here when there is
 	// none. Products of one movie are written in submission order.

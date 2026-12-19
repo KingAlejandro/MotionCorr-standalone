@@ -49,6 +49,10 @@ struct DoseWeightScratch {
     // that nothing else uses during the call. When set it replaces the single
     // allocation: nothing is allocated or freed for the four buffers.
     char *block = nullptr;
+    // Optional caller-owned float plane (nfy * nfx floats) to cache Grant &
+    // Grigorieff Ne(dinv) across frames so applyDoseWeightKernel avoids 24x
+    // redundant powf() evaluations. Exact same IEEE-754 Ne values.
+    float *ne = nullptr;
 };
 
 namespace mc_cuda {

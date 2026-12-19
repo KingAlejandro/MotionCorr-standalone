@@ -355,6 +355,11 @@ public:
     int getDeviceId() const { return device_id; }
     bool isInitialized() const { return is_initialized; }
 
+    // Opt-in multi-movie retention of patch preparation & batched alignment
+    // plans/workspaces in the worker pool. Default false so standalone unit
+    // tests keep fresh per-session allocation counts.
+    void setRetainAlignmentPlans(bool retain) { retain_alignment_plans_ = retain; }
+
 private:
     // The shared body of the four native-sample overloads above. Private: callers
     // name the sample type through the overloads, so a width cannot be mapped to
@@ -462,6 +467,7 @@ private:
     // lent out as scratch; every reader of d_Iframes refuses while it is set.
     const char *real_frames_invalid_reason = nullptr;
     bool refuseInvalidRealFrames(const char *operation);
+    bool retain_alignment_plans_ = false;
 };
 
 #endif // _CUDA_ENABLED

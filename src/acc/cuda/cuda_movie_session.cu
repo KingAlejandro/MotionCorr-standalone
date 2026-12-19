@@ -148,7 +148,7 @@ __global__ void convertGainAndAccumulateNativeKernel(
     if (pixel >= num_pixels) return;
 
     float val = (float)d_src[pixel];
-    if (apply_gain) val = __fmul_rn(val, d_gain[pixel]);
+    if (apply_gain) val = __fmul_rn(val, __ldg(&d_gain[pixel]));
     // Unconditional, unlike the float kernel: there the H2D copy had already
     // deposited the frame, so a no-gain movie needed no store. Here the device
     // buffer holds nothing until this line runs.
@@ -375,6 +375,103 @@ __global__ void cropAndGroupPatchResidentKernel(
 
     size_t dst_idx = (size_t)igroup * patch_stride + (size_t)py * patch_w + px;
     d_Ipatches[dst_idx] = sum;
+}
+
+// Worker-lifetime retained BatchedPatchAlignmentWorkspace and 2-stream H2D
+// transfer resources for multi-movie runs. Registered with
+// CudaWorkerPlanPool::extra_drop_fn so dropAll() / retire() tears everything
+// down on any failure, poison, or thread exit.
+struct TransferStreams {
+    int device_id = -1;
+    bool initialized = false;
+    cudaStream_t copy_stream = nullptr;
+    cudaStream_t compute_stream = nullptr;
+    cudaEvent_t ev_h2d[2] = {nullptr, nullptr};
+    cudaEvent_t ev_kern[2] = {nullptr, nullptr};
+
+    ~TransferStreams() { (void)drop(nullptr); }
+
+    bool ensure(int device, CudaFailureState *failure) {
+        if (initialized && device_id == device) return true;
+        if (!drop(failure)) return false;
+        cudaError_t err = cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
+        if (err == cudaSuccess)
+            err = cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking);
+        for (int i = 0; i < 2 && err == cudaSuccess; ++i)
+            err = cudaEventCreateWithFlags(&ev_h2d[i], cudaEventDisableTiming);
+        for (int i = 0; i < 2 && err == cudaSuccess; ++i)
+            err = cudaEventCreateWithFlags(&ev_kern[i], cudaEventDisableTiming);
+        if (err != cudaSuccess) {
+            if (failure) failure->record(err, "TransferStreams ensure", __LINE__);
+            device_id = device;
+            (void)drop(failure);
+            return false;
+        }
+        device_id = device;
+        initialized = true;
+        return true;
+    }
+
+    bool drop(CudaFailureState *failure = nullptr) {
+        const bool any = copy_stream || compute_stream ||
+                         ev_h2d[0] || ev_h2d[1] || ev_kern[0] || ev_kern[1];
+        initialized = false;
+        if (!any) { device_id = -1; return true; }
+        mc_cuda::RetirementContext context(device_id, failure, "dropTransferStreams");
+        if (!context.selected()) return false;
+        bool ok = true;
+        auto destroy_stream = [&](cudaStream_t &s) {
+            if (!s) return;
+            cudaStream_t owned = s; s = nullptr;
+            const cudaError_t err = cudaStreamDestroy(owned);
+            if (err != cudaSuccess) {
+                ok = false;
+                if (failure) failure->record(err, "dropTransferStreams stream", __LINE__);
+            }
+        };
+        auto destroy_event = [&](cudaEvent_t &e) {
+            if (!e) return;
+            cudaEvent_t owned = e; e = nullptr;
+            const cudaError_t err = cudaEventDestroy(owned);
+            if (err != cudaSuccess) {
+                ok = false;
+                if (failure) failure->record(err, "dropTransferStreams event", __LINE__);
+            }
+        };
+        destroy_stream(copy_stream);
+        destroy_stream(compute_stream);
+        for (int i = 0; i < 2; ++i) destroy_event(ev_h2d[i]);
+        for (int i = 0; i < 2; ++i) destroy_event(ev_kern[i]);
+        device_id = -1;
+        return context.finish(ok);
+    }
+};
+
+struct RetainedBatchedPatchCache {
+    BatchedPatchAlignmentWorkspace workspace;
+    TransferStreams transfer_streams;
+    ~RetainedBatchedPatchCache() {
+        (void)transfer_streams.drop(nullptr);
+        (void)workspace.release();
+    }
+};
+
+static bool dropRetainedBatchedPatch(void *ctx, CudaFailureState *failure) {
+    RetainedBatchedPatchCache *cache = static_cast<RetainedBatchedPatchCache *>(ctx);
+    if (!cache) return true;
+    const bool ts_ok = cache->transfer_streams.drop(failure);
+    cache->workspace.setFailureState(failure);
+    const bool ws_ok = cache->workspace.release();
+    cache->workspace.setFailureState(nullptr);
+    return ts_ok && ws_ok;
+}
+
+static RetainedBatchedPatchCache &getRetainedBatchedPatchCache() {
+    static thread_local RetainedBatchedPatchCache cache;
+    mc_cuda::CudaWorkerPlanPool &pool = mc_cuda::getWorkerPlanPool();
+    pool.extra_drop_fn = &dropRetainedBatchedPatch;
+    pool.extra_drop_ctx = &cache;
+    return cache;
 }
 
 } // anonymous namespace
@@ -886,47 +983,114 @@ bool CudaMovieSession::applyGainDefectsAndSumNative(
     const size_t sz_real = num_pixels * sizeof(float);
     const size_t sz_native = num_pixels * sizeof(T);
 
-    // One frame, not one movie. A whole-movie native device buffer would add
-    // 0.637 GiB (uint16) to the high-water mark for this geometry and turn a host
-    // -memory saving into a VRAM cost; a single frame adds 27 MiB for the duration
-    // of this call. Owned locally so the bare `return false` in HANDLE_ERROR frees it.
-    T *stage = nullptr;
-    mc_cuda::ScopedDeviceMemory<1> stage_owner(&failure_state);
-    HANDLE_ERROR(cudaMalloc((void**)&stage, sz_native));
-    stage_owner.add(stage);
-
+    // Double-buffered 2-stream async H2D + gain/sum pipeline.
+    // d_Fframes is dead before computeGlobalForwardFFT() (guarded by
+    // fourier_guard), so we borrow 2 frame-sized staging slots from it with
+    // zero extra VRAM and zero cudaMalloc/cudaFree per movie. When d_Fframes is
+    // unavailable or too small (e.g., 1-frame movies), fall back to a single
+    // scoped cudaMalloc buffer.
     bool apply_gain = (gain_ref != nullptr);
     if (!ensureDeviceGain(gain_ref, sz_real)) return false;
 
-    // The accumulator starts at +0.0f exactly as `float sum = 0.0f` does. Seeding
-    // frame 0 with a plain store instead would differ for a -0.0f product, which
-    // a zero sample against a negative gain entry can produce.
-    HANDLE_ERROR(cudaMemset(d_Isum, 0, sz_real));
+    T *stage[2] = {nullptr, nullptr};
+    int n_stage_slots = 0;
+    mc_cuda::ScopedDeviceMemory<1> stage_owner(&failure_state);
+    struct PreFftScratchGuard {
+        decltype(fourier_guard) *guard = nullptr;
+        ~PreFftScratchGuard() { if (guard) guard->finishIngestScratch(); }
+    } scratch_guard;
+
+    if (d_Fframes && fourier_guard.beginIngestScratch()) {
+        scratch_guard.guard = &fourier_guard;
+        mc_cuda::DeviceScratchArena arena(
+            d_Fframes, (size_t)n_frames * (size_t)ny * (size_t)nfx * sizeof(cufftComplex));
+        T *s0 = static_cast<T *>(arena.alloc(sz_native, 256));
+        T *s1 = static_cast<T *>(arena.alloc(sz_native, 256));
+        if (s0 && s1) {
+            stage[0] = s0;
+            stage[1] = s1;
+            n_stage_slots = 2;
+        } else if (s0) {
+            stage[0] = s0;
+            n_stage_slots = 1;
+        } else {
+            scratch_guard.guard->finishIngestScratch();
+            scratch_guard.guard = nullptr;
+        }
+    }
+    if (n_stage_slots == 0) {
+        HANDLE_ERROR(cudaMalloc((void**)&stage[0], sz_native));
+        stage_owner.add(stage[0]);
+        n_stage_slots = 1;
+    }
 
     const int block = 256;
     const int grid = (int)((num_pixels + block - 1) / block);
-    for (int iframe = 0; iframe < n_frames; iframe++) {
-        // Per-frame upload keeps the same failure granularity as the float path:
-        // a fault names a frame index and leaves the rest untransferred.
-        HANDLE_ERROR(cudaMemcpy(stage, raw_frames[iframe]().data, sz_native,
-                                cudaMemcpyHostToDevice));
-        convertGainAndAccumulateNativeKernel<T><<<grid, block>>>(
-            stage, d_Iframes + (size_t)iframe * num_pixels, d_Isum, d_gain,
-            num_pixels, apply_gain);
-        HANDLE_ERROR(cudaGetLastError());
-        // The blocking cudaMemcpy above is the reuse barrier for stage.ptr: it is
-        // issued on the same (default) stream as the kernel, so frame i+1's copy
-        // cannot start writing the buffer until frame i's kernel has retired.
-    }
 
-    if (download_sum) {
-        unaligned_sum.reshape(ny, nx);
-        HANDLE_ERROR(cudaMemcpy(unaligned_sum.data, d_Isum, sz_real, cudaMemcpyDeviceToHost));
+    TransferStreams &ts = getRetainedBatchedPatchCache().transfer_streams;
+    const bool use_async_2stream = (n_stage_slots == 2 && n_frames > 1 && ts.ensure(device_id, &failure_state));
+
+    if (use_async_2stream) {
+        // Ensure both streams drain before releasing scratch on any early exit.
+        struct StreamDrainGuard {
+            cudaStream_t s0, s1;
+            bool active = true;
+            ~StreamDrainGuard() {
+                if (!active) return;
+                (void)cudaStreamSynchronize(s0);
+                (void)cudaStreamSynchronize(s1);
+            }
+        } drain_guard{ts.copy_stream, ts.compute_stream, true};
+
+        // The accumulator starts at +0.0f exactly as `float sum = 0.0f` does.
+        HANDLE_ERROR(cudaMemsetAsync(d_Isum, 0, sz_real, ts.compute_stream));
+
+        for (int iframe = 0; iframe < n_frames; iframe++) {
+            const int slot = iframe & 1;
+            if (iframe >= 2) {
+                HANDLE_ERROR(cudaStreamWaitEvent(ts.copy_stream, ts.ev_kern[slot], 0));
+            }
+            HANDLE_ERROR(cudaMemcpyAsync(stage[slot], raw_frames[iframe]().data, sz_native,
+                                         cudaMemcpyHostToDevice, ts.copy_stream));
+            HANDLE_ERROR(cudaEventRecord(ts.ev_h2d[slot], ts.copy_stream));
+
+            HANDLE_ERROR(cudaStreamWaitEvent(ts.compute_stream, ts.ev_h2d[slot], 0));
+            convertGainAndAccumulateNativeKernel<T><<<grid, block, 0, ts.compute_stream>>>(
+                stage[slot], d_Iframes + (size_t)iframe * num_pixels, d_Isum, d_gain,
+                num_pixels, apply_gain);
+            HANDLE_ERROR(cudaGetLastError());
+            HANDLE_ERROR(cudaEventRecord(ts.ev_kern[slot], ts.compute_stream));
+        }
+
+        if (download_sum) {
+            unaligned_sum.reshape(ny, nx);
+            HANDLE_ERROR(cudaMemcpyAsync(unaligned_sum.data, d_Isum, sz_real,
+                                         cudaMemcpyDeviceToHost, ts.compute_stream));
+        }
+        HANDLE_ERROR(cudaStreamSynchronize(ts.compute_stream));
+        HANDLE_ERROR(cudaStreamSynchronize(ts.copy_stream));
+        drain_guard.active = false;
     } else {
-        // Same argument as the float path: without the D2H there is no other
-        // synchronisation point, so a fault would surface at an unrelated later
-        // call and bypass the caller's reset-and-fall-back recovery.
-        HANDLE_ERROR(cudaDeviceSynchronize());
+        // The accumulator starts at +0.0f exactly as `float sum = 0.0f` does. Seeding
+        // frame 0 with a plain store instead would differ for a -0.0f product, which
+        // a zero sample against a negative gain entry can produce.
+        HANDLE_ERROR(cudaMemset(d_Isum, 0, sz_real));
+
+        for (int iframe = 0; iframe < n_frames; iframe++) {
+            HANDLE_ERROR(cudaMemcpy(stage[0], raw_frames[iframe]().data, sz_native,
+                                    cudaMemcpyHostToDevice));
+            convertGainAndAccumulateNativeKernel<T><<<grid, block>>>(
+                stage[0], d_Iframes + (size_t)iframe * num_pixels, d_Isum, d_gain,
+                num_pixels, apply_gain);
+            HANDLE_ERROR(cudaGetLastError());
+        }
+
+        if (download_sum) {
+            unaligned_sum.reshape(ny, nx);
+            HANDLE_ERROR(cudaMemcpy(unaligned_sum.data, d_Isum, sz_real, cudaMemcpyDeviceToHost));
+        } else {
+            HANDLE_ERROR(cudaDeviceSynchronize());
+        }
     }
 
     HANDLE_ERROR(stage_owner.releaseAll());
@@ -996,10 +1160,29 @@ bool CudaMovieSession::reduceUnalignedSum(double &sum1, double &sum_abs) {
     const size_t num_pixels = (size_t)ny * nx;
     StatsScratch scratch;
     mc_cuda::ScopedDeviceMemory<3> memory_cleanup(&failure_state);
-    HANDLE_ERROR(cudaMalloc((void**)&scratch.partials, 2 * MC_STATS_BLOCKS * sizeof(double)));
-    memory_cleanup.add(scratch.partials);
-    HANDLE_ERROR(cudaMalloc((void**)&scratch.result, 2 * sizeof(double)));
-    memory_cleanup.add(scratch.result);
+    struct ScratchGuard {
+        decltype(fourier_guard) *guard = nullptr;
+        ~ScratchGuard() { if (guard) guard->finishIngestScratch(); }
+    } scratch_guard;
+    if (d_Fframes && fourier_guard.beginIngestScratch()) {
+        scratch_guard.guard = &fourier_guard;
+        mc_cuda::DeviceScratchArena arena(
+            d_Fframes, (size_t)n_frames * (size_t)ny * (size_t)nfx * sizeof(cufftComplex));
+        scratch.partials = static_cast<double *>(arena.alloc(2 * MC_STATS_BLOCKS * sizeof(double), 256));
+        scratch.result = static_cast<double *>(arena.alloc(2 * sizeof(double), 256));
+        if (!scratch.partials || !scratch.result) {
+            scratch.partials = nullptr;
+            scratch.result = nullptr;
+            scratch_guard.guard->finishIngestScratch();
+            scratch_guard.guard = nullptr;
+        }
+    }
+    if (!scratch.partials) {
+        HANDLE_ERROR(cudaMalloc((void**)&scratch.partials, 2 * MC_STATS_BLOCKS * sizeof(double)));
+        memory_cleanup.add(scratch.partials);
+        HANDLE_ERROR(cudaMalloc((void**)&scratch.result, 2 * sizeof(double)));
+        memory_cleanup.add(scratch.result);
+    }
     sumUnalignedKernel<<<MC_STATS_BLOCKS, MC_STATS_THREADS>>>(
         d_Isum, num_pixels, scratch.partials, scratch.partials + MC_STATS_BLOCKS);
     HANDLE_ERROR(cudaGetLastError());
@@ -1020,10 +1203,29 @@ bool CudaMovieSession::reduceUnalignedSumSqDev(double mean, double &sum2) {
     const size_t num_pixels = (size_t)ny * nx;
     StatsScratch scratch;
     mc_cuda::ScopedDeviceMemory<3> memory_cleanup(&failure_state);
-    HANDLE_ERROR(cudaMalloc((void**)&scratch.partials, MC_STATS_BLOCKS * sizeof(double)));
-    memory_cleanup.add(scratch.partials);
-    HANDLE_ERROR(cudaMalloc((void**)&scratch.result, sizeof(double)));
-    memory_cleanup.add(scratch.result);
+    struct ScratchGuard {
+        decltype(fourier_guard) *guard = nullptr;
+        ~ScratchGuard() { if (guard) guard->finishIngestScratch(); }
+    } scratch_guard;
+    if (d_Fframes && fourier_guard.beginIngestScratch()) {
+        scratch_guard.guard = &fourier_guard;
+        mc_cuda::DeviceScratchArena arena(
+            d_Fframes, (size_t)n_frames * (size_t)ny * (size_t)nfx * sizeof(cufftComplex));
+        scratch.partials = static_cast<double *>(arena.alloc(MC_STATS_BLOCKS * sizeof(double), 256));
+        scratch.result = static_cast<double *>(arena.alloc(sizeof(double), 256));
+        if (!scratch.partials || !scratch.result) {
+            scratch.partials = nullptr;
+            scratch.result = nullptr;
+            scratch_guard.guard->finishIngestScratch();
+            scratch_guard.guard = nullptr;
+        }
+    }
+    if (!scratch.partials) {
+        HANDLE_ERROR(cudaMalloc((void**)&scratch.partials, MC_STATS_BLOCKS * sizeof(double)));
+        memory_cleanup.add(scratch.partials);
+        HANDLE_ERROR(cudaMalloc((void**)&scratch.result, sizeof(double)));
+        memory_cleanup.add(scratch.result);
+    }
     sumSqDevUnalignedKernel<<<MC_STATS_BLOCKS, MC_STATS_THREADS>>>(d_Isum, num_pixels, mean, scratch.partials);
     HANDLE_ERROR(cudaGetLastError());
     combinePartialsKernel<<<1, 1>>>(scratch.partials, MC_STATS_BLOCKS, scratch.result);
@@ -1057,10 +1259,29 @@ bool CudaMovieSession::collectAboveThreshold(
     } scratch;
 
     mc_cuda::ScopedDeviceMemory<3> memory_cleanup(&failure_state);
-    HANDLE_ERROR(cudaMalloc((void**)&scratch.hits, (size_t)capacity * sizeof(int)));
-    memory_cleanup.add(scratch.hits);
-    HANDLE_ERROR(cudaMalloc((void**)&scratch.counters, 3 * sizeof(unsigned int)));
-    memory_cleanup.add(scratch.counters);
+    struct ScratchGuard {
+        decltype(fourier_guard) *guard = nullptr;
+        ~ScratchGuard() { if (guard) guard->finishIngestScratch(); }
+    } scratch_guard;
+    if (d_Fframes && fourier_guard.beginIngestScratch()) {
+        scratch_guard.guard = &fourier_guard;
+        mc_cuda::DeviceScratchArena arena(
+            d_Fframes, (size_t)n_frames * (size_t)ny * (size_t)nfx * sizeof(cufftComplex));
+        scratch.hits = static_cast<int *>(arena.alloc((size_t)capacity * sizeof(int), 256));
+        scratch.counters = static_cast<unsigned int *>(arena.alloc(3 * sizeof(unsigned int), 256));
+        if (!scratch.hits || !scratch.counters) {
+            scratch.hits = nullptr;
+            scratch.counters = nullptr;
+            scratch_guard.guard->finishIngestScratch();
+            scratch_guard.guard = nullptr;
+        }
+    }
+    if (!scratch.hits) {
+        HANDLE_ERROR(cudaMalloc((void**)&scratch.hits, (size_t)capacity * sizeof(int)));
+        memory_cleanup.add(scratch.hits);
+        HANDLE_ERROR(cudaMalloc((void**)&scratch.counters, 3 * sizeof(unsigned int)));
+        memory_cleanup.add(scratch.counters);
+    }
     HANDLE_ERROR(cudaMemset(scratch.counters, 0, 3 * sizeof(unsigned int)));
 
     collectAboveThresholdKernel<<<MC_STATS_BLOCKS, MC_STATS_THREADS>>>(
@@ -2191,7 +2412,53 @@ void *CudaMovieSession::borrowRealFramesForGlobalAlignment(size_t &bytes) {
 
 bool CudaMovieSession::releasePatchAlignmentWorkspace() {
     const bool single = patch_alignment_workspace.release();
-    const bool batched = batched_patch_alignment_workspace.release();
+    // On healthy multi-movie runs with opt-in alignment-plan retention, return
+    // the batched patch workspace and patch R2C plan/buffers to the worker pool
+    // instead of destroying and recreating Bluestein/C2R plans on every movie.
+    bool batched = true;
+    const bool can_retain = retain_alignment_plans_ && is_initialized &&
+                            !failure_state.hasFailed() &&
+                            mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled() &&
+                            !mc_cuda::getWorkerPlanPool().retiredFor(device_id);
+    if (can_retain && batched_patch_alignment_workspace.isValid()) {
+        RetainedBatchedPatchCache &cache = getRetainedBatchedPatchCache();
+        if (cache.workspace.isValid()) (void)cache.workspace.release();
+        batched_patch_alignment_workspace.swap(cache.workspace);
+        cache.workspace.setFailureState(nullptr);
+    } else {
+        batched = batched_patch_alignment_workspace.release();
+    }
+    if (can_retain && has_plan_patch_r2c && d_Ipatches && d_group_start && d_group_size) {
+        mc_cuda::CudaWorkerPlanPool::PatchPrepEntry &prep = mc_cuda::getWorkerPlanPool().patch_prep;
+        if (!prep.held()) {
+            const cudaError_t dev_err = cudaSetDevice(device_id);
+            const cudaError_t sync_err = (dev_err == cudaSuccess) ? cudaDeviceSynchronize() : dev_err;
+            recordFailure(sync_err, "patch prep retain synchronize", __LINE__);
+            if (sync_err == cudaSuccess) {
+                prep.device_id = device_id;
+                prep.patch_w = cached_patch_w;
+                prep.patch_h = cached_patch_h;
+                prep.n_groups = cached_patch_ngroups;
+                prep.plan_patch_r2c = plan_patch_r2c;
+                prep.has_plan_patch_r2c = true;
+                prep.d_Ipatches = d_Ipatches;
+                prep.sz_Ipatches = sz_cached_Ipatches;
+                prep.d_group_start = d_group_start;
+                prep.d_group_size = d_group_size;
+                prep.ngroups_alloc = cached_ngroups_alloc;
+                prep.valid = true;
+                plan_patch_r2c = 0;
+                has_plan_patch_r2c = false;
+                d_Ipatches = nullptr;
+                d_group_start = d_group_size = nullptr;
+                sz_cached_Ipatches = 0;
+                cached_ngroups_alloc = 0;
+                cached_patch_w = cached_patch_h = cached_patch_ngroups = 0;
+                uploaded_group_start.clear();
+                uploaded_group_size.clear();
+            }
+        }
+    }
     // Patch preparation is over once alignment is released; its cached buffers
     // and plan would otherwise stay resident through reconstruction. The claims
     // are dropped before freeing (Issue #69) and every release is attempted.
@@ -2246,8 +2513,26 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
     int wx = 0, wy = 0;
     patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
     size_t prep_work = 0, align_work = 0;
-    if (!plan_bytes(patch_w, patch_h, CUFFT_R2C, prep_work) ||
-        !plan_bytes(wx, wy, CUFFT_C2R, align_work)) return false;
+    mc_cuda::CudaWorkerPlanPool::LocalAdmissionCache &cache = mc_cuda::getWorkerPlanPool().local_admission;
+    if (mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled() &&
+        cache.matches(device_id, patch_w, patch_h, n_groups, wx, wy)) {
+        prep_work = cache.prep_work;
+        align_work = cache.align_work;
+    } else {
+        if (!plan_bytes(patch_w, patch_h, CUFFT_R2C, prep_work) ||
+            !plan_bytes(wx, wy, CUFFT_C2R, align_work)) return false;
+        if (mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled()) {
+            cache.device_id = device_id;
+            cache.patch_w = patch_w;
+            cache.patch_h = patch_h;
+            cache.n_groups = n_groups;
+            cache.wx = wx;
+            cache.wy = wy;
+            cache.prep_work = prep_work;
+            cache.align_work = align_work;
+            cache.valid = true;
+        }
+    }
     const size_t patch_real = (size_t)n_groups * patch_w * patch_h * sizeof(float);
     const size_t patch_comp = (size_t)n_groups * (patch_w / 2 + 1) * patch_h * sizeof(cufftComplex);
     const size_t tile = (size_t)ny * nfx * sizeof(cufftComplex);
@@ -2330,6 +2615,34 @@ bool CudaMovieSession::preparePatchInVram(
     const int patch_nfx = patch_w / 2 + 1;
     const size_t sz_all_patch_real = (size_t)n_groups * patch_h * patch_w * sizeof(float);
     const bool windowed = window_nx > 0 && window_ny > 0;
+
+    // Take retained patch preparation resources on a multi-movie key hit.
+    if (retain_alignment_plans_ && !has_plan_patch_r2c &&
+        mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled()) {
+        mc_cuda::CudaWorkerPlanPool::PatchPrepEntry &prep = mc_cuda::getWorkerPlanPool().patch_prep;
+        if (prep.matches(device_id, patch_w, patch_h, n_groups) &&
+            prep.sz_Ipatches >= sz_all_patch_real && prep.ngroups_alloc >= n_groups) {
+            plan_patch_r2c = prep.plan_patch_r2c;
+            has_plan_patch_r2c = prep.has_plan_patch_r2c;
+            cached_patch_w = prep.patch_w;
+            cached_patch_h = prep.patch_h;
+            cached_patch_ngroups = prep.n_groups;
+            d_Ipatches = prep.d_Ipatches;
+            sz_cached_Ipatches = prep.sz_Ipatches;
+            d_group_start = prep.d_group_start;
+            d_group_size = prep.d_group_size;
+            cached_ngroups_alloc = prep.ngroups_alloc;
+            prep.plan_patch_r2c = 0;
+            prep.has_plan_patch_r2c = false;
+            prep.d_Ipatches = nullptr;
+            prep.d_group_start = prep.d_group_size = nullptr;
+            prep.sz_Ipatches = 0;
+            prep.ngroups_alloc = 0;
+            prep.valid = false;
+        } else if (prep.held()) {
+            (void)prep.drop(&failure_state);
+        }
+    }
 
     // Reuse or allocate cached scratch buffers.
     //
@@ -2516,11 +2829,25 @@ void CudaMovieSession::alignPatchesBatched(
     const size_t per_patch = BatchedPatchAlignmentWorkspace::bytesPerPatch(
         n_groups, patch_w, patch_h, scaled_B, ccf_downsample);
     int chunk = choosePatchBatchChunk(n_patches, per_patch, free_bytes, total_bytes, cap);
+    bool took_retained_batched = false;
+    if (retain_alignment_plans_ && chunk > 0 &&
+        mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled()) {
+        RetainedBatchedPatchCache &cache = getRetainedBatchedPatchCache();
+        if (cache.workspace.matches(chunk, n_groups, patch_w, patch_h, scaled_B, ccf_downsample, device_id)) {
+            workspace.swap(cache.workspace);
+            workspace.setFailureState(&failure_state);
+            took_retained_batched = true;
+        } else if (cache.workspace.isValid()) {
+            (void)cache.workspace.release();
+        }
+    }
     // The estimate omits allocator granularity and the cuFFT work area, so a
     // declined reservation is retried smaller before giving up.
-    while (chunk > 0 && !workspace.reserve(chunk, n_groups, patch_w, patch_h, scaled_B,
-                                           ccf_downsample, device_id))
-        chunk /= 2;
+    if (!took_retained_batched) {
+        while (chunk > 0 && !workspace.reserve(chunk, n_groups, patch_w, patch_h, scaled_B,
+                                               ccf_downsample, device_id))
+            chunk /= 2;
+    }
     const int n_chunks = chunk > 0 ? (n_patches + chunk - 1) / chunk : 0;
     logfile << "Batched patch alignment: " << n_patches << " patches, chunk size " << chunk
             << " (cap " << cap << ", " << n_chunks << " chunk(s)); free device memory "
@@ -2600,10 +2927,16 @@ bool CudaMovieSession::reconstructDoseWeighted(
     DoseWeightScratch scratch;
     scratch.fourier = d_inverse_tile;
     // Dose weighting reads only d_Fframes. When the caller will never read the
-    // real-space movie again, its memory also holds the reconstruction scratch.
-    if (consume_real_frames && d_Iframes &&
-        mc_cuda::doseScratchLayout(nx, ny, n_frames).total_bytes <= (size_t)n_frames * nx * ny * sizeof(float)) {
+    // real-space movie again, its memory also holds the reconstruction scratch
+    // (and, when space permits, the precomputed Grant & Grigorieff Ne plane).
+    const mc_cuda::DoseScratchLayout dw_layout = mc_cuda::doseScratchLayout(nx, ny, n_frames);
+    const size_t real_movie_bytes = (size_t)n_frames * nx * ny * sizeof(float);
+    if (consume_real_frames && d_Iframes && dw_layout.total_bytes <= real_movie_bytes) {
         scratch.block = reinterpret_cast<char*>(d_Iframes);
+        const size_t ne_bytes = (size_t)ny * nfx * sizeof(float);
+        if (dw_layout.total_bytes + ne_bytes <= real_movie_bytes) {
+            scratch.ne = reinterpret_cast<float*>(scratch.block + dw_layout.total_bytes);
+        }
         real_frames_invalid_reason = "dose weighting consumed it as scratch";
         logfile << "Dose-weighting scratch borrowed from the consumed real-space movie" << std::endl;
     }

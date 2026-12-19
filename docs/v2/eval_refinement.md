@@ -6,7 +6,9 @@ Earlier 3D comparisons reconstructed particles with **fixed poses** from `Refine
 
 ## Current Results (2026-12-19)
 
-Committed machine-readable results and generated scoreboard: [`docs/v2/eval_refinement_20261219/results.json`](eval_refinement_20261219/results.json), [`docs/v2/eval_refinement_20261219/scoreboard.md`](eval_refinement_20261219/scoreboard.md), and [`docs/v2/eval_refinement_20261219/attribution.json`](eval_refinement_20261219/attribution.json). Full scratch artifacts: `/mnt/clathrin/alex-research-20261219/evalRefine/` on `4GPUs` (`proj/` trimmed to `19 GB` after deleting extracted stacks and LOMO fold postprocess MRC maps; `arms/` retains all 11 evaluated arms = `29 GB`).
+**Current v2 arm:** `v2_candidate3` (`d5f99801` on `#320` `dafdee15`, boundary-ring dead-pixel rule, `zero_stripe_axes=True`, `radial_gate=auto`, raw gain, `10.82s` / `0.451 s/movie`): vs `v1` LOMO `ρ = 1.1223 ± 0.0292` (`z = +4.19`), paired 5-seed `1.1132 ± 0.0120` (`5/5` wins); vs `v1_cubic` LOMO `1.0831 ± 0.0288` (`z = +2.88`), p5 `1.0838 ± 0.0047`; vs `nextgen` (`#317`) LOMO `1.0109 ± 0.0176` (`z = +0.62`), p5 `1.0177 ± 0.0034`; vs `eng_ng_defects` LOMO `0.9997 ± 0.0091` (`z = -0.04`), p5 `0.9912 ± 0.0060`.
+
+Committed machine-readable results and generated scoreboard: [`docs/v2/eval_refinement_20261219/results.json`](eval_refinement_20261219/results.json), [`docs/v2/eval_refinement_20261219/scoreboard.md`](eval_refinement_20261219/scoreboard.md), [`docs/v2/eval_refinement_20261219/attribution.json`](eval_refinement_20261219/attribution.json), and [`docs/v2/eval_refinement_20261219/v2_candidates_summary.json`](eval_refinement_20261219/v2_candidates_summary.json). Full scratch artifacts: `/mnt/clathrin/alex-research-20261219/evalRefine/` on `4GPUs` (`proj/` trimmed to `24 GB` after deleting extracted stacks and LOMO fold postprocess MRC maps; `arms/` retains all 14 evaluated arms = `36 GB`).
 
 All required controls pass. Under independent per-arm refinement, `nextgen` beats `v1` on `5/5` seeds (`ρ = 1.1004 ± 0.0227`, `z = +4.43` LOMO; paired 5-seed `1.0936 ± 0.0060`) and beats `v1_cubic` on `5/5` seeds (`ρ = 1.0689 ± 0.0169`, `z = +4.08` LOMO; paired 5-seed `1.0623 ± 0.0087`). The gain survives phase randomization and appears in unmasked FSC.
 
@@ -22,6 +24,9 @@ Seeds `101, 202, 404` ran on physical GPU 3 (`GPU-b2cb2c39-8524-17fb-73a8-80cd61
 | `v1_noise20` | 3 | 0.8290 ± 0.0268 (-6.37) | 0.8170 ± 0.0112 | 3.251 [3.251, 3.251] | -41.9 [-44.9, -38.5] | -0.0162 ± 0.0030 | -0.0392 ± 0.0098 | -0.0333 ± 0.0093 |
 | `v1_cubic` | 5 | 1.0292 ± 0.0142 (+2.05) | 1.0286 ± 0.0053 | 3.167 [3.154, 3.218] | -34.3 [-38.8, -30.7] | +0.0016 ± 0.0012 | +0.0074 ± 0.0024 | +0.0076 ± 0.0069 |
 | `nextgen` | 5 | 1.1004 ± 0.0227 (+4.43) | 1.0936 ± 0.0060 | 3.142 [3.124, 3.154] | -34.6 [-37.6, -32.3] | +0.0064 ± 0.0019 | +0.0231 ± 0.0055 | +0.0316 ± 0.0131 |
+| `v2_candidate` (`95a166c2`) | 5 | 1.1268 ± 0.0292 (+4.33) | 1.1121 ± 0.0129 | 3.136 [3.093, 3.186] | -35.3 [-38.6, -32.9] | +0.0073 ± 0.0021 | +0.0279 ± 0.0039 | +0.0324 ± 0.0074 |
+| `v2_candidate2` (`3ff318e7`) | 5 | 1.1264 ± 0.0327 (+3.87) | 1.1090 ± 0.0141 | 3.142 [3.093, 3.186] | -36.4 [-40.4, -33.3] | +0.0074 ± 0.0023 | +0.0285 ± 0.0040 | +0.0333 ± 0.0072 |
+| `v2_candidate3` (`d5f99801`) | 5 | 1.1223 ± 0.0292 (+4.19) | 1.1132 ± 0.0120 | 3.130 [3.093, 3.154] | -35.3 [-39.4, -31.4] | +0.0073 ± 0.0021 | +0.0278 ± 0.0043 | +0.0336 ± 0.0072 |
 
 *Direct `nextgen` vs `v1_cubic`:* paired 5-seed `ρ = 1.0623 ± 0.0087` (SE `0.0039`), `ΔFSC[4–2.8 Å] = +0.0189 ± 0.0038` (SE `0.0017`); seed-101 LOMO `ρ = 1.0689 ± 0.0169` (`z = +4.08`).
 
@@ -92,6 +97,35 @@ Key pairwise contrasts (LOMO seed `101` conditional SE / paired 5-seed mean ± S
   - `eng_ng_defects` vs `nextgen`: LOMO `1.0146 ± 0.0159` (`z = +0.92`), p5 `1.0270 ± 0.0055` (`+0.0061 ± 0.0007` corr / `+0.0042 ± 0.0013` unmasked FSC in `5–3.5 Å`; `+0.0081 ± 0.0025` corr / `+0.0017 ± 0.0005` unmasked in `4–2.8 Å`; phase-randomized masked residual `+0.0002` to `+0.0004`).
   - `eng_ng_defects_gain` vs `eng_ng_defects`: LOMO `0.9918 ± 0.0129` (`z = -0.63`), p5 `0.9889 ± 0.0041` (raw `gain.mrc` wins on `5/5` seeds).
   - *Caveat:* in `eng_ngfield_bilinear`, `eng_ngfield_cubic`, `eng_ng_defects`, and `eng_ng_defects_gain`, movie `20170629_00031_frameImage` reached `max_iters = 80` (`stage2_converged: false`). `eng_ngfield_cubic` uses `scipy` order-3 cubic B-spline interpolation rather than Keys `a = -0.5` cubic convolution.
+
+### Final v2 Candidates (`v2_candidate`, `v2_candidate2`, `v2_candidate3`)
+
+All three arms run the batched CUDA v2 engine on `#320` (`dafdee15`) with `defect_mode=mask_inpaint`, raw `gain.mrc`, `zero_stripe_axes=True`, `radial_gate=auto`, and `max_iters=80` (seeds `101, 202, 404` on GPU 3, `303, 505` on GPU 1; LOMO jackknife seed `101`):
+
+- `v2_candidate` (`95a166c2`, `14.44s` / `0.602 s/movie`, `23/24` converged — `00031` hit `max_iters=80`)
+- `v2_candidate2` (`3ff318e7`, review fixes including defect mask in Stage 1, `27.28s` / `1.137 s/movie`, `24/24` converged)
+- `v2_candidate3` (`d5f99801`, boundary-ring dead-pixel rule, `10.82s` / `0.451 s/movie`, `23/24` converged — `00031` hit `max_iters=80`)
+
+| Contrast | ρ (LOMO ± SE, z vs 1) | ρ (paired 5-seed ± SD, SE) |
+|---|---:|---:|
+| `v2_candidate` vs `v1` | 1.1268 ± 0.0292 (+4.33) | 1.1121 ± 0.0129 (0.0058) |
+| `v2_candidate` vs `v1_cubic` | 1.0861 ± 0.0259 (+3.33) | 1.0804 ± 0.0040 (0.0018) |
+| `v2_candidate` vs `nextgen` | 1.0125 ± 0.0179 (+0.70) | 1.0150 ± 0.0065 (0.0029) |
+| `v2_candidate` vs `eng_ng_defects` | 0.9971 ± 0.0074 (-0.40) | 0.9899 ± 0.0095 (0.0043) |
+| `v2_candidate2` vs `v1` | 1.1264 ± 0.0327 (+3.87) | 1.1090 ± 0.0141 (0.0063) |
+| `v2_candidate2` vs `nextgen` | 1.0151 ± 0.0243 (+0.62) | 1.0141 ± 0.0040 (0.0018) |
+| `v2_candidate2` vs `eng_ng_defects` | 1.0001 ± 0.0089 (+0.01) | 0.9872 ± 0.0099 (0.0044) |
+| `v2_candidate3` vs `v1` | 1.1223 ± 0.0292 (+4.19) | 1.1132 ± 0.0120 (0.0053) |
+| `v2_candidate3` vs `v1_cubic` | 1.0831 ± 0.0288 (+2.88) | 1.0838 ± 0.0047 (0.0021) |
+| `v2_candidate3` vs `nextgen` | 1.0109 ± 0.0176 (+0.62) | 1.0177 ± 0.0034 (0.0015) |
+| `v2_candidate3` vs `eng_ng_defects` | 0.9997 ± 0.0091 (-0.04) | 0.9912 ± 0.0060 (0.0027) |
+| `v2_candidate3` vs `v2_candidate` | 1.0012 ± 0.0054 (+0.21) | 1.0002 ± 0.0038 (0.0017) |
+| `v2_candidate3` vs `v2_candidate2` | 0.9982 ± 0.0039 (-0.46) | 1.0022 ± 0.0037 (0.0017) |
+
+All three variants keep most of `eng_ng_defects`' gain over `nextgen` (`+1.4%` to `+1.8%` vs `+2.7%` paired 5-seed), sit slightly below `eng_ng_defects` on paired 5-seed `ρ` (`-0.9%` to `-1.3%`, `5/5` seeds; LOMO `z = -0.40` to `+0.01`), and match `v1` runtime (`10.82s` vs `10.3s` for all 24 movies).
+
+- **FSC-inflation check (5 seeds, `v2_candidate3`):** gain over `v1` persists in corrected (`5–3.5 Å: +0.0267`, `4–2.8 Å: +0.0311`) and unmasked FSC (`+0.0183`, `+0.0064`), with phase-randomized masked residual near zero (`+0.0013`, `+0.0015`, `≤2.9 Å: +0.0005`).
+- **`rlnNormCorrection` & background norm:** `v2_candidate3` movie `00023` background `mean +0.00000 (sd 0.00004)`, `std 1.00000 (sd 0.00003)`; `Refine_seed101/run_data.star` `_rlnNormCorrection` mean `0.50457 (sd 0.00593, min 0.46318, max 0.53461)` (identical to `eng_ng_defects` `0.50457`, `sd 0.00592`).
 
 ### Secondary Tier (Fixed `job029` Poses — Biased Toward `v1`)
 

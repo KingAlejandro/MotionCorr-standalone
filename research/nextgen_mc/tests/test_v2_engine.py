@@ -813,6 +813,73 @@ class TestV2Engine(unittest.TestCase):
         self.assertGreater(delta_fast, 0.0, "Tiny 5e-13 weight perturbation was dropped!")
         self.assertLess(rel, 1e-13)
 
+    def test_intratile_spread_affine_analytic_and_adaptive_tiles(self) -> None:
+        """Diagnostic must match analytic affine spread and adaptive tiles must restore high-k transfer."""
+        from research.nextgen_mc.stage3_reconstruct import (
+            INTRATILE_SPREAD_WARN_PX,
+            choose_adaptive_recon_tile_params,
+            compute_intratile_displacement_spread,
+            run_stage3_reconstruct,
+        )
+
+        ny, nx, nf = 512, 512, 5
+        eps = 0.01  # 1% expansion
+        basis = build_displacement_basis(nf, nx, ny, dose_per_frame=1.0)
+        cx0, cy0 = nx / 2.0, ny / 2.0
+        gx = np.linspace(0, nx - 1, 25)
+        gy = np.linspace(0, ny - 1, 25)
+        gxx, gyy = np.meshgrid(gx, gy)
+        px, py = gxx.ravel(), gyy.ravel()
+        s_arr = np.linspace(0.0, eps, nf)[:, None]
+        u_true = np.stack([s_arr * (px - cx0)[None, :], s_arr * (py - cy0)[None, :]], axis=-1)
+        Phi_s = basis.eval_spatial(px, py)
+        w = basis.gauge_weights
+        u_c = u_true - np.sum(w[:, None, None] * u_true, axis=0, keepdims=True)
+        u_g = np.mean(u_c, axis=1)
+        theta = basis.pack_global_only(u_g)
+        u_loc = u_c - u_g[:, None, :]
+        Cx = np.linalg.pinv(Phi_s) @ u_loc[..., 0].T @ np.linalg.pinv(basis.Psi).T
+        Cy = np.linalg.pinv(Phi_s) @ u_loc[..., 1].T @ np.linalg.pinv(basis.Psi).T
+        ng, na = basis.n_global_axis, basis.n_axis
+        theta[ng:na] = Cx.ravel()
+        theta[na + ng :] = Cy.ravel()
+
+        # Analytic max corner spread for 320-px core under 1% isotropic expansion:
+        # 0.01 * sqrt((320/2)^2 + (320/2)^2) = 2.2627 px.
+        analytic = eps * 0.5 * 320.0 * np.sqrt(2.0)
+        got = compute_intratile_displacement_spread(basis, theta, gauge="frame0", fft_size=384, pad=32)
+        self.assertAlmostEqual(got, analytic, delta=0.01)
+
+        # Adaptive tile selection must shrink core below threshold.
+        fsz, pd, sp_new = choose_adaptive_recon_tile_params(
+            basis, theta, gauge="frame0", fft_size=384, pad=32
+        )
+        self.assertLess(fsz - 2 * pd, 320)
+        self.assertLessEqual(sp_new, INTRATILE_SPREAD_WARN_PX)
+
+        # Amplitude transfer at k=0.35 cyc/px improves dramatically with adaptive tiles.
+        yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+        k0 = 0.35
+        ref = np.cos(2.0 * np.pi * k0 * xx)
+        frames = np.stack(
+            [np.cos(2.0 * np.pi * k0 * (cx0 + (xx - cx0) / (1.0 + (t / (nf - 1)) * eps))).astype(np.float32) for t in range(nf)],
+            axis=0,
+        )
+        sl = np.s_[64:-64, 64:-64]
+        tr = ref[sl]
+        s3_def = run_stage3_reconstruct(
+            frames, basis, theta, None, pixel_size=1.0, do_dose_weighting=False,
+            use_velocity_blur=False, use_uncertainty_envelope=False, gauge="frame0", fft_size=384, pad=32,
+        )
+        s3_adp = run_stage3_reconstruct(
+            frames, basis, theta, None, pixel_size=1.0, do_dose_weighting=False,
+            use_velocity_blur=False, use_uncertainty_envelope=False, gauge="frame0", fft_size=fsz, pad=pd,
+        )
+        t_def = float(np.sum((s3_def.micrograph_nodw[sl] / nf) * tr) / np.sum(tr * tr))
+        t_adp = float(np.sum((s3_adp.micrograph_nodw[sl] / nf) * tr) / np.sum(tr * tr))
+        self.assertLess(t_def, 0.78)
+        self.assertGreater(t_adp, 0.97)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

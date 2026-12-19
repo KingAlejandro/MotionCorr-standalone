@@ -54,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--use_velocity_blur", action="store_true", help="Enable Stage 3 sinc(k.v) velocity-blur factor")
     ap.add_argument("--use_uncertainty_envelope", action="store_true", help="Enable Stage 3 Laplace Sigma_u envelope")
     ap.add_argument("--no_velocity_blur", action="store_true", help="Deprecated no-op (off by default)")
+    ap.add_argument("--stage3_adaptive_tiles", action="store_true", help="Shrink Stage 3 tile cores when intra-tile displacement spread exceeds 0.55 px")
     ap.add_argument("--refine_gain", action="store_true", help="Opt-in LOO empirical-Bayes gain refinement (off by default; hurt 3D SSNR on K2)")
     ap.add_argument("--write_relion_star", action="store_true", help="Write per-movie RELION motion STAR and corrected_micrographs.star (CPU fallback / single-movie)")
     ap.add_argument("--ingest_threads", type=int, default=0, help="C++ native ingest worker threads (0=auto)")
@@ -375,6 +376,7 @@ def main() -> None:
         radial_gate=args.radial_gate,
         defect_mode="none" if args.skip_defect else "mask_inpaint",
         output_gauge=args.gauge,
+        stage3_adaptive_tiles=bool(args.stage3_adaptive_tiles),
         use_cuda=not args.no_cuda,
         device_id=args.gpu,
     )

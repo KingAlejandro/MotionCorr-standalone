@@ -70,6 +70,7 @@ after review fixes, never for tuning; record any further TEST evaluation.
 - `--write_relion_star` (motion STARs for Bayesian polishing) and `--refine_gain` run on the slower
   per-movie path, not the batch driver. Polishing with v2 motion has not been exercised.
 - GPU float atomics make outputs non-bit-reproducible between runs (see above).
+- Stage 3 applies one translation per 320-px tile core, so strong local strain attenuates high frequencies (on an affine 1% expansion probe, transfer at 0.35 cyc/px drops to 0.738). The new `stage3_max_intratile_spread_px` diagnostic warns above 0.55 px (`T(0.35) ≈ 0.98`); on the 24 tutorial movies median spread is 0.227 px with 2/24 above threshold (`00031`: 1.89 px, `00043`: 1.22 px), and on the 36-movie TEST census 30/36 are ≤ 0.376 px while all 3 `exp_r3_doming` (1.24–1.69 px) and all 3 `outmodel` (1.51–1.83 px) exceed 0.55 px. Opt-in `--stage3_adaptive_tiles` shrinks those cores (+5.6% batch wall time on the tutorial).
 - Movie `20170629_00031_frameImage` stops at `max_iters = 80` with a 0.012 px final step.
 - v2 is a research module in Python + CUDA under `research/`, separate from the v1 C++ program.
 

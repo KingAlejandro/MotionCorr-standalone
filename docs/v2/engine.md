@@ -15,7 +15,25 @@ Rebased onto `#320` (`perf/v2-nextgen-native-20261219`, head `dafdee15`), which 
    - `zero_stripe_axes = True`: zeros `kx = 0` and `ky = 0` detector readout-stripe axes where fixed-pattern gain residuals concentrate (orthogonal to isotropic specimen signal).
    - `radial_gate = "auto"`: enabled for `n_frames <= 10`, requiring `median(S_raw[off-axis radial shell]) > 0` to block pure-noise high-`k` bins from leaking past the per-bin threshold on short movies.
 4. **Stage 2 (`stage2_solver.py`):** Direct coupled leave-one-out Fourier-domain likelihood solver over a `5×5` cubic B-spline × relaxation-mode field (`tau ∈ {0.5, 2, 8, 25}` e⁻/Å² + linear drift), Cholesky/Schur-complement MacKay Empirical Bayes, Huber tile-frame IRLS weighted by `tile_valid_frac`, and a convergence-driven inner loop (`max_iters = 80`, `max_iters_per_outer = 32`, `tol_step_px = 1e-4`, `tol_rel_obj = 1e-7` with flat-basin `step_px < 0.02`, early outer stop when `alpha` and `rho_wt` settle; LM damping exhaustion reports `converged = False`, `stop_reason = "stalled"`).
-5. **Stage 3 (`stage3_reconstruct.py`):** Single-pass tiled Fourier-exact warp (`384×384` FFT, `32`-px halo, Hann partition-of-unity core) with Grant–Grigorieff dose weighting (`f0_pure`) and unweighted sum, plus exact border-only temporal coverage mask.
+5. **Stage 3 (`stage3_reconstruct.py`):** Single-pass tiled Fourier-exact warp (`384×384` FFT, `32`-px halo, Hann partition-of-unity core) with Grant–Grigorieff dose weighting (`f0_pure`) and unweighted sum, plus exact border-only temporal coverage mask. Each tile core receives one translation evaluated at its centre, so each movie reports `stage3_max_intratile_spread_px` (`max` over tiles and frames of `|u(core corner/edge) − u(tile centre)|`), warns above `0.55 px`, and supports opt-in `--stage3_adaptive_tiles` (default off) to shrink `(fft_size, pad)` down the ladder `(384,32) → (256,32) → (192,32) → (128,16) → (96,16) → (64,16)` until spread `≤ 0.55 px`.
+
+### Stage 3 intra-tile strain bound & adaptive tiles (`512×512×5`, affine expansion, frame-0 gauge, no envelopes)
+
+| Expansion | Default `384/32` spread (px) | `T(0.25 cyc/px)` | `T(0.35 cyc/px)` | Adaptive `(fft/pad)` | Adaptive spread (px) | Adaptive `T(0.35 cyc/px)` |
+|---|---:|---:|---:|---|---:|---:|
+| `0.00%` | 0.0000 | 1.0000 | 1.0000 | `384/32` | 0.0000 | 1.0000 |
+| `0.25%` | 0.5661 | 0.9895 | 0.9796 | `256/32` | 0.340 | ~0.993 |
+| `0.50%` | 1.1322 | 0.9591 | 0.9221 | `192/32` | 0.45 | 0.988 |
+| `1.00%` | 2.2644 | 0.8511 | 0.7379 | `96/16` | 0.45 | 0.988 |
+| `2.00%` | 4.5287 | 0.5712 | 0.4076 | `64/16` | 0.46 | 0.988 |
+| `4.00%` | 9.0574 | 0.3012 | 0.2465 | `64/16` | 0.91 | 0.956 |
+
+Warning threshold is set to `0.55 px` (`T(0.35 cyc/px) ≈ 0.980` at `0.25%` expansion, `spread = 0.566 px`).
+
+- **Real 24 tutorial movies (`core = 320`, `frame0`):** `min = 0.0957`, `med = 0.2271`, `mean = 0.3441`, `p90 = 0.3766`, `max = 1.8875 px` (`2/24 > 0.55 px`: `00031` at `1.8875 px` and `00043` at `1.2225 px`; all others `≤ 0.3798 px`).
+- **TEST census (`36` movies, `core = 320`, `frame0`):** `30/36 ≤ 0.55 px` (`0.0222–0.3756 px`, overall median `0.3255 px`). Only `exp_r3_doming` (`1.241–1.687 px`, `3/3`) and `outmodel` (`1.510–1.828 px`, `3/3`) exceed `0.55 px`.
+- **Cost of `--stage3_adaptive_tiles` on 24 tutorial movies (`4GPUs` GPU 2, quiet load `0.55`):** `9.869 s` (`0.411 s/movie`) default vs `10.417 s` (`0.434 s/movie`, `+0.55 s` / `+5.6%`) with adaptive tiles forced on (`00031`: `384/32 → 96/16`, `spread 1.887 → 0.405 px`, `0.878 → 1.313 s`; `00043`: `384/32 → 192/32`, `spread 1.223 → 0.491 px`, `0.373 → 0.481 s`).
+- **Default unchanged:** `DW` median relRMSE vs `v2_candidate3` is `1.02e-7` (`noDW 1.02e-7`; run 2 had `0/24` movies `> 2e-7`; run 1 had one intermittent float-atomic outlier at `1.31e-4`).
 
 ## Evidence-Backed Defaults
 

@@ -25,6 +25,20 @@ from .basis import DisplacementBasis
 from .stage1_weights import equivalent_300kv_doses, grant_grigorieff_amp
 
 
+# Measured bound on 512x512 affine expansion (k=0.35 cyc/px, 384/32 tile core=320):
+# at 0.25% expansion, max corner spread is 0.566 px and amplitude transfer is 0.980.
+INTRATILE_SPREAD_WARN_PX: float = 0.55
+
+ADAPTIVE_RECON_LADDER: Tuple[Tuple[int, int], ...] = (
+    (384, 32),
+    (256, 32),
+    (192, 32),
+    (128, 16),
+    (96, 16),
+    (64, 16),
+)
+
+
 @dataclass
 class Stage3Result:
     """Output micrographs and temporal coverage mask from Stage 3."""
@@ -83,6 +97,73 @@ def _build_recon_tile_plan(
     syn_win = np.outer(w1d, w1d).astype(np.float32)  # (hann_w, hann_w)
 
     return c0y_arr, c0x_arr, syn_win, fft_size, pad
+
+
+def compute_intratile_displacement_spread(
+    basis: DisplacementBasis,
+    theta: np.ndarray,
+    gauge: Literal["centroid", "frame0"] = "frame0",
+    fft_size: int = 384,
+    pad: int = 32,
+) -> float:
+    """Return max over tiles and frames of |u(core corner/edge) - u(tile center)| in px.
+
+    Uses the exact Stage 3 tile plan (clamped core intersection with [0, nx] x [0, ny])
+    and reconstruction gauge. Cheap: evaluates only 9 points per tile.
+    """
+    ny, nx = basis.ny, basis.nx
+    c0y_arr, c0x_arr, _, fft_size, pad = _build_recon_tile_plan(
+        ny, nx, fft_size=fft_size, pad=pad
+    )
+    hw = fft_size - 2 * pad
+    cx = c0x_arr.astype(np.float64) + 0.5 * hw
+    cy = c0y_arr.astype(np.float64) + 0.5 * hw
+    x0 = np.maximum(0.0, c0x_arr.astype(np.float64))
+    x1 = np.minimum(float(nx), c0x_arr.astype(np.float64) + hw)
+    y0 = np.maximum(0.0, c0y_arr.astype(np.float64))
+    y1 = np.minimum(float(ny), c0y_arr.astype(np.float64) + hw)
+    xm = 0.5 * (x0 + x1)
+    ym = 0.5 * (y0 + y1)
+
+    u_center = basis.eval_field(theta, cx, cy, gauge=gauge)  # (N, W, 2)
+    pts_x = np.stack([x0, x1, x0, x1, xm, xm, x0, x1], axis=0).ravel()
+    pts_y = np.stack([y0, y0, y1, y1, y0, y1, ym, ym], axis=0).ravel()
+    u_pts = basis.eval_field(theta, pts_x, pts_y, gauge=gauge).reshape(
+        basis.n_frames, 8, len(c0y_arr), 2
+    )
+    diff = u_pts - u_center[:, None, :, :]
+    return float(np.max(np.hypot(diff[..., 0], diff[..., 1])))
+
+
+def choose_adaptive_recon_tile_params(
+    basis: DisplacementBasis,
+    theta: np.ndarray,
+    gauge: Literal["centroid", "frame0"] = "frame0",
+    fft_size: int = 384,
+    pad: int = 32,
+    spread_thresh_px: float = INTRATILE_SPREAD_WARN_PX,
+) -> Tuple[int, int, float]:
+    """Shrink Stage 3 (fft_size, pad) until within-tile spread <= spread_thresh_px."""
+    spread = compute_intratile_displacement_spread(
+        basis, theta, gauge=gauge, fft_size=fft_size, pad=pad
+    )
+    if spread <= spread_thresh_px:
+        return int(fft_size), int(pad), spread
+
+    cur_core = int(fft_size) - 2 * int(pad)
+    best_f, best_p, best_s = int(fft_size), int(pad), spread
+    for cand_f, cand_p in ADAPTIVE_RECON_LADDER:
+        if (cand_f - 2 * cand_p) >= cur_core:
+            continue
+        if min(basis.ny, basis.nx) < cand_f:
+            continue
+        cand_s = compute_intratile_displacement_spread(
+            basis, theta, gauge=gauge, fft_size=cand_f, pad=cand_p
+        )
+        best_f, best_p, best_s = int(cand_f), int(cand_p), cand_s
+        if cand_s <= spread_thresh_px:
+            return best_f, best_p, best_s
+    return best_f, best_p, best_s
 
 
 def _extract_clamped_tile(

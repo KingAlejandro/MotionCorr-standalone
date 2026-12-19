@@ -492,6 +492,8 @@ if(BUILD_TESTING)
         $<TARGET_FILE:runner_numerics> $<TARGET_FILE:motioncorr>)
     add_test(NAME AlignmentStability COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_alignment_stability.py $<TARGET_FILE:motioncorr>)
+    add_test(NAME RefineGain COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_refine_gain.py)
     if(CUDA)
         add_test(NAME CudaAlignmentStability COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_alignment_stability.py $<TARGET_FILE:motioncorr> --gpu 0)

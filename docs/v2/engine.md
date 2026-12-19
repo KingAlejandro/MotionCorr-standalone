@@ -75,7 +75,7 @@ Scored **twice** on TEST (`36` movies, `14` classes; 1st evaluation at `95a166c2
   - `defect_k2_combo`: `0.1791 → 0.1185 Å` (`0.94× → 0.62×` v1).
   - `frames5`: `0.2299 → 0.2026 Å` (`1.10× → 0.97×` v1).
 - **DEV overall (24 movies):** `0.0740 Å` (`0.43×` v1) vs `#317` `0.0738 Å` (`0.43×` v1), `T_inband 1.0007`, `T_hi 0.9973`, `0/24` failures.
-- **Speed on `#320 dafdee15`:** factoring `base_tile_w²` (exact equality check `rho_wt != bw[:, None]`) into `build_fisher_hessian`'s Kronecker Gram matrix (`82.6 → 9.7 ms` × 3 outer rounds), counting `tile_valid_frac` from sparse defect coordinates (`23.5 → 0.08 ms`), using sparse boundary-ring component classification, and keeping `d_def_*` buffers persistent on `MovieGPUSession` brings 24 tutorial movies end-to-end to **`11.155 s` (`0.465 s/movie`, steady-state `0.295–0.389 s/movie`)** at `4GPUs` load `6.49` (`10.438 s` / `14.173 s` prior to the boundary-ring update at load `29.49`). 36 TEST movies ran in `54.8 s` prior to the speedup.
+- **Speed on `#320 dafdee15`:** factoring `base_tile_w²` (exact equality check `rho_wt != bw[:, None]`) into `build_fisher_hessian`'s Kronecker Gram matrix (`82.6 → 9.7 ms` × 3 outer rounds), counting `tile_valid_frac` from sparse defect coordinates (`23.5 → 0.08 ms`), using sparse boundary-ring component classification, and keeping `d_def_*` buffers persistent on `MovieGPUSession` brings 24 tutorial movies end-to-end to **`11.155 s` (`0.465 s/movie`, steady-state `0.295–0.389 s/movie`)** at `4GPUs` load `6.49` (`10.438 s` / `14.173 s` prior to the boundary-ring update at load `29.49`). 36 TEST movies ran in `54.8 s` prior to the speedup. For the paired, quiet-host comparison with `v1` see `docs/v2/README.md`.
 
 ### 4. Verification & convergence
 

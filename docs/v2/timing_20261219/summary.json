@@ -1,0 +1,118 @@
+{
+ "v2_commit": "d1297a73",
+ "v1_binary": "/mnt/clathrin/alex-research-20261218/trackD/build-v1-cuda/motioncorr (031ccc93)",
+ "host": "4GPUs A100-PCIE-80GB, GPU 0, taskset -c 0-23, OPENBLAS_NUM_THREADS=1, flock gpu0 lock",
+ "protocol": "1 warm-up per arm, 5 paired rounds alternating order, full CLI process wall incl. read+write",
+ "workloads": {
+  "tut24": {
+   "n_movies": 24,
+   "v2_s_per_movie_median": 0.405,
+   "v2_range": [
+    0.3886,
+    0.4221
+   ],
+   "v1_s_per_movie_median": 0.3621,
+   "v1_range": [
+    0.352,
+    0.366
+   ],
+   "v2_over_v1": 1.119,
+   "v2_peak_vram_mib": 16547,
+   "v1_peak_vram_mib": 3371,
+   "v2_rss_median_mib": 2425,
+   "v1_rss_median_mib": 1009,
+   "load1_range": [
+    3.48,
+    4.94
+   ]
+  },
+  "r4": {
+   "n_movies": 4,
+   "v2_s_per_movie_median": 0.8374,
+   "v2_range": [
+    0.8143,
+    0.8868
+   ],
+   "v1_s_per_movie_median": 0.7339,
+   "v1_range": [
+    0.7119,
+    0.7452
+   ],
+   "v2_over_v1": 1.141,
+   "v2_peak_vram_mib": 23043,
+   "v1_peak_vram_mib": 6103,
+   "v2_rss_median_mib": 1073,
+   "v1_rss_median_mib": 2803,
+   "load1_range": [
+    4.48,
+    5.48
+   ]
+  },
+  "tut1": {
+   "n_movies": 1,
+   "v2_s_per_movie_median": 1.6528,
+   "v2_range": [
+    1.6474,
+    1.6549
+   ],
+   "v1_s_per_movie_median": 1.0037,
+   "v1_range": [
+    1.0004,
+    1.022
+   ],
+   "v2_over_v1": 1.647,
+   "v2_peak_vram_mib": 15061,
+   "v1_peak_vram_mib": 3371,
+   "v2_rss_median_mib": 1146,
+   "v1_rss_median_mib": 863,
+   "load1_range": [
+    3.99,
+    4.56
+   ]
+  },
+  "r1": {
+   "n_movies": 1,
+   "v2_s_per_movie_median": 1.7273,
+   "v2_range": [
+    1.6766,
+    1.8376
+   ],
+   "v1_s_per_movie_median": 1.2236,
+   "v1_range": [
+    1.2066,
+    1.2604
+   ],
+   "v2_over_v1": 1.412,
+   "v2_peak_vram_mib": 20471,
+   "v1_peak_vram_mib": 6103,
+   "v2_rss_median_mib": 498,
+   "v1_rss_median_mib": 2802,
+   "load1_range": [
+    3.83,
+    4.81
+   ]
+  },
+  "r12": {
+   "n_movies": 12,
+   "v2_s_per_movie_median": 0.6123,
+   "v2_range": [
+    0.5736,
+    0.622
+   ],
+   "v1_s_per_movie_median": 0.6107,
+   "v1_range": [
+    0.609,
+    0.624
+   ],
+   "v2_over_v1": 1.003,
+   "v2_peak_vram_mib": 23145,
+   "v1_peak_vram_mib": 6103,
+   "v2_rss_median_mib": 1076,
+   "v1_rss_median_mib": 2803,
+   "load1_range": [
+    2.77,
+    3.91
+   ]
+  }
+ }
+}

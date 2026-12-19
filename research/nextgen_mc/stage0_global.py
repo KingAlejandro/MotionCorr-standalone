@@ -618,6 +618,11 @@ def run_stage0_global(
             n_fine_iters=n_fine_iters,
         )
 
+    if frames is None:
+        # Resident-only input the GPU path cannot take (ds == 1 with odd width):
+        # fetch the session's preprocessed frames once and use the host path.
+        frames = cuda_backend.get_frames_f32()
+
     # Downsample ONCE (on GPU if cuda_backend supports it, else CPU)
     if cuda_backend is not None and ds > 1 and hasattr(cuda_backend, "downsample_frames"):
         ds_frames = cuda_backend.downsample_frames(frames, ds)

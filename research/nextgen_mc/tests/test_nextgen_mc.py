@@ -375,6 +375,57 @@ class TestNextGenMC(unittest.TestCase):
         self.assertEqual(gpu_n_hot, cpu_n_hot)
         self.assertLess(float(np.max(np.abs(gpu_clean - cpu_clean))), 1e-5)
 
+    def test_output_stems_never_collide(self) -> None:
+        """Distinct movies must get distinct output stems, including a/movie vs a_movie."""
+        from research.nextgen_mc.cli import _output_stems
+
+        paths = [Path("a/movie.mrcs"), Path("b/movie.mrcs"), Path("a_movie.mrcs"), Path("c/other.tiff")]
+        self.assertEqual(_output_stems(paths), ["a_movie", "b_movie", "a_movie_2", "other"])
+
+    def test_native_ingest_rejects_multisample_tiff(self) -> None:
+        """An RGB (SamplesPerPixel=3) TIFF must fail, not decode channels into rows."""
+        import tempfile
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        if backend is None:
+            self.skipTest("libnextgen_mc_cuda.so not built on this host")
+        try:
+            import tifffile
+        except ImportError:
+            self.skipTest("tifffile not installed")
+        rng = np.random.Generator(np.random.PCG64(77))
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "rgb_u16.tiff"
+            tifffile.imwrite(str(tp), rng.integers(0, 60000, size=(2, 32, 40, 3), dtype=np.uint16),
+                             photometric="rgb", rowsperstrip=8)
+            pool = backend.create_ingest_pool(n_threads=2)
+            try:
+                with self.assertRaises(RuntimeError):
+                    pool.read_sync(tp, first_frame=1, last_frame=-1, slot_idx=0)
+            finally:
+                pool.close()
+
+    def test_stage0_resident_odd_width_falls_back_to_host(self) -> None:
+        """ds == 1 with odd width cannot use resident Stage 0; frames=None must still work."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        if backend is None:
+            self.skipTest("libnextgen_mc_cuda.so not built on this host")
+        ny, nx, nf = 256, 255, 10
+        scene = _make_bandlimited_scene(ny, nx, seed=606)
+        rng = np.random.Generator(np.random.PCG64(607))
+        true_shifts = np.stack([np.linspace(0.0, 6.5, nf), np.linspace(0.0, -4.2, nf)], axis=-1)
+        frames = np.stack(
+            [_shift_fourier(scene, true_shifts[t, 0], true_shifts[t, 1]) + 0.5 * rng.standard_normal((ny, nx)) for t in range(nf)],
+            axis=0,
+        ).astype(np.float32)
+        s0_cpu = run_stage0_global(frames, pixel_size=0.885, do_fine_refine=True, cuda_backend=None)
+        with backend.open_session(frames) as sess:
+            s0_res = run_stage0_global(None, pixel_size=0.885, do_fine_refine=True, cuda_backend=sess)
+        self.assertLess(float(np.max(np.abs(s0_cpu.shifts - s0_res.shifts))), 1e-3)
+
     def test_stage0_cuda_matches_numpy(self) -> None:
         """Full GPU Stage 0 (pairwise + fine LOO Fourier refine) must match NumPy Stage 0."""
         from research.nextgen_mc.cuda.wrapper import get_cuda_backend

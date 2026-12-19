@@ -98,7 +98,7 @@ Per-fixture realistic breakdown:
 
 ### Unit Tests
 
-All **11/11** unit tests in `research/nextgen_mc/tests/test_nextgen_mc.py` pass on `4GPUs` GPU 0 (7 original tests including CPU fp64 oracle + 4 new discriminating tests: TIFF/MRC bit-exact ingest & error handling, GPU vs CPU hot-pixel cleaning, GPU vs NumPy Stage 0, overlapped multi-movie batch driver with stem disambiguation). Fallback compilation with `NGMC_USE_LIBDEFLATE=0` also succeeds cleanly.
+All **14/14** unit tests in `research/nextgen_mc/tests/test_nextgen_mc.py` pass on `4GPUs` GPU 0, none skipped (7 original tests including CPU fp64 oracle; 4 new discriminating tests: TIFF/MRC bit-exact ingest & error handling, GPU vs CPU hot-pixel cleaning, GPU vs NumPy Stage 0, overlapped multi-movie batch driver; 3 review regressions: output stems never collide, multi-sample TIFF is rejected, resident odd-width ds=1 Stage 0 falls back to host frames). Fallback compilation with `NGMC_USE_LIBDEFLATE=0` also succeeds cleanly.
 
 ## 5. What Remains Slower Than `v1` and Why
 

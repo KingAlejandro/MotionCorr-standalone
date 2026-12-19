@@ -82,6 +82,29 @@ def _write_movie_outputs(
     (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
 
 
+def _output_stems(movie_paths: List[Path]) -> List[str]:
+    """Unique output stem per input movie, in input order.
+
+    A basename shared by several movies is prefixed with its parent directory name
+    (dose1-s00/movie.mrcs -> dose1-s00_movie). Any name that still collides, including
+    with another movie's plain stem (a/movie vs a_movie), gets a numeric suffix, so
+    distinct movies can never overwrite each other's products.
+    """
+    counts: Dict[str, int] = {}
+    for mp in movie_paths:
+        counts[mp.stem] = counts.get(mp.stem, 0) + 1
+    wanted = [f"{mp.parent.name}_{mp.stem}" if counts[mp.stem] > 1 else mp.stem for mp in movie_paths]
+    taken = set()
+    out: List[str] = []
+    for w in wanted:
+        name, k = w, 2
+        while name in taken:
+            name, k = f"{w}_{k}", k + 1
+        taken.add(name)
+        out.append(name)
+    return out
+
+
 def run_movie_batch_cuda(
     movie_paths: Sequence[Path],
     outdir: Path,
@@ -114,9 +137,7 @@ def run_movie_batch_cuda(
     n_movies = len(movie_paths)
     if n_movies == 0:
         return []
-    stem_counts: Dict[str, int] = {}
-    for p in movie_paths:
-        stem_counts[p.stem] = stem_counts.get(p.stem, 0) + 1
+    out_stems = _output_stems(movie_paths)
 
     gain_2d = None
     if gain_path is not None:
@@ -279,11 +300,7 @@ def run_movie_batch_cuda(
             rec["wall_sec"] = float(time.perf_counter() - t_movie_start)
             records.append(rec)
 
-            # Disambiguate stems if multiple movies in a batch share the same basename
-            # (e.g. dose1-s00/movie.mrcs and dose1-s01/movie.mrcs).
-            stem = mpath.stem
-            if stem_counts.get(stem, 0) > 1:
-                stem = f"{mpath.parent.name}_{stem}"
+            stem = out_stems[idx]
             if res.stage3 is not None:
                 stats_copy = dict(session._last_stage3_stats)
                 fut = writer_pool.submit(
@@ -385,7 +402,8 @@ def main() -> None:
 
     # CPU fallback path
     records = []
-    for mpath in movie_paths:
+    out_stems = _output_stems(movie_paths)
+    for mpath, stem in zip(movie_paths, out_stems):
         t0 = time.perf_counter()
         movie = load_movie(
             mpath,
@@ -402,7 +420,6 @@ def main() -> None:
         t_io = time.perf_counter() - t0
         res = run_motion_correction(movie, cfg)
 
-        stem = mpath.stem
         if res.stage3 is not None:
             if args.dose_weighting:
                 write_mrc_2d(args.outdir / f"{stem}_DW.mrc", res.stage3.micrograph_dw, pixel_size=movie.pixel_size)

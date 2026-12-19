@@ -879,6 +879,14 @@ int read_tiff_into_slot(
                 set_err(out, "LibTIFF TIFFSetDirectory failed");
                 return -12;
             }
+            // row_bytes assumes one sample per pixel; reject RGB/multi-sample frames
+            // rather than scattering interleaved channels across rows.
+            uint16_t f_spp = 1;
+            TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &f_spp);
+            if (f_spp != 1) {
+                set_err(out, "TIFF with SamplesPerPixel != 1 is not supported");
+                return -15;
+            }
             uint32_t rps = base_h;
             TIFFGetFieldDefaulted(tif, TIFFTAG_ROWSPERSTRIP, &rps);
             if (rps == 0 || rps > base_h) rps = base_h;

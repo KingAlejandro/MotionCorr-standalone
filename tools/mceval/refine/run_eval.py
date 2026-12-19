@@ -155,7 +155,8 @@ def _link(dst: Path, target: Path) -> None:
 
 def setup_project(scratch: Path, arm: str, arm_dir: Path, pre_dir: Path = DEFAULT_PRE) -> Path:
     """Create an isolated RELION project dir where only micrograph symlinks differ."""
-    validate_arm_dir(arm_dir)
+    # Hash-verify so the images refined are the ones provenance.json describes.
+    validate_arm_dir(arm_dir, verify_hashes=True)
     proj = scratch / "proj" / arm
     for sub in (
         "MotionCorr/job002/Movies",
@@ -850,6 +851,17 @@ def analyze_results(
             results["ctffind"][arm] = ctf
 
     # Primary: per-seed refinement PostProcess
+    # Fail closed on an incomplete census: silently dropping a failed seed would
+    # average the survivors and could bias the paired comparison.
+    missing = [
+        f"{arm}/seed{s}"
+        for arm in arms
+        for s in arm_seeds[arm]
+        if not (scratch / "proj" / arm / f"PostProcess_seed{s}" / "postprocess.star").is_file()
+    ]
+    if missing:
+        raise RuntimeError(f"Missing refinement postprocess for requested seeds: {missing}")
+
     pp_seed: Dict[str, Dict[int, Dict[str, Any]]] = {}
     for arm in arms:
         pp_seed[arm] = {}

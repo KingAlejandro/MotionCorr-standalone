@@ -270,5 +270,23 @@ MotionCorr/job002/Movies/20170629_00021_frameImage_noDW.mrc 10000.0
                 validate_arm_dir(arm_dir)
 
 
+
+class TestAnalyzeCensus(unittest.TestCase):
+    def test_analyze_fails_closed_on_missing_requested_seed(self) -> None:
+        from tools.mceval.refine.run_eval import analyze_results
+
+        with tempfile.TemporaryDirectory() as td:
+            scratch = Path(td)
+            for arm, seed in (("v1", 101), ("v1", 202), ("nextgen", 101)):
+                d = scratch / "proj" / arm / f"PostProcess_seed{seed}"
+                d.mkdir(parents=True)
+                (d / "postprocess.star").write_text("")
+            with self.assertRaisesRegex(RuntimeError, r"nextgen/seed202"):
+                analyze_results(
+                    scratch, ["v1", "nextgen"], "v1",
+                    {"v1": [101, 202], "nextgen": [101, 202]}, 101,
+                    scratch / "out.json", scratch / "out.md",
+                )
+
 if __name__ == "__main__":
     unittest.main()

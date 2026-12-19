@@ -16,7 +16,7 @@ A clean-sheet motion-correction prototype (`research/nextgen_mc/`) replaces the 
 - **Real 24 RELION 3.0 tutorial movies (`3710×3838×24`, 200 kV K2):**
   - **CTFFIND4:** `nextgen_mc` improves mean DW fit resolution `3.482 → 3.422 Å` (15 wins, 4 ties, 5 losses) and noDW `3.477 → 3.435 Å` (14 wins, 4 ties, 6 losses).
   - **Radial Thon-ring oscillation power (6–3 Å):** `+4.27%` DW (21/24 wins), `+1.36%` noDW (17/24 wins).
-  - **Reference-free cross-frame thinned SSNR ($f \neq g$, 8 movies, matched `frame0` gauge & matched `--preexposure`):** **8/8 wins** across all bands (`2-way DW 5–3.5 Å: +16.2%`; `3-way DW 5–3.5 Å: +14.1%`; `2-way noDW 5–3.5 Å: +9.8%`).
+  - **Reference-free cross-frame thinned SSNR ($f \neq g$, 8 movies, matched `frame0` gauge & matched `--preexposure`):** **8/8 wins** in the `8–5 Å` and `5–3.5 Å` bands (`2-way DW 5–3.5 Å: +16.2%`; `3-way DW 5–3.5 Å: +14.1%`; `2-way noDW 5–3.5 Å: +9.8%`; outer bands: `7/8` in `2-way DW/noDW 15–8 Å` and `2-way noDW 3.5–2.5 Å`, `8/8` in `2-way DW 3.5–2.5 Å` and `3-way DW 15–8 Å`, `6/8` in `3-way DW 3.5–2.5 Å` with worst movie `−27.9%`).
   - **Gold-standard RELION 5.0 3D reconstruction (all 24 movies, 4,452 particles, D2 symmetry, `Refine3D/job029` fixed Euler angles + CTF):**
     - On **unregistered** fixed `job029` particle origins (which were refined against `v1`), `nextgen_mc` is penalized by the smooth local micrograph coordinate offset between methods (`0.55 px` RMS in `frame0` gauge → `3.155 Å`, `FSC(4–2.8 Å) = 0.3195`; larger in `centroid` gauge → `3.252 Å`).
     - Transferring only each particle's subpixel `(rlnOriginXAngst, rlnOriginYAngst)` by the smooth 6-parameter quadratic micrograph-to-micrograph frame offset (**zero pixel edits**; opposite-sign negative control degrades to `3.285 Å` / `FSC 0.2071`), `nextgen_mc` (`nextgen_f0_pure`) delivers a statistically significant high-resolution 3D FSC gain under 24-fold leave-one-movie-out (LOMO) jackknife, while thresholded 0.143 resolution and Guinier B-factor are statistically indistinguishable:
@@ -163,11 +163,12 @@ Particles: all 4,452 refined $\beta$-galactosidase particles across all 24 micro
 | `nextgen` (`centroid`) | `centroid` / rigid only (unregistered local) | 3.252 | -48.99 | 0.4464 | 0.2131 | 0.0589 | 0.0240 | 0.2128 |
 | `nextgen_f0_full` | `frame0` / rigid only (unregistered local) | 3.155 | -51.83 | 0.5477 | 0.3178 | 0.1147 | 0.0433 | 0.3099 |
 | `nextgen_f0_pure` | `frame0` / rigid only (unregistered local) | 3.155 | -53.12 | 0.5491 | 0.3195 | 0.1160 | 0.0436 | 0.3114 |
-| `nextgen_f0_pure` (wrong sign control) | `frame0` / `+1` opposite-sign origin shift | 3.285 | -49.95 | 0.4335 | 0.2071 | 0.0570 | — | — |
+| `nextgen_f0_pure` (wrong sign control) | `frame0` / `+1` opposite-sign origin shift | 3.285 | -49.95 | 0.4335 | 0.2071 | 0.0570 | 0.0215 | — |
 | **`nextgen_f0_full` (orig-reg)** | `frame0` / 6-param smooth origin transfer | 2.951 | -52.65 | **0.5906** | **0.3675** | **0.1496** | — | **0.3566** |
 | **`nextgen_f0_pure` (orig-reg)** | `frame0` / 6-param smooth origin transfer | 2.951 | -52.67 | **0.5927** | **0.3700** | **0.1514** | **0.0580** | **0.3589** |
 
 **24-fold Leave-One-Movie-Out (LOMO) Jackknife (`nextgen_f0_pure` origin-registered minus `v1`):**
+*(Note: the LOMO jackknife was run on `nextgen_f0_pure`, selected after comparing both origin-registered arms on `all24` — `FSC(4–2.8 Å) = 0.3700` vs `0.3675` for `nextgen_f0_full`.)*
 
 | Metric | `v1` (`all24`) | `nextgen_mc` (`all24`) | Paired diff ± LOMO SE | LOMO $z$-score | Interpretation |
 |---|---:|---:|---:|---:|---|

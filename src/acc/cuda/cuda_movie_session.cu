@@ -450,7 +450,15 @@ struct TransferStreams {
 struct RetainedBatchedPatchCache {
     BatchedPatchAlignmentWorkspace workspace;
     TransferStreams transfer_streams;
+    mc_cuda::CudaWorkerPlanPool *registered_pool = nullptr;
     ~RetainedBatchedPatchCache() {
+        // Unregister before tearing down so ~CudaWorkerPlanPool() never
+        // invokes extra_drop_fn on this already-destroyed object.
+        if (registered_pool && registered_pool->extra_drop_ctx == this) {
+            registered_pool->extra_drop_fn = nullptr;
+            registered_pool->extra_drop_ctx = nullptr;
+        }
+        registered_pool = nullptr;
         (void)transfer_streams.drop(nullptr);
         (void)workspace.release();
     }
@@ -467,10 +475,14 @@ static bool dropRetainedBatchedPatch(void *ctx, CudaFailureState *failure) {
 }
 
 static RetainedBatchedPatchCache &getRetainedBatchedPatchCache() {
-    static thread_local RetainedBatchedPatchCache cache;
+    // Initialize CudaWorkerPlanPool strictly BEFORE cache so C++17 reverse
+    // thread_local destruction order guarantees ~RetainedBatchedPatchCache()
+    // runs first while `pool` is still alive and unregisters itself cleanly.
     mc_cuda::CudaWorkerPlanPool &pool = mc_cuda::getWorkerPlanPool();
+    static thread_local RetainedBatchedPatchCache cache;
     pool.extra_drop_fn = &dropRetainedBatchedPatch;
     pool.extra_drop_ctx = &cache;
+    cache.registered_pool = &pool;
     return cache;
 }
 
@@ -858,6 +870,9 @@ bool CudaMovieSession::ensureDeviceGain(const MultidimArray<float> *gain_ref, si
             HANDLE_ERROR(cudaMalloc((void**)&d_gain, sz_real));
         }
         HANDLE_ERROR(cudaMemcpy(d_gain, gain_ref->data, sz_real, cudaMemcpyHostToDevice));
+        // Ensure the legacy-stream gain upload is visible to non-blocking
+        // TransferStreams before convertGainAndAccumulateNativeKernel reads d_gain.
+        HANDLE_ERROR(cudaStreamSynchronize(0));
         d_gain_borrowed = false;
         return true;
     }
@@ -894,7 +909,12 @@ bool CudaMovieSession::ensureDeviceGain(const MultidimArray<float> *gain_ref, si
             recordFailure(alloc_err, __func__, __LINE__);
             return false;
         }
-        const cudaError_t copy_err = cudaMemcpy(fresh, gain_ref->data, sz_real, cudaMemcpyHostToDevice);
+        cudaError_t copy_err = cudaMemcpy(fresh, gain_ref->data, sz_real, cudaMemcpyHostToDevice);
+        if (copy_err == cudaSuccess) {
+            // Make the legacy-stream upload globally visible before non-blocking
+            // TransferStreams launch gain kernels on the first movie or gain change.
+            copy_err = cudaStreamSynchronize(0);
+        }
         if (copy_err != cudaSuccess) {
             logfile << "CUDA Error in " << __FILE__ << ":" << __LINE__ << " : "
                     << cudaGetErrorString(copy_err) << std::endl;
@@ -2546,6 +2566,19 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
     HANDLE_ERROR(cudaMemGetInfo(&free_bytes, &total_bytes));
     const size_t required = patch_preparation_bytes + alignment;
     if (required <= free_bytes) return true;
+    // Do not let retained inter-movie patch caches cause a refusal that a fresh
+    // allocation would have admitted: drop retained patch resources and re-probe.
+    mc_cuda::CudaWorkerPlanPool::PatchPrepEntry &prep = mc_cuda::getWorkerPlanPool().patch_prep;
+    RetainedBatchedPatchCache &retained_batch = getRetainedBatchedPatchCache();
+    if (prep.held() || retained_batch.workspace.isValid()) {
+        const bool prep_ok = prep.drop(&failure_state);
+        retained_batch.workspace.setFailureState(&failure_state);
+        const bool ws_ok = retained_batch.workspace.release();
+        retained_batch.workspace.setFailureState(nullptr);
+        if (!prep_ok || !ws_ok) return false;
+        HANDLE_ERROR(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (required <= free_bytes) return true;
+    }
     logfile << "Local alignment admission declined: requires " << required
             << " bytes of workspace, available " << free_bytes
             << " bytes; falling back to streaming pipeline." << std::endl;
@@ -2594,6 +2627,18 @@ bool CudaMovieSession::admitPatchRetry(int patch_w, int patch_h, int n_groups,
     size_t free_bytes = 0, total_bytes = 0;
     HANDLE_ERROR(cudaMemGetInfo(&free_bytes, &total_bytes));
     if (required <= free_bytes) return true;
+    // Drop any retained inter-movie patch resources before declining retry admission.
+    mc_cuda::CudaWorkerPlanPool::PatchPrepEntry &prep = mc_cuda::getWorkerPlanPool().patch_prep;
+    RetainedBatchedPatchCache &retained_batch = getRetainedBatchedPatchCache();
+    if (prep.held() || retained_batch.workspace.isValid()) {
+        const bool prep_ok = prep.drop(&failure_state);
+        retained_batch.workspace.setFailureState(&failure_state);
+        const bool ws_ok = retained_batch.workspace.release();
+        retained_batch.workspace.setFailureState(nullptr);
+        if (!prep_ok || !ws_ok) return false;
+        HANDLE_ERROR(cudaMemGetInfo(&free_bytes, &total_bytes));
+        if (required <= free_bytes) return true;
+    }
     logfile << "Resident patch retry admission declined: requires " << required
             << " bytes, available " << free_bytes
             << " bytes; falling back to streaming pipeline." << std::endl;
@@ -2828,22 +2873,42 @@ void CudaMovieSession::alignPatchesBatched(
     BatchedPatchAlignmentWorkspace &workspace = batched_patch_alignment_workspace;
     const size_t per_patch = BatchedPatchAlignmentWorkspace::bytesPerPatch(
         n_groups, patch_w, patch_h, scaled_B, ccf_downsample);
-    int chunk = choosePatchBatchChunk(n_patches, per_patch, free_bytes, total_bytes, cap);
+    // Credit any already-held retained batched workspace so choosePatchBatchChunk
+    // never double-counts its VRAM against itself on tight GPUs. If the retained
+    // workspace does not match the chosen chunk/geometry, release it and re-query
+    // cudaMemGetInfo so the fresh reservation sees the true freed memory.
+    int chunk = 0;
     bool took_retained_batched = false;
-    if (retain_alignment_plans_ && chunk > 0 &&
+    if (retain_alignment_plans_ &&
         mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled()) {
         RetainedBatchedPatchCache &cache = getRetainedBatchedPatchCache();
-        if (cache.workspace.matches(chunk, n_groups, patch_w, patch_h, scaled_B, ccf_downsample, device_id)) {
-            workspace.swap(cache.workspace);
-            workspace.setFailureState(&failure_state);
-            took_retained_batched = true;
-        } else if (cache.workspace.isValid()) {
-            (void)cache.workspace.release();
+        if (cache.workspace.isValid()) {
+            const size_t held_bytes = cache.workspace.bufferBytes() + cache.workspace.cufftWorkBytes();
+            const size_t effective_free = (held_bytes <= total_bytes - free_bytes)
+                                        ? (free_bytes + held_bytes) : total_bytes;
+            const int candidate_chunk = choosePatchBatchChunk(
+                n_patches, per_patch, effective_free, total_bytes, cap);
+            if (candidate_chunk > 0 &&
+                cache.workspace.matches(candidate_chunk, n_groups, patch_w, patch_h,
+                                        scaled_B, ccf_downsample, device_id)) {
+                chunk = candidate_chunk;
+                workspace.swap(cache.workspace);
+                workspace.setFailureState(&failure_state);
+                took_retained_batched = true;
+            } else {
+                (void)cache.workspace.release();
+                size_t refreshed_free = 0, refreshed_total = 0;
+                if (cudaMemGetInfo(&refreshed_free, &refreshed_total) == cudaSuccess) {
+                    free_bytes = refreshed_free;
+                    total_bytes = refreshed_total;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
         }
     }
-    // The estimate omits allocator granularity and the cuFFT work area, so a
-    // declined reservation is retried smaller before giving up.
     if (!took_retained_batched) {
+        chunk = choosePatchBatchChunk(n_patches, per_patch, free_bytes, total_bytes, cap);
         while (chunk > 0 && !workspace.reserve(chunk, n_groups, patch_w, patch_h, scaled_B,
                                                ccf_downsample, device_id))
             chunk /= 2;

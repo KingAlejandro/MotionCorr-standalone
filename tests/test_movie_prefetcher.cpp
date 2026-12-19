@@ -213,6 +213,30 @@ int main(int argc, char **argv) {
 		check(true, "rapid cancelAndJoin and mid-flight destructor completed cleanly");
 	}
 
+	// --- 5. Concurrent SleepingThreadPool::runTeam callers -------------------
+	{
+		mc_prefetch::SleepingThreadPool pool(4);
+		std::atomic<int> total_sum{0};
+		std::atomic<int> failures{0};
+		std::vector<std::thread> callers;
+		for (int c = 0; c < 4; ++c) {
+			callers.emplace_back([&, c]() {
+				for (int rep = 0; rep < 25; ++rep) {
+					std::atomic<int> team_mask{0};
+					const bool ok = pool.runTeam(4, [&](int tid) {
+						team_mask.fetch_or(1 << tid, std::memory_order_relaxed);
+						total_sum.fetch_add(1, std::memory_order_relaxed);
+					});
+					if (!ok || team_mask.load() != 0xF)
+						failures.fetch_add(1, std::memory_order_relaxed);
+				}
+			});
+		}
+		for (auto &t : callers) t.join();
+		check(failures.load() == 0 && total_sum.load() == 4 * 25 * 4,
+		      "concurrent SleepingThreadPool::runTeam calls serialized safely without data races");
+	}
+
 	fs::remove_all(workdir, ec);
 	std::printf("\n%s (%d failures)\n", g_failures ? "FAILED" : "PASSED", g_failures);
 	return g_failures ? 1 : 0;

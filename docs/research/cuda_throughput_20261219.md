@@ -8,7 +8,7 @@ This note documents the profiling, design, numerical parity verification, and pa
 
 - **Host:** `4GPUs` (AMD EPYC 7452, 4× NVIDIA A100-PCIE-80GB).
 - **Resource isolation:** strictly pinned to GPU 0 (`CUDA_VISIBLE_DEVICES=0`, verified idle at 0% utilization / 4 MiB baseline VRAM before runs) and CPUs 0–23 (`taskset -c 0-23`), with scratch under `/mnt/clathrin/alex-research-20261218/neonPerf`, compile lock `/tmp/motioncorr-build.lock`, and GPU execution lock `/tmp/motioncorr-gpu0-correctness.lock`.
-- **Build configuration:** `Release`, `-DCUDA=ON`, `-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc`, `-DCMAKE_CUDA_ARCHITECTURES=80`, `-DBUILD_TESTING=ON`, `USE_NVCOMP=OFF`. Optional `libdeflate` (`/usr/lib/x86_64-linux-gnu/libdeflate.so`, MIT license, GPL-2.0-or-later compatible) is auto-detected at configure time (`MOTIONCORR_HAVE_LIBDEFLATE=1`) with automatic LibTIFF fallback when absent.
+- **Build configuration:** `Release`, `-DCUDA=ON`, `-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc`, `-DCMAKE_CUDA_ARCHITECTURES=80`, `-DBUILD_TESTING=ON`, **`USE_NVCOMP=OFF`**. Optional `libdeflate` (`/usr/lib/x86_64-linux-gnu/libdeflate.so`, MIT license, GPL-2.0-or-later compatible) is controlled by `-DUSE_LIBDEFLATE=ON` (default `ON`, auto-detected when headers and library are present, cleanly disableable via `-DUSE_LIBDEFLATE=OFF` with automatic LibTIFF fallback). Note that builds configured with `-DUSE_NVCOMP=ON` skip Deflate uint16 background prefetch under default `--ingest auto` so device-side nvCOMP ingest keeps priority unless `--ingest compact` is selected.
 - **OS page cache state:** warm page cache across paired A/B/B/A runs (1 warm-up pair executed before timed runs).
 
 ### Baseline Profile on `main` (`031ccc93`)
@@ -32,18 +32,19 @@ Profiling the 24 real RELION 3.0 K2 tutorial movies (`3710×3838×24` uint16 Ado
 2. **Bounded 2-Slot Compact Staging & 1-Movie Background Prefetcher (`src/movie_prefetcher.h`, `src/motioncorr_runner.cpp`):**
    - Overlaps Movie N+1's CPU decode (TIFF, MRC, or EER) into a reusable compact uint8/uint16 `CompactStagingSlot` with Movie N's GPU compute and async output writing, using a condition-variable `SleepingThreadPool` (zero OpenMP spin while idle).
    - **Host pinning latency control:** allocates slots via anonymous `mmap` (explicitly without `MADV_HUGEPAGE`, avoiding Linux THP synchronous compaction stalls measured at 1.9–3.4 s under fragmented RAM), lets the parallel decoder fault pages on first fill, and calls `cudaHostRegister` once per slot on the main thread (measured ~115 ms one-time cost, sustaining ~24.3 GB/s PCIe Gen4 H2D).
-   - **Bounded memory cap:** strictly gated by `MOTIONCORR_PREFETCH_MAX_MB` (default `1024` MiB per slot; set `MOTIONCORR_MOVIE_PREFETCH=0` to disable prefetching). Unlike earlier float32 prefetch experiments (+2.55 GiB RSS on 24-frame K2 movies), compact uint16 2-slot ping-pong adds ~730 MiB Max RSS on the 24 K2 movies and automatically skips prefetching when a single movie exceeds the cap (e.g., 1280 MiB 4K×40 uint16 movies stay within +1 MiB RSS unless the user opts into a higher cap such as `MOTIONCORR_PREFETCH_MAX_MB=2048`).
-   - Deterministic ownership & error propagation: worker threads never touch CUDA; exceptions propagate via `std::exception_ptr` with RAII cancellation on movie failure or teardown.
+   - **Bounded memory cap:** strictly gated by `MOTIONCORR_PREFETCH_MAX_MB` (default `1024` MiB per slot; set `MOTIONCORR_MOVIE_PREFETCH=0` to disable prefetching). Unlike earlier float32 prefetch experiments (+2.55 GiB RSS on 24-frame K2 movies), compact uint16 2-slot ping-pong adds ~730 MiB Max RSS on the 24 K2 movies and automatically skips prefetching when a single movie exceeds the cap (for 1280 MiB 4K×40 uint16 movies at the default 1024 MiB cap, LZW shows `+1.2 MiB` RSS delta and Deflate shows `+213.7 MiB` RSS delta from single-open file `mmap` + `libdeflate` state, unless the user opts into a higher cap such as `MOTIONCORR_PREFETCH_MAX_MB=2048`).
+   - Deterministic ownership & fail-closed fallback: worker threads never touch CUDA; `SleepingThreadPool::runTeam` is serialized by an explicit mutex; failed background prefetches are discarded and retried inline (so transient I/O errors recover while persistent errors still fail identically to `main`); if `CudaMovieSession::initialize()` declines after a movie was prefetched, the runner resets the prefetched aliases and re-initializes the local `EERRenderer`/`Image` header before entering the streaming/float fallback path.
 
 3. **2-Stream Pinned Async H2D + Fused Gain/Sum (`src/acc/cuda/cuda_movie_session.cu`):**
-   - Double-buffers frame H2D transfers (`cudaMemcpyAsync` on 2 dedicated `TransferStreams` torn down through `CudaPlanPool::extra_drop_fn`) overlapped with `convertGainAndAccumulateNativeKernel<T>` (using `__ldg` on `d_gain`), borrowing two frame staging slices from the not-yet-live `d_Fframes` buffer via `fourier_guard` with zero net VRAM growth.
+   - Double-buffers frame H2D transfers (`cudaMemcpyAsync` on 2 dedicated `TransferStreams` torn down through `CudaWorkerPlanPool::extra_drop_fn`, with guaranteed C++17 reverse `thread_local` destruction unregistration in `~RetainedBatchedPatchCache()`) overlapped with `convertGainAndAccumulateNativeKernel<T>` (using `__ldg` on `d_gain`), borrowing two frame staging slices from the not-yet-live `d_Fframes` buffer via `fourier_guard` with zero net VRAM growth.
+   - `ensureDeviceGain()` synchronizes legacy stream 0 immediately after `d_gain` uploads so non-blocking `TransferStreams` never race a first-movie or gain-change upload.
 
 4. **CUDA Workspace Reuse, Pre-FFT Scratch Arena, and Dose/IFFT Optimizations (`src/acc/cuda/cuda_plan_pool.h`, `cuda_alignpatch.{h,cu}`, `cuda_movie_session.{h,cu}`, `cuda_realspace_dw.{h,cu}`):**
    - Reuses pre-FFT `d_Fframes` as a scratch arena for `reduceUnalignedSum`, `reduceUnalignedSumSqDev`, and `collectAboveThreshold`, eliminating 6 per-movie `cudaMalloc`/`cudaFree` calls in `hot pixels`.
-   - Caches cuFFT work-size probes in `LocalAdmissionCache` while keeping `cudaMemGetInfo` live.
+   - Caches cuFFT work-size probes in `LocalAdmissionCache` while keeping `cudaMemGetInfo` live; both `admitLocalAlignment` / `admitPatchRetry` (drop retained patch caches and re-probe before declining) and `alignPatchesBatched` (credit already-held workspace bytes into `choosePatchBatchChunk` or drop and re-query on miss) avoid double-counting retained patch VRAM on tight GPUs.
    - Opt-in `setRetainAlignmentPlans(true)` (enabled in `MotioncorrRunner::run()` for multi-movie batches) retains `plan_patch_r2c` and `BatchedPatchAlignmentWorkspace` across same-geometry movies.
    - Attaches precomputed `ne` (`scratch.ne`) inside consumed `d_Iframes` space when `n_frames >= 4` via `computeDoseNormalizationWithNeKernel` / `applyDoseWeightWithNeKernel`, and tunes `interpolateAndAccumulatePolynomialKernel` to `dim3(32, 8)` with `__ldg` loads.
-   - Skips the CUDA global IFFT when `!need_real_space_before_dw` (global-only dose-weighted runs).
+   - Skips the resident CUDA global IFFT (`movie_session && !need_real_space_before_dw`, logging `"Skipping the global inverse FFT"`) and lets non-resident GPU runs fall through to the CPU reshape-only path.
 
 ---
 
@@ -69,9 +70,9 @@ All outputs were compared directly against `main` (`031ccc93`) on GPU 0 (MRC cor
 
 ### 1. Real 24-Movie K2 Tutorial Dataset (`patch 5×5 + DW`, `--bin_factor 1`)
 
-Protocol: 1 warm-up pair + **5 interleaved A/B/B/A pairs** (10 timed runs per arm, A=`main 031ccc93`, B=`perf/cuda-throughput-20261219`), unprofiled `/usr/bin/time -v` wall time & Max RSS; peak VRAM sampled via `nvidia-smi` (50 ms polling) during dedicated `--profile --profile_device_timing 0` runs.
+Protocol: 1 warm-up pair + **5 interleaved A/B/B/A pairs** (10 timed runs per arm, A=`main 031ccc93`, B=`perf/cuda-throughput-20261219`), unprofiled `/usr/bin/time -v` wall time & Max RSS (`USE_NVCOMP=OFF`). Steady-state per-movie medians (`2.21×` at `--j 8`, `2.22×` at `--j 16`) and Peak VRAM (`3371` vs `3429 MiB`, `+58 MiB` from `50 ms` `nvidia-smi` polling) come from dedicated single `--profile --profile_device_timing 0` runs, distinct from the paired unprofiled A/B/B/A end-to-end wall medians (`1.584×` at `--j 8`, `1.729×` at `--j 16`).
 
-| Configuration | Arm | Wall Median (s) | Wall IQR (s) | Min–Max (s) | Steady Movie Median (ms) | Max RSS (MiB) | Peak VRAM (MiB) | Speedup (Wall / Steady) |
+| Configuration | Arm | Paired Wall Median (s) | Paired Wall IQR (s) | Paired Min–Max (s) | Profiled Steady Med (ms) | Max RSS (MiB) | Sampled Peak VRAM (MiB) | Speedup (Paired Wall / Profiled Steady) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`--j 8`** (5 A/B/B/A pairs) | `main` | 9.785 | 0.816 | 9.607–17.524 | 373.1 | 955.4 | 3371 | 1.00× / 1.00× |
 | **`--j 8`** (ablation, `PREFETCH=0`, 1 profiled run) | `opt (no prefetch)` | 8.172 | — | — | 298.0 | 1039.6 | 3427 | 1.20× / 1.25× |
@@ -119,7 +120,9 @@ Protocol: 1 warm-up + parity run + **3 interleaved A/B/B/A pairs** (6 timed runs
 ### New Discriminating Unit Tests
 
 - `tests/test_tiff_movie_reader.cpp` (`TiffMovieReader`): verifies byte-for-byte identity against LibTIFF across uint8/uint16 × Uncompressed/Deflate/LZW × single-row & multi-row strips, multi-threaded strip chunking determinism, fail-closed rejection/fallback on unsupported predictor/tiled/float32 TIFFs, and safe rejection of truncated/corrupt Deflate & LZW strips.
-- `tests/test_movie_prefetcher.cpp` (`MoviePrefetcher`): verifies 6-movie ping-pong byte-identity against LibTIFF (Deflate uint16 and LZW uint8), strict memory-cap enforcement (`max_slot_bytes`), exact `std::exception_ptr` propagation on mid-batch missing/corrupt movies without deadlocking or corrupting subsequent movies, and clean RAII cancellation mid-flight.
+- `tests/test_movie_prefetcher.cpp` (`MoviePrefetcher`): verifies 6-movie ping-pong byte-identity against LibTIFF (Deflate uint16 and LZW uint8), strict memory-cap enforcement (`max_slot_bytes`), exact `std::exception_ptr` propagation on mid-batch missing/corrupt movies without deadlocking or corrupting subsequent movies, clean RAII cancellation mid-flight, and concurrent `SleepingThreadPool::runTeam` serialization across 4 caller threads.
+- `tests/cuda_retained_patch_thread_exit.cpp` (`CudaRetainedPatchThreadExit`): verifies `CudaWorkerPlanPool` + `RetainedBatchedPatchCache` thread-exit destruction order on spawned `std::thread`s (zero use-after-free), explicit `dropAll()` + reuse, and bit-exact 2-stream `applyGainDefectsAndSumU16` across fresh gain uploads and gain-generation changes.
+- `tests/run_eer_prefetch_fallback.py` (`CudaEerPrefetchFallback`): injects a `cudaMalloc` OOM in `CudaMovieSession::initialize()` on Movie 1 after Movie 0 prefetched Movie 1's EER frames, verifying clean local `EERRenderer` re-open, streaming fallback completion, and exact MRC parity against reference.
 
 ### Full CTest Verification
 
@@ -142,5 +145,7 @@ CUDA_VISIBLE_DEVICES=0 taskset -c 0-23 ctest --test-dir build-verify --output-on
 
 - **Cold disk I/O:** all paired timings above reflect warm OS page cache; on slow network storage, background prefetch still overlaps storage reads with GPU compute, though total throughput becomes storage-bound.
 - **Early CPU binning (`--bin_factor 2`):** when early Fourier binning runs on host CPU float32 frames, compact uint8/uint16 staging is bypassed, so runtime remains host-FFT-bound (bit-exact parity preserved, 1.002× neutral).
-- **Large movie memory cap:** by default `MOTIONCORR_PREFETCH_MAX_MB=1024` bounds 2-slot compact staging to avoid excessive host RSS on workstation-class machines; high-RAM servers processing >1 GiB/movie compact stacks (such as 4K×40 uint16 at 1280 MiB) can set `MOTIONCORR_PREFETCH_MAX_MB=2048` to unlock the full overlap speedup.
+- **nvCOMP builds (`-DUSE_NVCOMP=ON`):** all benchmarks above were run with `USE_NVCOMP=OFF`. When built with `-DUSE_NVCOMP=ON`, Deflate uint16 background prefetch is skipped under default `--ingest auto` so nvCOMP device-side ingest keeps priority (pass `--ingest compact` to use host compact prefetch on an nvCOMP build).
+- **Large movie memory cap:** by default `MOTIONCORR_PREFETCH_MAX_MB=1024` bounds 2-slot compact staging to avoid excessive host RSS on workstation-class machines; for 1280 MiB 4K×40 uint16 movies at the default cap, LZW shows `+1.2 MiB` RSS delta (`1701.6 → 1702.8 MiB`) while Deflate shows `+213.7 MiB` RSS delta (`1701.8 → 1915.5 MiB`) from single-open file `mmap` + `libdeflate` decode state. High-RAM servers processing >1 GiB/movie compact stacks can set `MOTIONCORR_PREFETCH_MAX_MB=2048` to unlock the full overlap speedup.
+- **Peak VRAM measurement:** the `+58 MiB` Peak VRAM difference (`3371 → 3429 MiB`) on the 24 real K2 tutorial movies is from `50 ms` `nvidia-smi` polling during profiled runs rather than allocator-level instrumentation.
 - **`CompressedMrcStatus_bz2`:** `pbzip2` is not installed on `4GPUs`, so `CompressedMrcStatus_bz2` is excluded from the local CTest run (unrun, not claimed as a pass).

@@ -86,6 +86,8 @@ public:
 	int maxThreads() const { return static_cast<int>(helpers_.size()) + 1; }
 
 	bool runTeam(int requested_threads, const std::function<void(int)> &fn) {
+		// Serialize concurrent callers so job_/pending_/generation_ never race.
+		std::lock_guard<std::mutex> team_lock(team_m_);
 		const int active = std::max(1, std::min(requested_threads, maxThreads()));
 		if (active == 1) {
 			try { fn(0); return true; } catch (...) { return false; }
@@ -132,6 +134,7 @@ private:
 	}
 
 	std::vector<std::thread> helpers_;
+	std::mutex team_m_;
 	std::mutex m_;
 	std::condition_variable cv_work_, cv_done_;
 	const std::function<void(int)> *job_ = nullptr;

@@ -1102,10 +1102,15 @@ void MotioncorrRunner::run()
 		{
 			if (!fn_eer_gain_reference.empty())
 				fn_gain_reference = EERRenderer::isEER(fn_micrographs[imic]) ? fn_eer_gain_reference : regular_gain;
-			const bool has_prefetched =
+			bool has_prefetched =
 				active_prefetcher && active_prefetcher->takePrefetched(imic, prefetched_holder);
-			if (has_prefetched && prefetched_holder.error)
-				std::rethrow_exception(prefetched_holder.error);
+			if (has_prefetched && prefetched_holder.error) {
+				// Discard a failed background prefetch and retry inline so transient
+				// I/O errors recover cleanly while persistent errors still fail via
+				// the normal inline path with identical diagnostics.
+				prefetched_holder.reset();
+				has_prefetched = false;
+			}
 
 			const int exp_frames = (imic < (long int)expected_frames_micrographs.size())
 			                     ? expected_frames_micrographs[imic] : expected_frames;
@@ -2612,8 +2617,14 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		}
 	} else if (prefetched_available) {
 		// Resident CUDA session unavailable or float/nvCOMP forced: release
-		// prefetched compact aliases before reading on the fallback path.
+		// prefetched compact aliases and restore local reader state before
+		// falling through to the streaming/float host reader.
 		active_prefetched->reset();
+		if (isEER) {
+			renderer.read(fn_mic, eer_upsampling);
+		} else if (!isCompressedMRC) {
+			Ihead.read(fn_mic, false, -1, false, true);
+		}
 	}
 	if (!used_prefetched_frames && ingest_mode != INGEST_FLOAT &&
 	    !nvcomp_ingested && movie_session && eer_fits_u16) {
@@ -3780,12 +3791,13 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	RCTIC(TIMING_GLOBAL_IFFT);
 	bool cuda_global_ifft_done = false;
 #ifdef _CUDA_ENABLED
-	if (!need_real_space_before_dw && (movie_session || use_gpu)) {
+	if (!need_real_space_before_dw && movie_session) {
+		logfile << "Skipping the global inverse FFT (real-space globally aligned frames are not needed before dose weighting)." << std::endl;
 		cuda_global_ifft_done = true;
 	} else if (movie_session) {
 		logfile << "Reconstructing globally aligned frames (CUDA in-VRAM)..." << std::endl;
 		cuda_global_ifft_done = movie_session->computeGlobalInverseFFT();
-	} else if (use_gpu) {
+	} else if (use_gpu && need_real_space_before_dw) {
 		logfile << "Reconstructing globally aligned frames (CUDA)..." << std::endl;
 		// Retain the real frames on device for local patch extraction when memory
 		// permits. cudaPreparePatch falls back to the host images otherwise.

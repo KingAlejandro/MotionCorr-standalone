@@ -42,6 +42,9 @@ class DefectStats:
     skipped_max_fraction: bool = False
 
 
+_Q25_EPS = 1e-9
+
+
 def _select_all_zero_boundary_ring(
     raw_az: np.ndarray,
     gain_bad: np.ndarray,
@@ -116,7 +119,10 @@ def _select_all_zero_boundary_ring(
         ring_vals = sum_img[ry_u, rx_u]
         q25 = float(np.percentile(ring_vals, 25.0))
         has_core = bool(np.any(core_map[cy, cx]))
-        if (q25 >= guard) or (has_core and q25 >= min_core_q25):
+        # Ring totals are rebuilt as mean * n_frames (here and on the GPU), which is
+        # inexact for some integer sums (16/49*49 < 16); the tolerance keeps the
+        # documented >= thresholds for integer-count rings that sit exactly on them.
+        if (q25 >= guard - _Q25_EPS) or (has_core and q25 >= min_core_q25 - _Q25_EPS):
             kept[cy, cx] = True
     return kept
 

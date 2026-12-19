@@ -1774,7 +1774,9 @@ static int run_hot_pixel_clean_and_stats(
                     size_t hi = std::min(vals.size() - 1, lo + 1);
                     double frac = pos - (double)lo;
                     double q25 = vals[lo] * (1.0 - frac) + vals[hi] * frac;
-                    if ((q25 >= 16.0) || (has_core && q25 >= 4.0)) {
+                    // Same 1e-9 tolerance as defects.py: totals rebuilt as mean * n_frames
+                    // are inexact for some integer sums (16/49*49 < 16).
+                    if ((q25 >= 16.0 - 1e-9) || (has_core && q25 >= 4.0 - 1e-9)) {
                         for (int i : mems) {
                             kept_yx.push_back(h_az_yx[2 * i]);
                             kept_yx.push_back(h_az_yx[2 * i + 1]);

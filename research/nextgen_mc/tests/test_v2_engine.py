@@ -707,6 +707,34 @@ class TestV2Engine(unittest.TestCase):
         np.testing.assert_array_equal(gpu_mask, cpu_mask)
         self.assertGreater(float(np.mean(out[:, 60:68, 60:68])), 15.0)
 
+    def test_boundary_ring_threshold_tie_cpu_gpu_agree(self) -> None:
+        """Integer-count ring exactly at q25 == 16 over 49 frames must pass the >= 16 guard.
+
+        Both backends rebuild totals as mean * n_frames, and 16/49*49 == 15.999999999999998.
+        """
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        ny, nx, n_frames = 64, 64, 49
+        frames = np.zeros((n_frames, ny, nx), dtype=np.float32)
+        frames[:16] = 1.0  # every pixel totals exactly 16 counts
+        frames[:, 29:35, 29:35] = 0.0  # 6x6 dead cluster (no 7x7 core)
+
+        cpu_mask, cpu_stats = detect_defect_mask(frames, gain=None, max_fraction=0.05)
+        self.assertEqual(cpu_stats.n_all_zero, 36)
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=True, max_fraction=0.05)
+            gpu_stats = sess.get_defect_stats()
+            gpu_mask = sess.get_defect_mask()
+        finally:
+            sess.destroy()
+        self.assertEqual(gpu_stats["n_all_zero"], 36)
+        np.testing.assert_array_equal(gpu_mask, cpu_mask)
+
     def test_large_nan_block_no_nonfinite_survives_gpu(self) -> None:
         """Re-review #2: central 300x300 NaN block (> 2*128 peel rings) must leave zero non-finite pixels."""
         from research.nextgen_mc.cuda.wrapper import get_cuda_backend

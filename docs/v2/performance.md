@@ -2,7 +2,21 @@
 
 **Target:** Match or beat `v1` (`v0.1.0-rc2`, `main` commit `031ccc93`) end-to-end wall time per movie on identical A100 hardware without changing `#317` (`34160a73`) numerical outputs.
 
-## 1. Headline Paired A/B Results (`v1` vs `nextgen_mc`)
+## Current result (quiet host, 2026-12-19 20:22 UTC)
+
+The busy-host ratios in section 1 overstated the speed-up: contention slowed `v1` (16 CPU threads) more than `nextgen_mc`. Re-measured on a quiet host (1-minute load `2.8–5.5`, GPUs 1–3 idle) with the same protocol, script and `v1` binary, on the final v2 head (#323 `d1297a73`, which contains this PR's driver unchanged):
+
+| Workload | Movies | `v1` med s/movie | v2 med s/movie | v2 / `v1` | Peak VRAM (`v1` / v2) |
+|---|---:|---:|---:|---:|---:|
+| `r12` `4096×4096×40` MRCS | 12 | 0.6107 | 0.6123 | **1.003×** | 6,103 / 23,145 MiB |
+| `tut24` `3710×3838×24` TIFF+gain | 24 | 0.3621 | 0.4050 | **1.119×** | 3,371 / 16,547 MiB |
+| `r4` `4096×4096×40` MRCS | 4 | 0.7339 | 0.8374 | 1.141× | 6,103 / 23,043 MiB |
+| `tut1` | 1 | 1.0037 | 1.6528 | 1.647× | 3,371 / 15,061 MiB |
+| `r1` | 1 | 1.2236 | 1.7273 | 1.412× | 6,103 / 20,471 MiB |
+
+So `nextgen_mc` matches `v1` on large batches and is 12–14% slower on batches of up to 24 tutorial-size movies. Steady-state compute is about 0.30 s/movie for both this PR (`dafdee15`) and #323 (301.8 vs 299.5 ms median, same quiet host). The deficit is fixed per-process cost: the first movie takes ~1.8 s (CUDA context, cuFFT plans, allocations, Python imports), which a 24-movie batch does not amortise. Summary data: `docs/v2/timing_20261219/summary.json` (in #323).
+
+## 1. Busy-host paired A/B results (superseded by the quiet-host table above)
 
 **Conditions:**
 - Host: `4GPUs` (AMD EPYC 7452, 124 CPUs, 4× NVIDIA A100-PCIE-80GB).

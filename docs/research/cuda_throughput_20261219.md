@@ -123,7 +123,18 @@ Protocol: 1 warm-up + parity run + **3 interleaved A/B/B/A pairs** (6 timed runs
 
 ### Full CTest Verification
 
-*(Populated from real git clone build on `4GPUs` GPU 0 — see final verification commit/PR summary.)*
+Verified on a fresh `git clone` of `74001233` (`perf/cuda-throughput-20261219`) on `4GPUs` built with:
+
+```bash
+cmake -S repo-verify -B build-verify -DCMAKE_BUILD_TYPE=Release -DCUDA=ON \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=80 \
+  -DBUILD_TESTING=ON -DPython3_EXECUTABLE="$HOME/.mc-venv/bin/python3"
+cmake --build build-verify -j8
+CUDA_VISIBLE_DEVICES=0 taskset -c 0-23 ctest --test-dir build-verify --output-on-failure -E CompressedMrcStatus_bz2
+```
+
+- **Result:** **151 / 151 passed (100%, 0 failed)** in **517.77 s** wall time (`54` CUDA tests / `53` hardware tests = `144.61 sec*proc`), including `TiffMovieReader`, `MoviePrefetcher`, `GainCacheOwnership`, `CiFailClosedControls`, `CudaGeometryRetention` (+ mutants), `CudaPatchBatch` (+ mutants), `CudaVramAlias` (+ mutants), `CudaDoseNormalization`, `CudaDoseSessionPlan`, and `CudaPreprocessingFailurePaths`.
+- **Excluded (unrun):** `CompressedMrcStatus_bz2` (`pbzip2` is not installed on `4GPUs`).
 
 ---
 

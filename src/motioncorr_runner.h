@@ -135,7 +135,7 @@ public:
 
 	// MotionCorr v2 engine (opt-in; default "v1" preserves existing behavior bit-for-bit)
 	int motion_engine = 1; // 1 = v1 (default), 2 = v2 (isotropic CCF + large-drift + per-axis clamp)
-	int v2_fit_mode = 1;   // 0 = ols, 1 = b2_ols (default pending A/B proof), 2 = huber (B2+conf+IRLS)
+	int v2_fit_mode = 0;   // 0 = ols (default), 1 = b2_ols, 2 = huber (B2+conf+IRLS)
 	bool local_interp_cubic = false; // --local_interp bilinear|cubic (default: bilinear for v1, cubic for v2)
 	bool do_blur_weighting = false; // Grant-Grigorieff * anisotropic intra-frame velocity sinc
 	bool blur_signed = false; // true: signed sinc (phase flip); false: clamp max(sinc, 0)

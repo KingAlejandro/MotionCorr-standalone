@@ -231,9 +231,9 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 		else if (interp_arg == "cubic") local_interp_cubic = true;
 		else REPORT_ERROR("--local_interp must be auto, bilinear or cubic. Got: " + interp_arg);
 	}
-	const std::string v2_fit_arg = parser.getOption("--v2_fit_mode", "With --motion_engine v2: local polynomial solver (ols, b2_ols [default], or huber)", "");
+	const std::string v2_fit_arg = parser.getOption("--v2_fit_mode", "With --motion_engine v2: local polynomial solver (ols [default], b2_ols, or huber)", "");
 	if (v2_fit_arg.empty()) {
-		v2_fit_mode = MotionEngineV2::FIT_B2_OLS;
+		v2_fit_mode = MotionEngineV2::FIT_OLS;
 	} else {
 		if (motion_engine != MotionEngineV2::ENGINE_V2)
 			REPORT_ERROR("--v2_fit_mode requires --motion_engine v2.");
@@ -6103,10 +6103,8 @@ void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial_V2(
 				float fx, fy;
 				MotionEngineV2::clampBilinearCoords((double)ix - x_fitted, (double)iy - y_fitted, nx, ny, x0, x1, y0, y1, fx, fy);
 				if (local_interp_cubic && nx > 1 && ny > 1) {
-					double xs = (double)ix - x_fitted, ys = (double)iy - y_fitted;
-					const double mx = (double)(nx - 1), my = (double)(ny - 1);
-					if (!(xs >= 0.0)) xs = 0.0; else if (xs > mx) xs = mx;
-					if (!(ys >= 0.0)) ys = 0.0; else if (ys > my) ys = my;
+					const double xs = MotionEngineV2::clampSourceCoord((double)ix - x_fitted, (double)(nx - 1));
+					const double ys = MotionEngineV2::clampSourceCoord((double)iy - y_fitted, (double)(ny - 1));
 					const double val = keysCubicSample(MULTIDIM_ARRAY(Iframes[iframe]()), nx, ny, x0, y0, xs - (double)x0, ys - (double)y0);
 					DIRECT_A2D_ELEM(Isum(), iy, ix) = (float)((double)DIRECT_A2D_ELEM(Isum(), iy, ix) + val);
 				} else {
@@ -6158,10 +6156,8 @@ void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial_withoutsum_V2
 				float fx, fy;
 				MotionEngineV2::clampBilinearCoords((double)ix - x_fitted, (double)iy - y_fitted, nx, ny, x0, x1, y0, y1, fx, fy);
 				if (local_interp_cubic && nx > 1 && ny > 1) {
-					double xs = (double)ix - x_fitted, ys = (double)iy - y_fitted;
-					const double mx = (double)(nx - 1), my = (double)(ny - 1);
-					if (!(xs >= 0.0)) xs = 0.0; else if (xs > mx) xs = mx;
-					if (!(ys >= 0.0)) ys = 0.0; else if (ys > my) ys = my;
+					const double xs = MotionEngineV2::clampSourceCoord((double)ix - x_fitted, (double)(nx - 1));
+					const double ys = MotionEngineV2::clampSourceCoord((double)iy - y_fitted, (double)(ny - 1));
 					const double val = keysCubicSample(MULTIDIM_ARRAY(Iframes[iframe]()), nx, ny, x0, y0, xs - (double)x0, ys - (double)y0);
 					DIRECT_A2D_ELEM(Ialignedframes[iframe](), iy, ix) = (float)((double)DIRECT_A2D_ELEM(Ialignedframes[iframe](), iy, ix) + val);
 				} else {

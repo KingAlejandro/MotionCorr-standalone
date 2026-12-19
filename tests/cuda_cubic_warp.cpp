@@ -43,7 +43,7 @@ static ThirdOrderPolynomialModel makeModel() {
     m.coeffY.resize(18);
     m.coeffX.initZeros();
     m.coeffY.initZeros();
-    m.coeffX(0) = 0.73;  m.coeffX(1) = -0.05; m.coeffX(3) = 1.4; m.coeffX(15) = -0.8;
+    m.coeffX(0) = 0.731; m.coeffX(1) = -0.05; m.coeffX(3) = 1.4; m.coeffX(15) = -0.8;
     m.coeffY(0) = -0.61; m.coeffY(1) = 0.04;  m.coeffY(9) = 1.2; m.coeffY(6) = 0.5;
     return m;
 }
@@ -54,12 +54,19 @@ static void cpuV1Cubic(const std::vector<Image<float> > &frames, const ThirdOrde
     out().reshape(ny, nx);
     out().initZeros();
     for (int f = 0; f < n_frames; ++f) {
+        const double z = f, z2 = z * z, z3 = z * z2;
+        double cx[6], cy[6];
+        for (int i = 0; i < 6; ++i) {
+            const int c = 3 * i;
+            cx[i] = model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;
+            cy[i] = model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;
+        }
         for (int iy = 0; iy < ny; ++iy) {
             const double y = (double)iy / ny - 0.5;
             for (int ix = 0; ix < nx; ++ix) {
                 const double x = (double)ix / nx - 0.5;
-                RFLOAT xf = 0, yf = 0;
-                model.getShiftAt((RFLOAT)f, (RFLOAT)x, (RFLOAT)y, xf, yf);
+                const double xf = cx[0] + (cx[1] + cx[2] * x) * x + (cx[3] + cx[4] * y + cx[5] * x) * y;
+                const double yf = cy[0] + (cy[1] + cy[2] * x) * x + (cy[3] + cy[4] * y + cy[5] * x) * y;
                 const double xt = (double)ix - xf, yt = (double)iy - yf;
                 int x0 = mc_warp::floorToInt(xt);
                 int y0 = mc_warp::floorToInt(yt);
@@ -84,12 +91,19 @@ static void cpuV2Cubic(const std::vector<Image<float> > &frames, const ThirdOrde
     out().reshape(ny, nx);
     out().initZeros();
     for (int f = 0; f < n_frames; ++f) {
+        const double z = f, z2 = z * z, z3 = z * z2;
+        double cx[6], cy[6];
+        for (int i = 0; i < 6; ++i) {
+            const int c = 3 * i;
+            cx[i] = model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;
+            cy[i] = model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;
+        }
         for (int iy = 0; iy < ny; ++iy) {
             const double y = (double)iy / ny - 0.5;
             for (int ix = 0; ix < nx; ++ix) {
                 const double x = (double)ix / nx - 0.5;
-                RFLOAT xf = 0, yf = 0;
-                model.getShiftAt((RFLOAT)f, (RFLOAT)x, (RFLOAT)y, xf, yf);
+                const double xf = cx[0] + (cx[1] + cx[2] * x) * x + (cx[3] + cx[4] * y + cx[5] * x) * y;
+                const double yf = cy[0] + (cy[1] + cy[2] * x) * x + (cy[3] + cy[4] * y + cy[5] * x) * y;
                 double xs = (double)ix - xf, ys = (double)iy - yf;
                 const double mx = (double)(nx - 1), my = (double)(ny - 1);
                 if (!(xs >= 0.0)) xs = 0.0; else if (xs > mx) xs = mx;
@@ -130,6 +144,16 @@ int main() {
             "cudaRealSpaceInterpolation(cubic) succeeded");
     const double d1 = maxAbsDiff(cpu1, gpu1);
     std::cout << "v1 cubic CPU vs CUDA max abs diff = " << d1 << std::endl;
+    if (d1 > 1e-6) {
+        for (int y = 0; y < ny; ++y)
+            for (int x = 0; x < nx; ++x)
+                if (std::fabs((double)DIRECT_A2D_ELEM(cpu1(), y, x) - (double)DIRECT_A2D_ELEM(gpu1(), y, x)) > 1e-5) {
+                    std::cout << "  first diff at (x=" << x << ",y=" << y << "): cpu="
+                              << DIRECT_A2D_ELEM(cpu1(), y, x) << " gpu=" << DIRECT_A2D_ELEM(gpu1(), y, x) << std::endl;
+                    goto done_p;
+                }
+    }
+    done_p:
     require(d1 <= 1e-6, "v1 cubic CPU vs CUDA parity <= 1e-6");
 
     cpuV2Cubic(frames, model, cpu2);

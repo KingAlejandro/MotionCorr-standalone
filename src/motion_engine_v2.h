@@ -22,8 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include "src/warp_floor.h"
-
 namespace MotionEngineV2 {
 
 enum EngineVersion {
@@ -184,24 +182,36 @@ inline double tukeyValue(int i, int n, double alpha) {
     return 1.0;
 }
 
+#ifdef __CUDACC__
+#define MC_V2_HD __host__ __device__ inline
+#else
+#define MC_V2_HD inline
+#endif
+
+// NaN-safe clamp of a real-space source coordinate into [0, max_v].
+// Because !(v > 0.0) catches both NaN and negative values (and returns 0.0),
+// the result is guaranteed finite and in [0, max_v], so a plain (int)floor()
+// on it can never produce an out-of-bounds sentinel like -2^30.
+MC_V2_HD double clampSourceCoord(double v, double max_v) {
+    if (!(v > 0.0)) return 0.0;
+    return (v > max_v) ? max_v : v;
+}
+
 // Per-axis border clamping in double source-cell coordinates.
-// Preserves valid 1D linear interpolation along the interior axis when the other
-// axis hits [0, n-1].
-inline void clampBilinearCoords(double x_src, double y_src, int nx, int ny,
-                                int &x0, int &x1, int &y0, int &y1,
-                                float &fx, float &fy) {
+// Preserves valid 1D interpolation along the interior axis when the other
+// axis hits [0, n-1]. Shared by CPU and CUDA v2 warps.
+MC_V2_HD void clampBilinearCoords(double x_src, double y_src, int nx, int ny,
+                                  int &x0, int &x1, int &y0, int &y1,
+                                  float &fx, float &fy) {
     const double max_x = static_cast<double>(nx > 1 ? nx - 1 : 0);
     const double max_y = static_cast<double>(ny > 1 ? ny - 1 : 0);
-    // NaN-safe clamp: !(v >= 0.0) catches NaN as well as negative values.
-    if (!(x_src >= 0.0)) x_src = 0.0;
-    else if (x_src > max_x) x_src = max_x;
-    if (!(y_src >= 0.0)) y_src = 0.0;
-    else if (y_src > max_y) y_src = max_y;
+    x_src = clampSourceCoord(x_src, max_x);
+    y_src = clampSourceCoord(y_src, max_y);
 
     if (nx <= 1) {
         x0 = 0; x1 = 0; fx = 0.0f;
     } else {
-        x0 = mc_warp::floorToInt(x_src);
+        x0 = static_cast<int>(floor(x_src));
         if (x0 >= nx - 1) x0 = nx - 2;
         x1 = x0 + 1;
         fx = static_cast<float>(x_src - static_cast<double>(x0));
@@ -210,12 +220,14 @@ inline void clampBilinearCoords(double x_src, double y_src, int nx, int ny,
     if (ny <= 1) {
         y0 = 0; y1 = 0; fy = 0.0f;
     } else {
-        y0 = mc_warp::floorToInt(y_src);
+        y0 = static_cast<int>(floor(y_src));
         if (y0 >= ny - 1) y0 = ny - 2;
         y1 = y0 + 1;
         fy = static_cast<float>(y_src - static_cast<double>(y0));
     }
 }
+
+#undef MC_V2_HD
 
 // Normalized sinc(u) = sin(pi * u) / (pi * u).
 inline double blurSinc(double u) {

@@ -5,6 +5,7 @@
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/error.h"
 #include "src/local_interp.h"
+#include "src/motion_engine_v2.h"
 #include "src/warp_floor.h"
 
 #include <cuda_runtime.h>
@@ -731,7 +732,6 @@ __device__ __forceinline__ double devBlurSinc(double u) {
 
 __global__ void computeBlurDoseNormalizationKernel(
     float * __restrict__ d_normalization,
-    double * __restrict__ d_inv_Ne,
     int nfx, int nfy, int nfy_half,
     double nx_d, double ny_d, double apix,
     const float * __restrict__ d_doses,
@@ -748,7 +748,6 @@ __global__ void computeBlurDoseNormalizationKernel(
 
     if (x == 0 && ly == 0) {
         d_normalization[idx] = sqrtf((float)n_frames);
-        if (d_inv_Ne) d_inv_Ne[idx] = 0.0;
         return;
     }
 
@@ -757,7 +756,6 @@ __global__ void computeBlurDoseNormalizationKernel(
     double dinv = sqrt(kx * kx + ky * ky) / apix;
     double Ne = (0.245 * pow(dinv, -1.665) + 2.81) * 2.0;
     double inv_Ne = 1.0 / Ne;
-    if (d_inv_Ne) d_inv_Ne[idx] = inv_Ne;
 
     double sum_weight_sq = 0.0;
     for (int j = 0; j < n_frames; j++) {
@@ -774,13 +772,12 @@ __global__ void applyBlurDoseWeightKernel(
     const float2 * __restrict__ d_src,
     float2 * __restrict__ d_dst,
     int nfx, int nfy, int nfy_half,
-    double nx_d, double ny_d,
+    double nx_d, double ny_d, double apix,
     const float * __restrict__ d_doses,
     const double * __restrict__ d_vx,
     const double * __restrict__ d_vy,
     int n_frames, int iframe, int blur_signed,
-    const float * __restrict__ d_normalization,
-    const double * __restrict__ d_inv_Ne)
+    const float * __restrict__ d_normalization)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -799,7 +796,9 @@ __global__ void applyBlurDoseWeightKernel(
 
     double kx = (double)x / nx_d;
     double ky = (double)ly / ny_d;
-    double a = exp(-(double)d_doses[iframe] * d_inv_Ne[idx]);
+    double dinv = sqrt(kx * kx + ky * ky) / apix;
+    double inv_Ne = 1.0 / ((0.245 * pow(dinv, -1.665) + 2.81) * 2.0);
+    double a = exp(-(double)d_doses[iframe] * inv_Ne);
     double h = devBlurSinc(kx * d_vx[iframe] + ky * d_vy[iframe]);
     if (!blur_signed && h < 0.0) h = 0.0;
     float norm_weight = (float)((a * h) / (double)d_normalization[idx]);
@@ -809,7 +808,7 @@ __global__ void applyBlurDoseWeightKernel(
     d_dst[idx].y = v.y * norm_weight;
 }
 
-// V2 real-space bilinear interpolation with independent per-axis clamping in double.
+// V2 real-space bilinear interpolation using the shared NaN-safe per-axis clamp helper.
 __global__ void interpolateAndAccumulatePolynomialV2Kernel(
     float * __restrict__ d_Isum,
     float * __restrict__ d_Isum_sub,
@@ -828,35 +827,9 @@ __global__ void interpolateAndAccumulatePolynomialV2Kernel(
     double x_fitted = x_C0 + (x_C1 + x_C2 * x) * x + (x_C3 + x_C4 * y + x_C5 * x) * y;
     double y_fitted = y_C0 + (y_C1 + y_C2 * x) * x + (y_C3 + y_C4 * y + y_C5 * x) * y;
 
-    double x_src = (double)ix - x_fitted;
-    double y_src = (double)iy - y_fitted;
-
-    double max_x = (double)(nx > 1 ? nx - 1 : 0);
-    double max_y = (double)(ny > 1 ? ny - 1 : 0);
-    // NaN-safe clamp: !(v >= 0.0) catches NaN and negative values.
-    if (!(x_src >= 0.0)) x_src = 0.0;
-    else if (x_src > max_x) x_src = max_x;
-    if (!(y_src >= 0.0)) y_src = 0.0;
-    else if (y_src > max_y) y_src = max_y;
-
     int x0, x1, y0, y1;
     float fx, fy;
-    if (nx <= 1) {
-        x0 = 0; x1 = 0; fx = 0.0f;
-    } else {
-        x0 = mc_warp::floorToInt(x_src);
-        if (x0 >= nx - 1) x0 = nx - 2;
-        x1 = x0 + 1;
-        fx = (float)(x_src - (double)x0);
-    }
-    if (ny <= 1) {
-        y0 = 0; y1 = 0; fy = 0.0f;
-    } else {
-        y0 = mc_warp::floorToInt(y_src);
-        if (y0 >= ny - 1) y0 = ny - 2;
-        y1 = y0 + 1;
-        fy = (float)(y_src - (double)y0);
-    }
+    MotionEngineV2::clampBilinearCoords((double)ix - x_fitted, (double)iy - y_fitted, nx, ny, x0, x1, y0, y1, fx, fy);
 
     float d00 = d_Iframe[(size_t)y0 * nx + x0];
     float d01 = d_Iframe[(size_t)y0 * nx + x1];
@@ -874,8 +847,7 @@ __global__ void interpolateAndAccumulatePolynomialV2Kernel(
     }
 }
 
-// V2 real-space cubic (Keys a = -0.5) interpolation with NaN-safe per-axis clamping
-// and guarded mc_warp::floorToInt.
+// V2 real-space cubic (Keys a = -0.5) interpolation using the shared NaN-safe per-axis clamp helper.
 __global__ void interpolateAndAccumulatePolynomialV2CubicKernel(
     float * __restrict__ d_Isum,
     float * __restrict__ d_Isum_sub,
@@ -891,25 +863,17 @@ __global__ void interpolateAndAccumulatePolynomialV2CubicKernel(
     const double y = (double)iy / (double)ny - 0.5;
     const double x_fitted = c.x[0] + (c.x[1] + c.x[2] * x) * x + (c.x[3] + c.x[4] * y + c.x[5] * x) * y;
     const double y_fitted = c.y[0] + (c.y[1] + c.y[2] * x) * x + (c.y[3] + c.y[4] * y + c.y[5] * x) * y;
-    double x_src = (double)ix - x_fitted;
-    double y_src = (double)iy - y_fitted;
-
-    const double max_x = (double)(nx > 1 ? nx - 1 : 0);
-    const double max_y = (double)(ny > 1 ? ny - 1 : 0);
-    if (!(x_src >= 0.0)) x_src = 0.0;
-    else if (x_src > max_x) x_src = max_x;
-    if (!(y_src >= 0.0)) y_src = 0.0;
-    else if (y_src > max_y) y_src = max_y;
 
     double val = 0.0;
     if (nx <= 1 || ny <= 1) {
         val = (double)d_Iframe[0];
     } else {
-        int x0 = mc_warp::floorToInt(x_src);
-        if (x0 >= nx - 1) x0 = nx - 2;
-        int y0 = mc_warp::floorToInt(y_src);
-        if (y0 >= ny - 1) y0 = ny - 2;
-        val = keysCubicSample(d_Iframe, nx, ny, x0, y0, x_src - (double)x0, y_src - (double)y0);
+        int x0, x1, y0, y1;
+        float fx, fy;
+        const double xs = MotionEngineV2::clampSourceCoord((double)ix - x_fitted, (double)(nx - 1));
+        const double ys = MotionEngineV2::clampSourceCoord((double)iy - y_fitted, (double)(ny - 1));
+        MotionEngineV2::clampBilinearCoords(xs, ys, nx, ny, x0, x1, y0, y1, fx, fy);
+        val = keysCubicSample(d_Iframe, nx, ny, x0, y0, xs - (double)x0, ys - (double)y0);
     }
 
     const size_t out_idx = (size_t)iy * nx + ix;
@@ -966,7 +930,7 @@ bool cudaDoseWeightAndInterpolateDeviceV2(
     float *d_Isum = nullptr;
     float *d_normalization = nullptr;
     float *d_doses = nullptr;
-    double *d_vx = nullptr, *d_vy = nullptr, *d_inv_Ne = nullptr;
+    double *d_vx = nullptr, *d_vy = nullptr;
 
     if (scratch && scratch->fourier && scratch->block) {
         const auto lay = mc_cuda::doseScratchLayout(nx, ny, n_frames);
@@ -999,10 +963,8 @@ bool cudaDoseWeightAndInterpolateDeviceV2(
 
     if (use_blur) {
         const size_t sz_vel = (size_t)n_frames * sizeof(double);
-        const size_t sz_inv_ne = (size_t)nfy * nfx * sizeof(double);
         HANDLE_ERROR(cudaMalloc((void**)&d_vx, sz_vel)); memory_cleanup.add(d_vx);
         HANDLE_ERROR(cudaMalloc((void**)&d_vy, sz_vel)); memory_cleanup.add(d_vy);
-        HANDLE_ERROR(cudaMalloc((void**)&d_inv_Ne, sz_inv_ne)); memory_cleanup.add(d_inv_Ne);
         HANDLE_ERROR(cudaMemcpy(d_vx, vel_x->data(), sz_vel, cudaMemcpyHostToDevice));
         HANDLE_ERROR(cudaMemcpy(d_vy, vel_y->data(), sz_vel, cudaMemcpyHostToDevice));
     }
@@ -1025,7 +987,7 @@ bool cudaDoseWeightAndInterpolateDeviceV2(
 
     if (use_blur) {
         computeBlurDoseNormalizationKernel<<<gridDW, blockDW>>>(
-            d_normalization, d_inv_Ne, nfx, nfy, nfy_half,
+            d_normalization, nfx, nfy, nfy_half,
             (double)nx, (double)ny, (double)apix,
             d_doses, d_vx, d_vy, n_frames, blur_signed ? 1 : 0);
     } else {
@@ -1039,8 +1001,8 @@ bool cudaDoseWeightAndInterpolateDeviceV2(
         if (use_blur) {
             applyBlurDoseWeightKernel<<<gridDW, blockDW>>>(
                 d_src, d_Ftemp, nfx, nfy, nfy_half,
-                (double)nx, (double)ny,
-                d_doses, d_vx, d_vy, n_frames, iframe, blur_signed ? 1 : 0, d_normalization, d_inv_Ne);
+                (double)nx, (double)ny, (double)apix,
+                d_doses, d_vx, d_vy, n_frames, iframe, blur_signed ? 1 : 0, d_normalization);
         } else {
             applyDoseWeightKernel<<<gridDW, blockDW>>>(
                 d_src, d_Ftemp, nfx, nfy, nfy_half, nfx2, nfy2, (float)apix,

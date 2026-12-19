@@ -53,9 +53,9 @@ def _inject_k2_like_defects(frames: np.ndarray, seed: int = 123) -> tuple[np.nda
     out = frames.copy()
     _, ny, nx = out.shape
     mask = np.zeros((ny, nx), dtype=bool)
-    # Dense rectangular dead cluster scaled to image size (e.g. 24x24 on 256x256).
-    cy0, cy1 = int(0.15 * ny), int(0.25 * ny)
-    cx0, cx1 = int(0.75 * nx), int(0.85 * nx)
+    # Dense rectangular dead cluster scaled to image size (0.08x0.08 = 0.64% < 1% default cap).
+    cy0, cy1 = int(0.15 * ny), int(0.23 * ny)
+    cx0, cx1 = int(0.75 * nx), int(0.83 * nx)
     mask[cy0:cy1, cx0:cx1] = True
     # Scattered dead pixels.
     rng = np.random.Generator(np.random.PCG64(seed))
@@ -380,6 +380,261 @@ class TestV2Engine(unittest.TestCase):
         center_mean = float(np.mean(out[:, 88:92, 148:152]))
         self.assertGreater(center_mean, 18.0)
         self.assertLess(center_mean, 25.0)
+
+    def test_defect_overflow_is_per_class_not_cancelling_dead_pixels(self) -> None:
+        """Review #1: large hot-pixel count must never cancel dead or gain<=0 repairs."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        ny, nx, n_frames = 256, 256, 20
+        rng = np.random.Generator(np.random.PCG64(1001))
+        frames = (20.0 + rng.poisson(1.5, size=(n_frames, ny, nx))).astype(np.float32)
+        # 520 exact-zero dead pixels (20x26 cluster, <= 655 max_bad at 1%).
+        frames[:, 40:60, 40:66] = 0.0
+        # 200 isolated hot pixels (their 3x3 neighbor rings push hot_cold > 655).
+        ys = np.linspace(80, 240, 20, dtype=int)
+        xs = np.linspace(10, 240, 10, dtype=int)
+        for yy in ys:
+            for xx in xs:
+                frames[:, yy, xx] = 200.0
+
+        cpu_mask, cpu_stats = detect_defect_mask(frames, gain=None, max_fraction=0.01)
+        self.assertEqual(cpu_stats.n_all_zero, 520)
+        self.assertTrue(cpu_stats.overflow_hot_cold)
+        self.assertTrue(np.all(cpu_mask[40:60, 40:66]))
+
+        sess = backend.create_resident_session()
+        try:
+            n_bad = sess.load_frames_f32(frames, apply_gain=False, clean_hot=True, max_fraction=0.01)
+            gpu_stats = sess.get_defect_stats()
+            gpu_mask = sess.get_defect_mask()
+            out = sess.get_frames_f32()
+        finally:
+            sess.destroy()
+
+        self.assertGreaterEqual(n_bad, 520)
+        self.assertEqual(gpu_stats["n_all_zero"], 520)
+        self.assertEqual(gpu_stats["overflow_hot_cold"], 1)
+        self.assertTrue(np.all(gpu_mask[40:60, 40:66]))
+        # Dead cluster interior must be repaired (not left at 0.0).
+        self.assertGreater(float(np.mean(out[:, 48:52, 50:56])), 15.0)
+        np.testing.assert_array_equal(gpu_mask, cpu_mask)
+
+    def test_dim_patch_not_falsely_masked_as_dead(self) -> None:
+        """Review #2: local Poisson guard must not mask a dim 20x20 patch at lambda=0.05."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        ny, nx, n_frames = 128, 128, 10
+        rng = np.random.Generator(np.random.PCG64(2002))
+        rate = np.full((ny, nx), 2.0, dtype=np.float64)
+        rate[54:74, 54:74] = 0.05  # dim 20x20 patch (~240 natural zero pixels)
+        frames = rng.poisson(rate[None, :, :], size=(n_frames, ny, nx)).astype(np.float32)
+
+        cpu_mask, cpu_stats = detect_defect_mask(frames, gain=None, max_fraction=0.05)
+        self.assertEqual(int(cpu_mask[54:74, 54:74].sum()), 0)
+        self.assertEqual(cpu_stats.n_all_zero, 0)
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=True, max_fraction=0.05)
+            gpu_stats = sess.get_defect_stats()
+            gpu_mask = sess.get_defect_mask()
+        finally:
+            sess.destroy()
+
+        self.assertEqual(gpu_stats["n_all_zero"], 0)
+        if gpu_mask is not None:
+            self.assertEqual(int(gpu_mask[54:74, 54:74].sum()), 0)
+            np.testing.assert_array_equal(gpu_mask, cpu_mask)
+        else:
+            self.assertEqual(int(cpu_mask.sum()), 0)
+
+    def test_cpu_vs_gpu_raw_defect_detection_parity_low_dose_cluster(self) -> None:
+        """Review #4: CPU and GPU-resident raw detection must agree on 0.8-count + 400-px cluster."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        ny, nx, n_frames = 256, 256, 10
+        rng = np.random.Generator(np.random.PCG64(3003))
+        frames = rng.poisson(0.8, size=(n_frames, ny, nx)).astype(np.float32)
+        frames[:, 100:120, 100:120] = 0.0  # 400-px dead cluster
+
+        cpu_mask, cpu_stats = detect_defect_mask(frames, gain=None, max_fraction=0.02)
+        self.assertEqual(cpu_stats.n_all_zero, 400)
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=True, max_fraction=0.02)
+            gpu_stats = sess.get_defect_stats()
+            gpu_mask = sess.get_defect_mask()
+            gpu_out = sess.get_frames_f32()
+        finally:
+            sess.destroy()
+
+        self.assertEqual(gpu_stats["n_all_zero"], 400)
+        np.testing.assert_array_equal(gpu_mask, cpu_mask)
+        self.assertGreater(float(np.mean(gpu_out[:, 108:112, 108:112])), 0.2)
+
+    def test_gain_refinement_unique_stems_no_collision(self) -> None:
+        """Review #3: a/movie.mrcs and b/movie.mrcs must not collide in LOO gain cache/keys."""
+        from research.nextgen_mc.gain_refinement import build_loo_refined_gains
+        from research.nextgen_mc.io import write_mrc_2d
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            gain_p = td_p / "gain.mrc"
+            write_mrc_2d(gain_p, np.ones((64, 64), dtype=np.float32), pixel_size=1.0)
+            mpaths = []
+            for sub, val in (("a", 10.0), ("b", 20.0), ("c", 30.0), ("d", 40.0)):
+                d = td_p / sub
+                d.mkdir()
+                mp = d / "movie.mrcs"
+                import struct
+                arr = np.full((2, 64, 64), val, dtype="<f4")
+                hdr = bytearray(1024)
+                struct.pack_into("<4i", hdr, 0, 64, 64, 2, 2)
+                struct.pack_into("<3i", hdr, 28, 64, 64, 2)
+                struct.pack_into("<3f", hdr, 40, 64.0, 64.0, 1.0)
+                with mp.open("wb") as fh:
+                    fh.write(hdr)
+                    arr.tofile(fh)
+                mpaths.append(mp)
+
+            out_dir = td_p / "loo"
+            gmap, rep = build_loo_refined_gains(mpaths, gain_p, out_dir, sums_dir=out_dir / "sums")
+            self.assertEqual(len(gmap), 4)
+            self.assertEqual(len(set(str(p) for p in gmap.values())), 4)
+            for mp in mpaths:
+                key = str(mp.resolve())
+                self.assertIn(key, gmap)
+                self.assertTrue(gmap[key].is_file())
+            sums_files = sorted(p.name for p in (out_dir / "sums").glob("*.npy"))
+            self.assertEqual(sums_files, ["a_movie.npy", "b_movie.npy", "c_movie.npy", "d_movie.npy"])
+            self.assertEqual(rep["n_movies"], 4)
+
+    def test_stage2_lm_damping_exhaustion_reports_not_converged(self) -> None:
+        """Review #6: exhausting LM damping must report converged=False, stop_reason='stalled'."""
+        from unittest.mock import patch
+        from research.nextgen_mc.stage0_global import run_stage0_global
+        from research.nextgen_mc.stage1_weights import run_stage1
+        import research.nextgen_mc.stage2_solver as s2m
+
+        ny, nx, n_frames = 128, 128, 6
+        scene = _make_bandlimited_scene(ny, nx, seed=4004)
+        rng = np.random.Generator(np.random.PCG64(4005))
+        frames = np.stack(
+            [_shift_fourier(scene, 0.2 * t, -0.1 * t) + 0.5 * rng.standard_normal((ny, nx)) for t in range(n_frames)],
+            axis=0,
+        ).astype(np.float32)
+        basis = build_displacement_basis(n_frames=n_frames, nx=nx, ny=ny, dose_per_frame=1.0)
+        s0 = run_stage0_global(frames, pixel_size=1.0, gauge_weights=basis.gauge_weights)
+        s1 = run_stage1(frames, s0.shifts, pixel_size=1.0, tile_size=64, remove_fixed_pattern=False)
+
+        orig_eval = s2m.eval_likelihood_and_grad_cpu
+        call_count = {"n": 0}
+
+        def bad_eval(*args, **kwargs):
+            obj, g, sc = orig_eval(*args, **kwargs)
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return 1e12, np.ones_like(g) * 1e3, sc
+            # Always strictly worse than initial obj -> forces LM damping exhaustion.
+            return -1e12, np.ones_like(g) * 1e3, sc
+
+        with patch.object(s2m, "eval_likelihood_and_grad_cpu", side_effect=bad_eval):
+            res = s2m.run_stage2_solver(
+                s1, basis, s0.shifts, pixel_size=1.0,
+                use_empirical_bayes=False, use_huber_irls=False, eb_outer_rounds=1,
+            )
+        self.assertFalse(res.converged)
+        self.assertEqual(res.stop_reason, "stalled")
+
+    def test_radial_gate_boundary_and_empty_shell(self) -> None:
+        """Verify radial_gate='auto' turns on at n_frames=10 and off at n_frames=11, and handles empty shells."""
+        from research.nextgen_mc.stage1_weights import _finalize_fisher_weights, build_tile_geometry
+
+        geom = build_tile_geometry(256, 256, tile_size=128)
+        kx = np.fft.rfftfreq(128)[:33]
+        ky = np.fft.fftfreq(128)
+        ky = ky[np.abs(ky) <= 0.25]
+        # Strong positive signal at low k, negative median at high k (pure noise shell).
+        km = np.hypot(kx[None, :], ky[:, None])
+        S_raw = np.where(km < 0.12, 10.0, -1.0)
+        # Put one positive speckle in high-k off-axis region so it survives se_thresh without radial gate.
+        S_raw[5, 25] = 50.0
+        P_mean = np.full_like(S_raw, 20.0)
+
+        for nf, expect_zeroed in ((10, True), (11, False)):
+            dose_amp = np.ones((nf, len(ky), len(kx)), dtype=np.float32)
+            _, _, _, W = _finalize_fisher_weights(
+                S_raw, P_mean, kx, ky, len(geom.y0s), nf, geom, 0.885, dose_amp,
+                smooth_sigma=0.0, radial_gate="auto",
+            )
+            if expect_zeroed:
+                self.assertEqual(float(W[5, 25]), 0.0, "n_frames=10 should gate negative-median shell")
+            else:
+                self.assertGreater(float(W[5, 25]), 0.0, "n_frames=11 should NOT apply auto radial gate")
+
+        # Empty off-axis shell (only kx=0 axis present, width 1): must not crash or raise.
+        kx1 = np.array([0.0])
+        ky1 = np.array([0.0, 0.05, 0.10, -0.10, -0.05])
+        da1 = np.ones((6, len(ky1), 1), dtype=np.float32)
+        _, _, _, W1 = _finalize_fisher_weights(
+            np.ones((len(ky1), 1)) * 5.0, np.ones((len(ky1), 1)) * 10.0,
+            kx1, ky1, 4, 6, geom, 0.885, da1, smooth_sigma=0.0, radial_gate="on",
+        )
+        self.assertTrue(np.all(W1 == 0.0))
+
+    def test_native_batch_passes_defect_mask_to_stage1(self) -> None:
+        """Review #5: run_movie_batch_cuda must pass session defect_mask so tile_valid_frac < 1."""
+        import struct
+        from unittest.mock import patch
+        import research.nextgen_mc.cli as cli_mod
+        from research.nextgen_mc.pipeline import MotionCorrConfig, run_motion_correction_on_session as orig_on_sess
+
+        ny, nx, n_frames = 256, 256, 20
+        rng = np.random.Generator(np.random.PCG64(5005))
+        frames = (20.0 + rng.poisson(1.5, size=(n_frames, ny, nx))).astype("<f4")
+        frames[:, 10:50, 10:26] = 0.0  # 640-px dead cluster (0.98% < 1% max_fraction)
+        seen_masks = []
+
+        def spy_on_sess(*args, **kwargs):
+            seen_masks.append(kwargs.get("defect_mask"))
+            return orig_on_sess(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            mp = td_p / "m1.mrcs"
+            hdr = bytearray(1024)
+            struct.pack_into("<4i", hdr, 0, nx, ny, n_frames, 2)
+            struct.pack_into("<3i", hdr, 28, nx, ny, n_frames)
+            struct.pack_into("<3f", hdr, 40, float(nx), float(ny), 1.0)
+            with mp.open("wb") as fh:
+                fh.write(hdr)
+                frames.tofile(fh)
+
+            cfg = MotionCorrConfig(
+                use_cuda=True, do_dose_weighting=False, use_velocity_blur=False,
+                use_uncertainty_envelope=False, output_gauge="frame0",
+                tile_size=128, recon_fft_size=128, recon_pad=16,
+            )
+            with patch.object(cli_mod, "run_motion_correction_on_session", side_effect=spy_on_sess):
+                cli_mod.run_movie_batch_cuda(
+                    movie_paths=[mp], outdir=td_p / "out", cfg=cfg,
+                    apix=1.0, voltage=200.0, dose_per_frame=1.2,
+                    skip_defect=False, save_noDW=True, enable_prefetch=False,
+                )
+
+        self.assertEqual(len(seen_masks), 1)
+        self.assertIsNotNone(seen_masks[0], "run_movie_batch_cuda dropped defect_mask!")
+        self.assertTrue(np.all(seen_masks[0][10:50, 10:26]))
 
 
 if __name__ == "__main__":

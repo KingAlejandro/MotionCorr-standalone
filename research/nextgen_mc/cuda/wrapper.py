@@ -271,6 +271,12 @@ class CudaBackend:
         self.lib.ngmc_session_get_frames_f32.argtypes = [ctypes.c_void_p, _c_float_p]
         self.lib.ngmc_session_get_frames_f32.restype = ctypes.c_int
 
+        self.lib.ngmc_session_get_defect_stats.argtypes = [ctypes.c_void_p, _c_int_p]
+        self.lib.ngmc_session_get_defect_stats.restype = ctypes.c_int
+
+        self.lib.ngmc_session_get_defect_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+        self.lib.ngmc_session_get_defect_mask.restype = ctypes.c_int
+
         self.lib.ngmc_session_downsample.argtypes = [
             ctypes.c_void_p, ctypes.c_int, _c_float_p,
         ]
@@ -925,6 +931,35 @@ class MovieSession:
         if rc != 0:
             raise RuntimeError(f"ngmc_session_get_frames_f32 failed rc={rc}")
         return out
+
+    def get_defect_stats(self) -> dict[str, int]:
+        arr = np.zeros(6, dtype=np.int32)
+        rc = self.backend.lib.ngmc_session_get_defect_stats(
+            ctypes.c_void_p(self.ptr), arr.ctypes.data_as(_c_int_p)
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_get_defect_stats failed rc={rc}")
+        return {
+            "n_gain_zero": int(arr[0]),
+            "n_all_zero": int(arr[1]),
+            "n_hot_cold": int(arr[2]),
+            "overflow_all_zero": int(arr[3]),
+            "overflow_hot_cold": int(arr[4]),
+            "n_total": int(arr[5]),
+        }
+
+    def get_defect_mask(self) -> Optional[np.ndarray]:
+        st = self.get_defect_stats()
+        if st["n_total"] <= 0:
+            return None
+        mask = np.empty((self.ny, self.nx), dtype=np.uint8)
+        rc = self.backend.lib.ngmc_session_get_defect_mask(
+            ctypes.c_void_p(self.ptr),
+            mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_get_defect_mask failed rc={rc}")
+        return mask.astype(bool, copy=False)
 
     def stage0_pairwise(self, *args, **kwargs):
         return self.backend.stage0_pairwise(*args, **kwargs)

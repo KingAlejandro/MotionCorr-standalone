@@ -286,6 +286,29 @@ def load_movie(
     )
 
 
+def unique_output_stems(movie_paths: List[Path]) -> List[str]:
+    """Unique output stem per input movie, in input order.
+
+    A basename shared by several movies is prefixed with its parent directory name
+    (dose1-s00/movie.mrcs -> dose1-s00_movie). Any name that still collides, including
+    with another movie's plain stem (a/movie vs a_movie), gets a numeric suffix, so
+    distinct movies can never overwrite each other's products.
+    """
+    counts: Dict[str, int] = {}
+    for mp in movie_paths:
+        counts[mp.stem] = counts.get(mp.stem, 0) + 1
+    wanted = [f"{mp.parent.name}_{mp.stem}" if counts[mp.stem] > 1 else mp.stem for mp in movie_paths]
+    taken = set()
+    out: List[str] = []
+    for w in wanted:
+        name, k = w, 2
+        while name in taken:
+            name, k = f"{w}_{k}", k + 1
+        taken.add(name)
+        out.append(name)
+    return out
+
+
 def parse_movies_star(star_path: Path) -> Tuple[Dict[str, float], List[Path]]:
     """Parse a RELION 3.1+ movies.star file for optics metadata and movie paths."""
     star_path = Path(star_path)

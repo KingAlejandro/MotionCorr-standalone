@@ -18,7 +18,7 @@ for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXP
 
 import numpy as np
 
-from .io import load_movie, parse_movies_star, read_mrc, transform_gain, write_mrc_2d
+from .io import load_movie, parse_movies_star, read_mrc, transform_gain, unique_output_stems, write_mrc_2d
 from .pipeline import (
     MotionCorrConfig,
     run_motion_correction,
@@ -89,26 +89,8 @@ def _write_movie_outputs(
 
 
 def _output_stems(movie_paths: List[Path]) -> List[str]:
-    """Unique output stem per input movie, in input order.
-
-    A basename shared by several movies is prefixed with its parent directory name
-    (dose1-s00/movie.mrcs -> dose1-s00_movie). Any name that still collides, including
-    with another movie's plain stem (a/movie vs a_movie), gets a numeric suffix, so
-    distinct movies can never overwrite each other's products.
-    """
-    counts: Dict[str, int] = {}
-    for mp in movie_paths:
-        counts[mp.stem] = counts.get(mp.stem, 0) + 1
-    wanted = [f"{mp.parent.name}_{mp.stem}" if counts[mp.stem] > 1 else mp.stem for mp in movie_paths]
-    taken = set()
-    out: List[str] = []
-    for w in wanted:
-        name, k = w, 2
-        while name in taken:
-            name, k = f"{w}_{k}", k + 1
-        taken.add(name)
-        out.append(name)
-    return out
+    """Alias to shared `io.unique_output_stems`."""
+    return unique_output_stems(movie_paths)
 
 
 def run_movie_batch_cuda(
@@ -285,6 +267,12 @@ def run_movie_batch_cuda(
                 and (idx + 1) < n_movies
                 and not _next_is_mrc
             )
+            defect_mask = None
+            defect_stats = None
+            if not skip_defect:
+                defect_stats = session.get_defect_stats()
+                if defect_stats["n_total"] > 0:
+                    defect_mask = session.get_defect_mask()
             res = run_motion_correction_on_session(
                 session=session,
                 pixel_size=movie_apix,
@@ -294,6 +282,7 @@ def run_movie_batch_cuda(
                 config=cfg,
                 upload_sec=t_upload,
                 frames=None,
+                defect_mask=defect_mask,
                 on_before_stage2=_kick_next_async_h2d if _next_is_mrc else None,
                 on_before_stage3=_kick_next_async_h2d if _next_is_other else None,
             )
@@ -302,6 +291,8 @@ def run_movie_batch_cuda(
             rec = res.summary_dict()
             rec["movie"] = str(mpath)
             rec["hot_pixel_count"] = int(n_hot)
+            if defect_stats is not None:
+                rec["defect_stats"] = defect_stats
             rec["io_sec"] = float(t_io)
             rec["wall_sec"] = float(time.perf_counter() - t_movie_start)
             records.append(rec)
@@ -428,7 +419,7 @@ def main() -> None:
     out_stems = _output_stems(movie_paths)
     for mpath, stem in zip(movie_paths, out_stems):
         t0 = time.perf_counter()
-        eff_gain = loo_gain_map.get(mpath.stem, args.gainref)
+        eff_gain = loo_gain_map.get(str(mpath.resolve()), args.gainref)
         movie = load_movie(
             mpath,
             gain_path=eff_gain,

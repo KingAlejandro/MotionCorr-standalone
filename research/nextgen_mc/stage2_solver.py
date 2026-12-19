@@ -490,8 +490,8 @@ def run_stage2_solver(
                     # Increase LM damping and retry
                     damping = max(1.0, damping * 10.0) if damping > 0 else max(1.0, 0.01 * float(np.mean(np.diag(H_solve))))
                     if damping > 1e8:
-                        inner_converged = True
-                        inner_reason = "lm_damping_limit"
+                        inner_converged = False
+                        inner_reason = "stalled"
                         break
                     continue
 

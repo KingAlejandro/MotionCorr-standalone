@@ -1,21 +1,23 @@
 """Defect pixel detection (dead/zero-gain/hot/cold) and fast missing-data inpainting.
 
-Handles:
-1. Non-positive gain reference pixels (gain <= 0).
-2. Exact-zero dead pixels across all frames (even when gain > 0, as in the
-   RELION 3.0 K2 tutorial where 2,442 dead pixels have gain > 0), guarded by
-   Poisson expectation so genuinely low-dose valid pixels are never flagged.
-3. Static hot/cold/outlier pixels detected on the temporal mean image using a
-   masked 3x3 neighbor mean that excludes already-flagged dead/zero pixels so
-   dense dead clusters cannot hide their border or interior pixels.
+Unified algorithm shared identically between CPU (`defects.py`) and resident GPU
+(`cuda/resident_session.cuh` + `cuda/nextgen_mc_cuda.cu`):
 
-Missing-data handling:
-- For alignment (Stages 0-2): pixels in `defect_mask` are replaced by smooth
-  discrete-Laplace (harmonic) inpainting from valid neighbors per frame (no
-  zero-fill spike, no bright/dark cluster edge on ice gradients, no FFT ringing),
-  and tiles with excessive defects are downweighted/excluded in Stage 2.
-- For reconstruction (Stage 3): the same fast sparse inpainting fills defects
-  from valid spatial neighbors before Fourier-exact warping.
+1. `gain_bad` (`gain <= 0`, non-finite gain, or non-finite frame pixel):
+   always marked and always repaired; never cancelled by overflow in other classes.
+2. `all_zero` (exact zero across all frames on non-negative stacks with `n_frames >= 2`):
+   uses LOCAL evidence so dim specimen regions are not masked from the global mean:
+   - Seed A: `all_zero` pixel whose local 15x15 (r=7) temporal-sum mean over
+     non-`gain_bad` pixels (including zeros) is >= `poisson_guard_total_mean` (16.0).
+   - Seed B: `all_zero` pixel whose full interior 7x7 (r=3, 49 px) window is 100%
+     `all_zero`, followed by 8-connected growth into adjacent `all_zero` pixels
+     (recovers dense dead clusters even on lower-dose movies).
+   Capped independently by `max_fraction` (overflow skips `all_zero` and is reported,
+   without cancelling `gain_bad` or `hot_cold`).
+3. `hot_cold`: masked local 3x3 neighbor deviation on the temporal mean image
+   excluding `pre_bad = gain_bad | all_zero_kept`, compared against global median
+   and MAD (`sigma_thresh * 1.4826 * mad`). Capped independently by `max_fraction`
+   (overflow skips `hot_cold` and is reported, without cancelling `gain_bad` or `all_zero_kept`).
 """
 
 from __future__ import annotations
@@ -24,120 +26,168 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
+from scipy.ndimage import binary_dilation, uniform_filter
 
 
 @dataclass
 class DefectStats:
-    """Summary counts of detected defect pixels."""
+    """Summary counts and per-class overflow flags of detected defect pixels."""
 
     n_gain_zero: int = 0
     n_all_zero: int = 0
     n_hot_cold: int = 0
     n_total: int = 0
+    overflow_all_zero: bool = False
+    overflow_hot_cold: bool = False
     skipped_max_fraction: bool = False
+
+
+def _select_all_zero_local(
+    raw_az: np.ndarray,
+    gain_bad: np.ndarray,
+    sum_img: np.ndarray,
+    poisson_guard_total_mean: float = 16.0,
+) -> np.ndarray:
+    """Select exact-zero dead pixels via local 15x15 mean (Seed A) and 7x7 zero core (Seed B).
+
+    Matches the GPU kernels in `cuda/resident_session.cuh` identically.
+    """
+    ny, nx = raw_az.shape
+    if not np.any(raw_az):
+        return np.zeros((ny, nx), dtype=bool)
+
+    # Seed A: local 15x15 (r=7) mean of total counts over non-gain_bad pixels (INCLUDING zeros).
+    not_gb = (~gain_bad).astype(np.float64)
+    val_sum = np.where(gain_bad, 0.0, sum_img)
+    win_area = float(15 * 15)
+    # Use constant-0 boundary padding matching GPU kernel bounds loop.
+    local_num = uniform_filter(val_sum, size=15, mode="constant", cval=0.0) * win_area
+    local_den = uniform_filter(not_gb, size=15, mode="constant", cval=0.0) * win_area
+    local_mean = np.divide(local_num, local_den, out=np.zeros_like(local_num), where=local_den > 0.0)
+    seed_a = raw_az & (local_mean >= float(poisson_guard_total_mean))
+
+    # Seed B: full interior 7x7 (r=3, 49 px) window is 100% raw_az.
+    az_f = raw_az.astype(np.float64)
+    zero_cnt_7 = uniform_filter(az_f, size=7, mode="constant", cval=0.0) * 49.0
+    seed_b = raw_az & (zero_cnt_7 >= 48.5)
+
+    if not np.any(seed_b):
+        return seed_a
+
+    # 8-connected growth from Seed B into raw_az (captures jagged cluster borders).
+    struct8 = np.ones((3, 3), dtype=bool)
+    grown = seed_b.copy()
+    for _ in range(128):
+        nxt = binary_dilation(grown, structure=struct8) & raw_az
+        if np.array_equal(nxt, grown):
+            break
+        grown = nxt
+    return seed_a | grown
 
 
 def detect_defect_mask(
     frames: np.ndarray,
     gain: Optional[np.ndarray] = None,
     sigma_thresh: float = 6.0,
-    max_fraction: float = 0.02,
+    max_fraction: float = 0.01,
     poisson_guard_total_mean: float = 16.0,
 ) -> Tuple[np.ndarray, DefectStats]:
-    """Detect static defect pixels (dead/zero-gain/hot/cold) across a movie stack.
-
-    Args:
-        frames: float32/float64 array of shape (N, H, W), already gain-corrected
-            (since gain > 0 on valid pixels, exact-zero raw counts remain exact 0).
-        gain: optional 2D float array of shape (H, W) after gain_rot/gain_flip.
-        sigma_thresh: robust MAD threshold for local hot/cold outlier detection.
-        max_fraction: safety cap preventing mis-triggering on quantized/binary inputs.
-        poisson_guard_total_mean: minimum valid temporal sum mean required before
-            flagging all-zero pixels as dead (prevents false positives on ultra-low-dose
-            counting movies where valid pixels can receive 0 counts by Poisson chance).
-
-    Returns:
-        (defect_mask, stats) where defect_mask is bool (H, W), True = defect.
-    """
+    """Detect static defect pixels (dead/zero-gain/hot/cold) across a movie stack."""
     n_frames, ny, nx = frames.shape
     npix = ny * nx
+    max_bad = max(1, int(np.floor(float(max_fraction) * float(npix))))
     stats = DefectStats()
 
-    mask = np.zeros((ny, nx), dtype=bool)
+    gain_bad = np.zeros((ny, nx), dtype=bool)
     if gain is not None:
         g2d = gain[0] if gain.ndim == 3 else gain
         if g2d.shape != (ny, nx):
             raise ValueError(f"gain shape {g2d.shape} != frame shape {(ny, nx)}")
-        g_bad = ~np.isfinite(g2d) | (g2d <= 0.0)
-        stats.n_gain_zero = int(g_bad.sum())
-        mask |= g_bad
+        gain_bad |= (~np.isfinite(g2d)) | (g2d <= 0.0)
 
-    # Non-finite frame pixels are always defects.
     nonfinite = ~np.all(np.isfinite(frames), axis=0)
-    mask |= nonfinite
+    gain_bad |= nonfinite
+    stats.n_gain_zero = int(gain_bad.sum())
 
-    # Mean image computed safely over finite values.
+    # Check negativity across ALL pixels and frames (matches GPU kernel).
     if nonfinite.any():
         safe = np.where(np.isfinite(frames), frames, 0.0)
+        has_neg = bool(np.any(safe < -1e-6))
         mean_img = safe.mean(axis=0, dtype=np.float64)
+        mean_img[nonfinite] = 0.0
     else:
+        has_neg = bool(np.any(frames < -1e-6))
         mean_img = frames.mean(axis=0, dtype=np.float64)
 
-    # Exact-zero dead pixels across all frames (catches unmasked K2 dead clusters
-    # where gain.mrc > 0). Guarded by Poisson expectation on non-negative data.
-    valid_now = ~mask
-    if n_frames >= 2 and valid_now.any():
-        valid_total_mean = float(mean_img[valid_now].mean()) * float(n_frames)
-        # Only apply all-zero test on non-negative counting/integrated data with
-        # high enough total counts that exp(-total_mean) * npix << 1.
-        if valid_total_mean >= poisson_guard_total_mean and float(frames[:, 0, 0].min()) >= -1e-6:
-            all_zero = valid_now & np.all(frames == 0.0, axis=0)
-            n_az = int(all_zero.sum())
+    # Class 2: all-zero dead pixels (local expectation + 7x7 cluster core).
+    all_zero_kept = np.zeros((ny, nx), dtype=bool)
+    if n_frames >= 2 and not has_neg:
+        raw_az = (~gain_bad) & np.all(frames == 0.0, axis=0)
+        if np.any(raw_az):
+            sum_img = mean_img * float(n_frames)
+            az_cand = _select_all_zero_local(
+                raw_az, gain_bad, sum_img, poisson_guard_total_mean=poisson_guard_total_mean
+            )
+            n_az = int(az_cand.sum())
             if n_az > 0:
-                expected_poisson = float(npix) * float(np.exp(-min(valid_total_mean, 700.0)))
-                if n_az > max(0.0, 3.0 * expected_poisson):
-                    if (int(mask.sum()) + n_az) <= max_fraction * npix:
-                        stats.n_all_zero = n_az
-                        mask |= all_zero
-                    else:
-                        stats.skipped_max_fraction = True
-
-    # Masked local 3x3 neighbor mean excluding already-flagged dead/zero pixels,
-    # so dense dead clusters cannot hide their border pixels or bias MAD.
-    valid = (~mask).astype(np.float64)
-    val_img = mean_img * valid
-    pv = np.pad(valid, 1, mode="constant", constant_values=0.0)
-    pi = np.pad(val_img, 1, mode="constant", constant_values=0.0)
-    nbr_w = (
-        pv[:-2, :-2] + pv[:-2, 1:-1] + pv[:-2, 2:]
-        + pv[1:-1, :-2] + pv[1:-1, 2:]
-        + pv[2:, :-2] + pv[2:, 1:-1] + pv[2:, 2:]
-    )
-    nbr_sum = (
-        pi[:-2, :-2] + pi[:-2, 1:-1] + pi[:-2, 2:]
-        + pi[1:-1, :-2] + pi[1:-1, 2:]
-        + pi[2:, :-2] + pi[2:, 1:-1] + pi[2:, 2:]
-    )
-    has_nbr = (~mask) & (nbr_w > 0.0)
-    if has_nbr.any():
-        diff = np.zeros((ny, nx), dtype=np.float64)
-        diff[has_nbr] = mean_img[has_nbr] - (nbr_sum[has_nbr] / nbr_w[has_nbr])
-        d_valid = diff[has_nbr]
-        med = float(np.median(d_valid))
-        mad = float(np.median(np.abs(d_valid - med)))
-        robust_sigma = 1.4826 * mad
-        if robust_sigma <= 1e-12:
-            robust_sigma = float(np.std(d_valid))
-        if robust_sigma > 1e-12:
-            hot_cold = has_nbr & (np.abs(diff - med) > (sigma_thresh * robust_sigma))
-            n_hc = int(hot_cold.sum())
-            if n_hc > 0:
-                if (int(mask.sum()) + n_hc) <= max_fraction * npix:
-                    stats.n_hot_cold = n_hc
-                    mask |= hot_cold
+                if n_az <= max_bad:
+                    all_zero_kept = az_cand
+                    stats.n_all_zero = n_az
                 else:
+                    stats.overflow_all_zero = True
                     stats.skipped_max_fraction = True
 
+    pre_bad = gain_bad | all_zero_kept
+
+    # Class 3: masked local 3x3 neighbor deviation excluding pre_bad.
+    # Median and MAD are computed over all pixels (pre_bad has diff=0.0) to match
+    # the GPU radix-median kernel identically.
+    diff = np.zeros((ny, nx), dtype=np.float64)
+    if np.any(pre_bad):
+        valid = (~pre_bad).astype(np.float64)
+        val_img = mean_img * valid
+        pv = np.pad(valid, 1, mode="constant", constant_values=0.0)
+        pi = np.pad(val_img, 1, mode="constant", constant_values=0.0)
+        nbr_w = (
+            pv[:-2, :-2] + pv[:-2, 1:-1] + pv[:-2, 2:]
+            + pv[1:-1, :-2] + pv[1:-1, 2:]
+            + pv[2:, :-2] + pv[2:, 1:-1] + pv[2:, 2:]
+        )
+        nbr_sum = (
+            pi[:-2, :-2] + pi[:-2, 1:-1] + pi[:-2, 2:]
+            + pi[1:-1, :-2] + pi[1:-1, 2:]
+            + pi[2:, :-2] + pi[2:, 1:-1] + pi[2:, 2:]
+        )
+        has_nbr = (~pre_bad) & (nbr_w > 0.0)
+        diff[has_nbr] = mean_img[has_nbr] - (nbr_sum[has_nbr] / nbr_w[has_nbr])
+    else:
+        padded = np.pad(mean_img, 1, mode="edge")
+        nbr_sum = (
+            padded[:-2, :-2] + padded[:-2, 1:-1] + padded[:-2, 2:]
+            + padded[1:-1, :-2] + padded[1:-1, 2:]
+            + padded[2:, :-2] + padded[2:, 1:-1] + padded[2:, 2:]
+        )
+        diff = mean_img - nbr_sum * 0.125
+
+    med = float(np.median(diff))
+    mad = float(np.median(np.abs(diff - med)))
+    robust_sigma = 1.4826 * mad
+    if robust_sigma <= 1e-12:
+        robust_sigma = float(np.std(diff))
+
+    hot_cold_kept = np.zeros((ny, nx), dtype=bool)
+    if robust_sigma > 1e-12:
+        hc_cand = (~pre_bad) & (np.abs(diff - med) > (float(sigma_thresh) * robust_sigma))
+        n_hc = int(hc_cand.sum())
+        if n_hc > 0:
+            if n_hc <= max_bad:
+                hot_cold_kept = hc_cand
+                stats.n_hot_cold = n_hc
+            else:
+                stats.overflow_hot_cold = True
+                stats.skipped_max_fraction = True
+
+    mask = pre_bad | hot_cold_kept
     stats.n_total = int(mask.sum())
     return mask, stats
 
@@ -146,20 +196,9 @@ def inpaint_defects(
     frames: np.ndarray,
     defect_mask: np.ndarray,
     jacobi_iters: int = 8,
-    max_peel_iters: int = 256,
+    max_peel_iters: int = 128,
 ) -> np.ndarray:
-    """Fast sparse discrete-Laplace inpainting of defect pixels per frame.
-
-    Works identically for isolated pixels and large dense dead clusters:
-    1. Peels defect pixels inward from valid 8-neighbors (BFS rings), filling
-       each ring from the mean of already-valid/filled neighbors in the same frame.
-    2. Runs `jacobi_iters` sparse 8-neighbor smoothing passes over only the
-       defect pixels (holding valid pixels fixed) to remove ring seams and
-       approximate harmonic interpolation across clusters.
-
-    Only defect coordinates are touched per frame, so ~4,000 defects on a
-    3710x3838x24 movie finish in tens of milliseconds.
-    """
+    """Fast sparse discrete-Laplace inpainting of defect pixels per frame."""
     n_frames, ny, nx = frames.shape
     if defect_mask is None or not np.any(defect_mask):
         return frames
@@ -171,16 +210,10 @@ def inpaint_defects(
 
     ys_all, xs_all = np.nonzero(defect_mask)
     n_bad = int(ys_all.size)
-
-    # Map defect coordinates to compact indices 0..n_bad-1.
-    # Build peel rings on the 2D mask (done once across all frames).
     filled = valid_global.copy()
     remaining = defect_mask.copy()
-
-    # 8-neighbor offsets (cardinal + diagonal)
     offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
 
-    # Build ordered update plan per peel ring: list of (ys, xs, nbr_y_list, nbr_x_list, nbr_w_list)
     peel_steps = []
     for _ in range(max_peel_iters):
         if not remaining.any():
@@ -200,7 +233,6 @@ def inpaint_defects(
             break
         ly = ry[layer_sel]
         lx = rx[layer_sel]
-        # Store neighbor mask per offset for vectorized fill across all frames at once.
         nbr_ops = []
         for dy, dx in offsets:
             ny_i = ly + dy
@@ -215,23 +247,18 @@ def inpaint_defects(
         filled[ly, lx] = True
         remaining[ly, lx] = False
 
-    # Execute peel fill across all frames simultaneously (N, n_layer).
     for ly, lx, nbr_ops, cnt_f in peel_steps:
         acc = np.zeros((n_frames, ly.size), dtype=np.float32)
         for idx_pos, nys, nxs in nbr_ops:
             acc[:, idx_pos] += out[:, nys, nxs]
         out[:, ly, lx] = acc / cnt_f[None, :]
 
-    # Fallback for any unreachable pixel (beyond max_peel_iters).
     if remaining.any():
         uy, ux = np.nonzero(remaining)
         gmean = out[:, valid_global].mean(axis=1, dtype=np.float64).astype(np.float32)
         out[:, uy, ux] = gmean[:, None]
 
-    # Sparse Jacobi harmonic relaxation ONLY on defect pixels inside clusters
-    # (isolated 1-px defects already have exact 8-neighbor average after ring 0).
     if jacobi_iters > 0 and len(peel_steps) > 1:
-        # Precompute 4-connected neighbor indices for all defect pixels.
         j_ops = []
         j_cnt = np.zeros(n_bad, dtype=np.float32)
         for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):

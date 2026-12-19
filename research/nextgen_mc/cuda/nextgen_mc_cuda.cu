@@ -1580,15 +1580,65 @@ static int run_hot_pixel_clean_and_stats(
         CUDA_CHECK(s->d_bad_coords.ensure((size_t)max_bad * 2));
         CUDA_CHECK(s->d_bad_count.ensure(1));
 
-        ngmc_res::k_temporal_mean_f64<<<(int)((frame_pix + 255) / 256), 256, 0, s->stream>>>(
-            s->d_frames().ptr, s->d_mean_img.ptr, n_frames, frame_pix
+        // Reuse temporary device buffers for gain_bad / all_zero / peel next_mask
+        ngmc_res::DeviceBuf<uint8_t> d_gain_bad, d_all_zero, d_next_bad;
+        ngmc_res::DeviceBuf<unsigned long long> d_cnts;
+        ngmc_res::DeviceBuf<double> d_vsum;
+        CUDA_CHECK(d_gain_bad.ensure(frame_pix));
+        CUDA_CHECK(d_all_zero.ensure(frame_pix));
+        CUDA_CHECK(d_cnts.ensure(4));
+        CUDA_CHECK(d_vsum.ensure(1));
+        CUDA_CHECK(cudaMemsetAsync(d_cnts.ptr, 0, 4 * sizeof(unsigned long long), s->stream));
+        CUDA_CHECK(cudaMemsetAsync(d_vsum.ptr, 0, sizeof(double), s->stream));
+
+        const float* gptr = (s->has_gain && s->gain_H == H && s->gain_W == W) ? s->d_gain.ptr : nullptr;
+        ngmc_res::k_defect_mean_and_premask<<<512, 256, 0, s->stream>>>(
+            s->d_frames().ptr, gptr, s->d_mean_img.ptr,
+            d_gain_bad.ptr, d_all_zero.ptr, d_cnts.ptr, d_vsum.ptr,
+            n_frames, frame_pix
         );
         CUDA_CHECK(cudaGetLastError());
 
-        ngmc_res::k_hotpx_neighbor_diff<<<(int)((frame_pix + 255) / 256), 256, 0, s->stream>>>(
-            s->d_mean_img.ptr, s->d_diff.ptr, H, W
-        );
-        CUDA_CHECK(cudaGetLastError());
+        unsigned long long h_cnts[4] = {0, 0, 0, 0};
+        double h_vsum = 0.0;
+        CUDA_CHECK(cudaMemcpyAsync(h_cnts, d_cnts.ptr, 4 * sizeof(unsigned long long), cudaMemcpyDeviceToHost, s->stream));
+        CUDA_CHECK(cudaMemcpyAsync(&h_vsum, d_vsum.ptr, sizeof(double), cudaMemcpyDeviceToHost, s->stream));
+        CUDA_CHECK(cudaStreamSynchronize(s->stream));
+
+        unsigned long long n_gb = h_cnts[0];
+        unsigned long long n_az = h_cnts[1];
+        unsigned long long has_neg = h_cnts[2];
+        unsigned long long n_vn = h_cnts[3];
+        int keep_all_zero = 0;
+        if (n_frames >= 2 && has_neg == 0 && n_vn > 0 && n_az > 0) {
+            double total_mean = (h_vsum / (double)n_vn) * (double)n_frames;
+            if (total_mean >= 16.0) {
+                double expected_poisson = (double)frame_pix * exp(-fmin(total_mean, 700.0));
+                if ((double)n_az > fmax(0.0, 3.0 * expected_poisson) && (n_gb + n_az) <= (unsigned long long)max_bad) {
+                    keep_all_zero = 1;
+                }
+            }
+        }
+
+        CUDA_CHECK(cudaMemsetAsync(s->d_bad_count.ptr, 0, sizeof(uint32_t), s->stream));
+        int has_prebad = (n_gb > 0 || keep_all_zero) ? 1 : 0;
+        if (has_prebad) {
+            ngmc_res::k_defect_build_prebad<<<(int)((frame_pix + 255) / 256), 256, 0, s->stream>>>(
+                d_gain_bad.ptr, d_all_zero.ptr, s->d_bad_mask.ptr, s->d_bad_coords.ptr, s->d_bad_count.ptr,
+                H, W, keep_all_zero, max_bad
+            );
+            CUDA_CHECK(cudaGetLastError());
+            ngmc_res::k_hotpx_neighbor_diff_masked<<<(int)((frame_pix + 255) / 256), 256, 0, s->stream>>>(
+                s->d_mean_img.ptr, s->d_bad_mask.ptr, s->d_diff.ptr, H, W
+            );
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(s->d_bad_mask.ptr, 0, frame_pix * sizeof(uint8_t), s->stream));
+            ngmc_res::k_hotpx_neighbor_diff<<<(int)((frame_pix + 255) / 256), 256, 0, s->stream>>>(
+                s->d_mean_img.ptr, s->d_diff.ptr, H, W
+            );
+            CUDA_CHECK(cudaGetLastError());
+        }
 
         double med = 0.0, mad = 0.0;
         if (ngmc_res::gpu_exact_median_f64(s->d_diff.ptr, frame_pix, 0, 0.0, s->d_hist, s->h_hist, s->stream, &med) != 0)
@@ -1612,24 +1662,60 @@ static int run_hot_pixel_clean_and_stats(
 
         if (robust_sigma > 1e-12) {
             double thresh = (double)sigma_thresh * robust_sigma;
-            CUDA_CHECK(cudaMemsetAsync(s->d_bad_count.ptr, 0, sizeof(uint32_t), s->stream));
             ngmc_res::k_hotpx_mark_bad<<<(int)((frame_pix + 255) / 256), 256, 0, s->stream>>>(
                 s->d_diff.ptr, s->d_bad_mask.ptr, s->d_bad_coords.ptr, s->d_bad_count.ptr,
                 H, W, med, thresh, max_bad
             );
             CUDA_CHECK(cudaGetLastError());
+        }
 
-            uint32_t h_cnt = 0;
-            CUDA_CHECK(cudaMemcpyAsync(&h_cnt, s->d_bad_count.ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost, s->stream));
-            CUDA_CHECK(cudaStreamSynchronize(s->stream));
-            if (h_cnt > 0 && h_cnt <= max_bad) {
-                n_hot = (int)h_cnt;
-                int tpb = std::min(256, std::max(32, ((n_frames + 31) / 32) * 32));
+        uint32_t h_cnt = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&h_cnt, s->d_bad_count.ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost, s->stream));
+        CUDA_CHECK(cudaStreamSynchronize(s->stream));
+        if (h_cnt > 0 && h_cnt <= max_bad) {
+            n_hot = (int)h_cnt;
+            int tpb = std::min(256, std::max(32, ((n_frames + 31) / 32) * 32));
+            if (!has_prebad) {
+                // Isolated/small hot-pixel path: exact parity with CPU clean_hot_pixels / #320.
                 ngmc_res::k_hotpx_replace<<<n_hot, tpb, 0, s->stream>>>(
                     s->d_frames().ptr, s->d_bad_mask.ptr, s->d_bad_coords.ptr,
                     n_hot, n_frames, H, W
                 );
                 CUDA_CHECK(cudaGetLastError());
+            } else {
+                // Dead-cluster / zero-gain path: sparse peel + harmonic Jacobi inpainting.
+                CUDA_CHECK(d_next_bad.ensure(frame_pix));
+                CUDA_CHECK(cudaMemcpyAsync(d_next_bad.ptr, s->d_bad_mask.ptr, frame_pix * sizeof(uint8_t), cudaMemcpyDeviceToDevice, s->stream));
+                uint32_t total_filled = 0;
+                int peel_passes = 0;
+                for (int iter = 0; iter < 128 && total_filled < h_cnt; ++iter) {
+                    CUDA_CHECK(cudaMemsetAsync(s->d_bad_count.ptr, 0, sizeof(uint32_t), s->stream));
+                    ngmc_res::k_defect_peel_step<<<n_hot, tpb, 0, s->stream>>>(
+                        s->d_frames().ptr, s->d_bad_mask.ptr, d_next_bad.ptr, s->d_bad_coords.ptr,
+                        n_hot, n_frames, H, W, s->d_bad_count.ptr
+                    );
+                    CUDA_CHECK(cudaGetLastError());
+                    uint32_t changed = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(&changed, s->d_bad_count.ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost, s->stream));
+                    CUDA_CHECK(cudaStreamSynchronize(s->stream));
+                    if (changed == 0) break;
+                    CUDA_CHECK(cudaMemcpyAsync(s->d_bad_mask.ptr, d_next_bad.ptr, frame_pix * sizeof(uint8_t), cudaMemcpyDeviceToDevice, s->stream));
+                    total_filled += changed;
+                    peel_passes++;
+                }
+                if (peel_passes > 1) {
+                    ngmc_res::DeviceBuf<float> d_tmp_j;
+                    CUDA_CHECK(d_tmp_j.ensure((size_t)n_hot * n_frames));
+                    for (int j = 0; j < 8; ++j) {
+                        ngmc_res::k_defect_jacobi_step<<<n_hot, tpb, 0, s->stream>>>(
+                            s->d_frames().ptr, s->d_bad_coords.ptr, n_hot, n_frames, H, W, d_tmp_j.ptr
+                        );
+                        ngmc_res::k_defect_jacobi_scatter<<<n_hot, tpb, 0, s->stream>>>(
+                            s->d_frames().ptr, s->d_bad_coords.ptr, n_hot, n_frames, H, W, d_tmp_j.ptr
+                        );
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                }
             }
         }
     }

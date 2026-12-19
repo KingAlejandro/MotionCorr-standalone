@@ -119,6 +119,20 @@ def invalid(binary, work):
         assert result.returncode != 0, f'--bfactor {value} was accepted'
         assert '--bfactor must be positive' in result.stderr, (value, result.stderr)
         assert not (work / 'invalid/a.star').exists(), value
+    # Flagship CLI validation for --motion_engine / --v2_fit_mode / --local_interp / --blur_weighting.
+    bad_flags = [
+        (['--v2_fit_mode', 'ols'], '--v2_fit_mode requires --motion_engine v2'),
+        (['--blur_weighting', '--dose_weighting'], '--blur_weighting requires'),
+        (['--blur_weighting', '--motion_engine', 'v2'], '--blur_weighting requires'),
+        (['--local_interp', 'bogus'], '--local_interp must be'),
+        (['--motion_engine', 'v3'], '--motion_engine must be'),
+        (['--motion_engine', 'v2', '--v2_fit_mode', 'bogus'], '--v2_fit_mode must be'),
+    ]
+    for extra, needle in bad_flags:
+        result = invoke(binary, work, star, 'invalid', extra, success=False)
+        assert result.returncode != 0, (extra, result.stdout, result.stderr)
+        assert needle in result.stderr, (extra, needle, result.stderr)
+        assert not (work / 'invalid/a.star').exists(), extra
 
 
 def resume(binary, work):

@@ -142,12 +142,13 @@ __global__ void applyDoseWeightKernel(
 
 // Polynomial real-space bilinear interpolation & accumulation kernel.
 //
-// The border decision (x0, y0 and the validity tests) is made from coordinates, a
-// polynomial and frame coefficients evaluated in double, as on the CPU (#259): a float
-// evaluation is off by ~1e-6 px, enough to send a pixel whose source lies that close to
-// nx-1 / ny-1 to the other branch. The interpolation weights and the sum stay in float,
-// byte for byte as before, because the dose-weighting oracles freeze that arithmetic; a
-// double weight would move every interior pixel by float rounding.
+// Branch decision: fast float evaluation for interior pixels far from every
+// integer cell boundary and image border, promoted to exact double (coordinates,
+// polynomial and frame coefficients, #259) whenever the float source coordinate
+// is non-finite, near an integer boundary (including cancellation margin from
+// the coefficient magnitudes), or near the image border. The interpolation
+// weights and the sum always stay in float, byte for byte as before, because
+// the dose-weighting oracles freeze that arithmetic.
 __global__ void interpolateAndAccumulatePolynomialKernel(
     float * __restrict__ d_Isum,
     float * __restrict__ d_Isum_sub,
@@ -160,16 +161,6 @@ __global__ void interpolateAndAccumulatePolynomialKernel(
     int iy = blockIdx.y * blockDim.y + threadIdx.y;
     if (ix >= nx || iy >= ny) return;
 
-    // Branch decision: all double.
-    const double xd = (double)ix / (double)nx - 0.5;
-    const double yd = (double)iy / (double)ny - 0.5;
-    const double x_fitted_d = x_C0 + (x_C1 + x_C2 * xd) * xd + (x_C3 + x_C4 * yd + x_C5 * xd) * yd;
-    const double y_fitted_d = y_C0 + (y_C1 + y_C2 * xd) * xd + (y_C3 + y_C4 * yd + y_C5 * xd) * yd;
-    int x0 = mc_warp::floorToInt((double)ix - x_fitted_d);
-    int y0 = mc_warp::floorToInt((double)iy - y_fitted_d);
-    int x1 = x0 + 1;
-    int y1 = y0 + 1;
-
     // Weights: the original float arithmetic.
     const float x = (float)ix / (float)nx - 0.5f;
     const float y = (float)iy / (float)ny - 0.5f;
@@ -181,6 +172,39 @@ __global__ void interpolateAndAccumulatePolynomialKernel(
     const float y_fitted = fy_C0 + (fy_C1 + fy_C2 * x) * x + (fy_C3 + fy_C4 * y + fy_C5 * x) * y;
     const float x_target = (float)ix - x_fitted;
     const float y_target = (float)iy - y_fitted;
+
+    // Promote branch decision to double only within a strict float-rounding bound
+    // of an integer boundary or image border, or for non-finite coordinates (#259).
+    // Note: FLT_EPSILON = 1.1920929e-7f; 8 * FLT_EPSILON covers float coord/poly/sub ULP.
+    const float mag_x = (float)ix + fabsf(fx_C0) + fabsf(fx_C1) + fabsf(fx_C2) +
+                        fabsf(fx_C3) + fabsf(fx_C4) + fabsf(fx_C5) + 1.0f;
+    const float mag_y = (float)iy + fabsf(fy_C0) + fabsf(fy_C1) + fabsf(fy_C2) +
+                        fabsf(fy_C3) + fabsf(fy_C4) + fabsf(fy_C5) + 1.0f;
+    const float eps_x = 1e-5f + 1e-6f * mag_x;
+    const float eps_y = 1e-5f + 1e-6f * mag_y;
+    const bool near_x = !isfinite(x_target) ||
+                        fabsf(x_target - rintf(x_target)) < eps_x ||
+                        x_target < eps_x || x_target > (float)(nx - 1) - eps_x;
+    const bool near_y = !isfinite(y_target) ||
+                        fabsf(y_target - rintf(y_target)) < eps_y ||
+                        y_target < eps_y || y_target > (float)(ny - 1) - eps_y;
+
+    int x0 = (int)floorf(x_target);
+    int y0 = (int)floorf(y_target);
+    if (near_x || near_y) {
+        const double xd = (double)ix / (double)nx - 0.5;
+        const double yd = (double)iy / (double)ny - 0.5;
+        if (near_x) {
+            const double x_fitted_d = x_C0 + (x_C1 + x_C2 * xd) * xd + (x_C3 + x_C4 * yd + x_C5 * xd) * yd;
+            x0 = mc_warp::floorToInt((double)ix - x_fitted_d);
+        }
+        if (near_y) {
+            const double y_fitted_d = y_C0 + (y_C1 + y_C2 * xd) * xd + (y_C3 + y_C4 * yd + y_C5 * xd) * yd;
+            y0 = mc_warp::floorToInt((double)iy - y_fitted_d);
+        }
+    }
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
 
     bool valid = true;
     if (x0 < 0 || x1 < 0) { x0 = 0; valid = false; }

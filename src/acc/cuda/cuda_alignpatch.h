@@ -246,7 +246,8 @@ bool cudaAlignPatchDeviceV2(
     bool is_global = false,
     void *arena = nullptr,
     size_t arena_bytes = 0,
-    bool spectrum_windowed = false
+    bool spectrum_windowed = false,
+    CudaFailureState *failure = nullptr
 );
 
 bool cudaAlignPatchV2(
@@ -260,7 +261,8 @@ bool cudaAlignPatchV2(
     const RFLOAT ccf_downsample,
     const int device_id,
     std::ostream &logfile,
-    bool is_global = false
+    bool is_global = false,
+    CudaFailureState *failure = nullptr
 );
 #endif
 

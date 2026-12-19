@@ -749,6 +749,10 @@ if(BUILD_TESTING AND CUDA)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_global_ifft_elision.py
                 --binary $<TARGET_FILE:motioncorr> --gpu 0)
         set_tests_properties(GlobalIfftElisionCuda PROPERTIES LABELS "cuda;hardware" TIMEOUT 600)
+        add_test(NAME V2EndToEndCuda
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v2_end_to_end.py
+                --binary $<TARGET_FILE:motioncorr> --gpu 0)
+        set_tests_properties(V2EndToEndCuda PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
         add_test(NAME StageProfileDeviceTiming
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_profile.py
                 --binary $<TARGET_FILE:motioncorr> --gpu 0)
@@ -978,11 +982,11 @@ if(BUILD_TESTING AND CUDA)
         # frame coefficients, float normalised coordinates, float polynomial evaluation); the
         # control cases must still match and some other case must not.
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw x_float
-            "int x0 = mc_warp::floorToInt((double)ix - x_fitted_d);"
-            "int x0 = (int)floorf((float)ix - (float)x_fitted_d);")
+            "x0 = mc_warp::floorToInt((double)ix - x_fitted_d);"
+            "x0 = (int)floorf((float)ix - (float)x_fitted_d);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw y_float
-            "int y0 = mc_warp::floorToInt((double)iy - y_fitted_d);"
-            "int y0 = (int)floorf((float)iy - (float)y_fitted_d);")
+            "y0 = mc_warp::floorToInt((double)iy - y_fitted_d);"
+            "y0 = (int)floorf((float)iy - (float)y_fitted_d);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coeff_float_x
             "model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;"
             "(double)(float)(model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3);")

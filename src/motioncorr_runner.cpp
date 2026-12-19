@@ -282,8 +282,8 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 		REPORT_ERROR("--ingest is valid only for --use_own.");
 	if (motion_engine != MotionEngineV2::ENGINE_V1 && !do_own)
 		REPORT_ERROR("--motion_engine v2 is valid only with --use_own.");
-	if (do_blur_weighting && (!do_own || !do_dose_weighting))
-		REPORT_ERROR("--blur_weighting requires --use_own and --dose_weighting.");
+	if (do_blur_weighting && (!do_own || !do_dose_weighting || motion_engine != MotionEngineV2::ENGINE_V2))
+		REPORT_ERROR("--blur_weighting requires --use_own, --dose_weighting, and --motion_engine v2.");
 	if (v2_tukey_window && motion_engine != MotionEngineV2::ENGINE_V2)
 		REPORT_ERROR("--v2_patch_window tukey requires --motion_engine v2.");
 	if (local_interp_cubic && !do_own)
@@ -3608,7 +3608,7 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		size_t arena_bytes = 0;
 		void *arena = movie_session->borrowRealFramesForGlobalAlignment(arena_bytes);
 		if (is_v2) {
-			global_converged = cudaAlignPatchDeviceV2(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, nullptr, max_iter, ccf_downsample, gpu_id, logfile, true, arena, arena_bytes);
+			global_converged = cudaAlignPatchDeviceV2(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, nullptr, max_iter, ccf_downsample, gpu_id, logfile, true, arena, arena_bytes, false, &movie_session->getFailureState());
 		} else {
 			global_converged = alignPatchDevice(movie_session->getDeviceFourierFrames(), n_frames, nx, ny, bfactor / (prescaling * prescaling), xshifts, yshifts, logfile, true, arena, arena_bytes);
 		}
@@ -4560,7 +4560,7 @@ skip_fitting:
 			// pre-dose-weighting sum is needed, so DW may use them as scratch.
 			ReconstructionOptions dw_opts;
 			dw_opts.cubic = local_interp_cubic;
-			if (is_v2 || do_blur_weighting) {
+			if (is_v2) {
 				cuda_dw_done = movie_session->reconstructDoseWeightedV2(Iref, doses, angpix * prescaling, poly_model,
 					do_blur_weighting, do_blur_weighting ? &blur_vx : nullptr, do_blur_weighting ? &blur_vy : nullptr,
 					blur_signed, !pre_dw_sum_needed, &dw_opts);
@@ -4578,7 +4578,7 @@ skip_fitting:
 			CudaFailureState reconstruction_failure;
 			ReconstructionOptions dw_opts;
 			dw_opts.cubic = local_interp_cubic;
-			if (is_v2 || do_blur_weighting) {
+			if (is_v2) {
 				cuda_dw_done = cudaDoseWeightAndInterpolateV2(Fframes, Iref, doses, angpix * prescaling, poly_model, gpu_id, logfile,
 					do_blur_weighting, do_blur_weighting ? &blur_vx : nullptr, do_blur_weighting ? &blur_vy : nullptr,
 					blur_signed, &reconstruction_failure, &dw_opts);
@@ -5868,6 +5868,13 @@ bool MotioncorrRunner::alignPatchV2(
 	if (pny % 2 == 1 || pnx % 2 == 1) REPORT_ERROR("Patch size must be even");
 	const int n_frames = (int)xshifts.size();
 	if (n_frames == 0) return true;
+#ifdef _CUDA_ENABLED
+	if (use_gpu) {
+		CudaFailureState v2_failure;
+		return cudaAlignPatchV2(Fframes, pnx, pny, scaled_B, xshifts, yshifts, confidences,
+		                        max_iter, ccf_downsample, gpu_id, logfile, is_global, &v2_failure);
+	}
+#endif
 	const int nfx = XSIZE(Fframes[0]), nfy = YSIZE(Fframes[0]);
 
 	const MotionEngineV2::CcfGeometry geo =

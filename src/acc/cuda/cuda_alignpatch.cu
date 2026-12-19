@@ -1535,11 +1535,35 @@ __global__ void findPeakAndInterpolateV2Kernel(
 
 namespace {
 
+static inline void v2RecordCuda(CudaFailureState *failure, cudaError_t err, const char *ctx, int line) {
+    if (err != cudaSuccess && failure != nullptr) failure->record(err, ctx, line);
+}
+static inline void v2RecordCufft(CudaFailureState *failure, cufftResult err, const char *ctx, int line) {
+    if (err != CUFFT_SUCCESS && failure != nullptr) failure->recordCufft(err, ctx, line);
+}
+
+#define V2_HANDLE_CUDA(cmd, fs_ptr) do { \
+    cudaError_t _e = (cmd); \
+    if (_e != cudaSuccess) { \
+        v2RecordCuda((fs_ptr), _e, __func__, __LINE__); \
+        HANDLE_ERROR(_e); \
+    } \
+} while (0)
+
+#define V2_CUFFT_CHECK(cmd, fs_ptr) do { \
+    cufftResult _ce = (cmd); \
+    if (_ce != CUFFT_SUCCESS) { \
+        v2RecordCufft((fs_ptr), _ce, __func__, __LINE__); \
+        REPORT_ERROR("cuFFT error: code " + integerToString(_ce)); \
+    } \
+} while (0)
+
 bool runConsecutiveLargeDriftV2Device(
     float2 *d_Fframes,
     int n_frames, int pnx, int pny, RFLOAT scaled_B,
     std::vector<RFLOAT> &xshifts, std::vector<RFLOAT> &yshifts,
-    int device_id, std::ostream &logfile)
+    int device_id, std::ostream &logfile,
+    CudaFailureState *failure = nullptr)
 {
     if (n_frames < 2) return true;
     const int n_pairs = n_frames - 1;
@@ -1558,9 +1582,10 @@ bool runConsecutiveLargeDriftV2Device(
     const double ccf_scale_y = (double)pny / (double)ccf_ny;
     const int search_range = std::max(0, std::min(ccf_nx / 2 - 1, ccf_ny / 2 - 1));
 
-    CudaFailureState fs;
-    mc_cuda::ScopedDeviceMemory<8> mem(&fs);
-    mc_cuda::ScopedCufftPlan plan(&fs);
+    CudaFailureState local_fs;
+    CudaFailureState *fs = failure ? failure : &local_fs;
+    mc_cuda::ScopedDeviceMemory<8> mem(fs);
+    mc_cuda::ScopedCufftPlan plan(fs);
 
     float *d_weight = nullptr, *d_Iccs = nullptr;
     float2 *d_Fccs = nullptr;
@@ -1573,21 +1598,31 @@ bool runConsecutiveLargeDriftV2Device(
     const size_t sz_pairs = (size_t)n_pairs * sizeof(float);
     const size_t sz_frames = (size_t)n_frames * sizeof(float);
 
-    HANDLE_ERROR(cudaSetDevice(device_id));
-    HANDLE_ERROR(cudaMalloc(&d_weight, sz_weight)); mem.add(d_weight);
-    HANDLE_ERROR(cudaMalloc(&d_Fccs, sz_fccs)); mem.add(d_Fccs);
-    HANDLE_ERROR(cudaMalloc(&d_Iccs, sz_iccs)); mem.add(d_Iccs);
-    HANDLE_ERROR(cudaMalloc(&d_dx, sz_pairs)); mem.add(d_dx);
-    HANDLE_ERROR(cudaMalloc(&d_dy, sz_pairs)); mem.add(d_dy);
-    HANDLE_ERROR(cudaMalloc(&d_sx, sz_frames)); mem.add(d_sx);
-    HANDLE_ERROR(cudaMalloc(&d_sy, sz_frames)); mem.add(d_sy);
-    HANDLE_ERROR(cudaMalloc(&d_hit, sizeof(int))); mem.add(d_hit);
-    HANDLE_ERROR(cudaMemset(d_hit, 0, sizeof(int)));
+    V2_HANDLE_CUDA(cudaSetDevice(device_id), fs);
+    size_t free_bytes = 0, total_bytes = 0;
+    V2_HANDLE_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes), fs);
+    const size_t est_bytes = sz_weight + sz_fccs + sz_iccs + 2 * sz_pairs + 2 * sz_frames + sizeof(int);
+    if (est_bytes > free_bytes) {
+        logfile << " [v2] Coarse consecutive-frame capture declined: requires ~"
+                << (est_bytes >> 20) << " MiB, free " << (free_bytes >> 20) << " MiB." << std::endl;
+        v2RecordCuda(fs, cudaErrorMemoryAllocation, "runConsecutiveLargeDriftV2Device admission", __LINE__);
+        return false;
+    }
+
+    V2_HANDLE_CUDA(cudaMalloc(&d_weight, sz_weight), fs); mem.add(d_weight);
+    V2_HANDLE_CUDA(cudaMalloc(&d_Fccs, sz_fccs), fs); mem.add(d_Fccs);
+    V2_HANDLE_CUDA(cudaMalloc(&d_Iccs, sz_iccs), fs); mem.add(d_Iccs);
+    V2_HANDLE_CUDA(cudaMalloc(&d_dx, sz_pairs), fs); mem.add(d_dx);
+    V2_HANDLE_CUDA(cudaMalloc(&d_dy, sz_pairs), fs); mem.add(d_dy);
+    V2_HANDLE_CUDA(cudaMalloc(&d_sx, sz_frames), fs); mem.add(d_sx);
+    V2_HANDLE_CUDA(cudaMalloc(&d_sy, sz_frames), fs); mem.add(d_sy);
+    V2_HANDLE_CUDA(cudaMalloc(&d_hit, sizeof(int)), fs); mem.add(d_hit);
+    V2_HANDLE_CUDA(cudaMemset(d_hit, 0, sizeof(int)), fs);
 
     cufftHandle plan_c2r = 0;
     int n[2] = {ccf_ny, ccf_nx};
-    CUFFT_CHECK(cufftPlanMany(&plan_c2r, 2, n, NULL, 1, ccf_nfy * ccf_nfx,
-                              NULL, 1, ccf_ny * ccf_nx, CUFFT_C2R, n_pairs));
+    V2_CUFFT_CHECK(cufftPlanMany(&plan_c2r, 2, n, NULL, 1, ccf_nfy * ccf_nfx,
+                                 NULL, 1, ccf_ny * ccf_nx, CUFFT_C2R, n_pairs), fs);
     plan.take(plan_c2r);
 
     // Light B-factor matching coarse grid resolution so coarse features align cleanly.
@@ -1595,22 +1630,22 @@ bool runConsecutiveLargeDriftV2Device(
     dim3 block2(16, 16);
     dim3 gridW((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16);
     computeWeightsV2Kernel<<<gridW, block2>>>(d_weight, ccf_nfx, ccf_nfy, ccf_nfy_half, (float)pnx, (float)pny, coarse_B);
-    HANDLE_ERROR(cudaGetLastError());
+    V2_HANDLE_CUDA(cudaGetLastError(), fs);
 
     dim3 gridCCF((ccf_nfx + 15) / 16, (ccf_nfy + 15) / 16, n_pairs);
     computeConsecutiveCCFV2Kernel<<<gridCCF, block2>>>(d_Fframes, d_weight, d_Fccs,
         ccf_nfx, ccf_nfy, ccf_nfy_half, nfx, nfy, n_pairs);
-    HANDLE_ERROR(cudaGetLastError());
-    HANDLE_ERROR(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_pairs));
-    CUFFT_CHECK(cufftExecC2R(plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs));
+    V2_HANDLE_CUDA(cudaGetLastError(), fs);
+    V2_HANDLE_CUDA(mc_cuda::projectHermitianColumns((cufftComplex*)d_Fccs, ccf_nx, ccf_ny, n_pairs), fs);
+    V2_CUFFT_CHECK(cufftExecC2R(plan_c2r, (cufftComplex*)d_Fccs, (cufftReal*)d_Iccs), fs);
 
     findPeakAndInterpolateV2Kernel<<<n_pairs, 256>>>(d_Iccs, d_dx, d_dy, nullptr, d_hit,
         ccf_nx, ccf_ny, search_range, (float)ccf_scale_x, (float)ccf_scale_y, n_pairs);
-    HANDLE_ERROR(cudaGetLastError());
+    V2_HANDLE_CUDA(cudaGetLastError(), fs);
 
     std::vector<float> h_dx(n_pairs), h_dy(n_pairs);
-    HANDLE_ERROR(cudaMemcpy(h_dx.data(), d_dx, sz_pairs, cudaMemcpyDeviceToHost));
-    HANDLE_ERROR(cudaMemcpy(h_dy.data(), d_dy, sz_pairs, cudaMemcpyDeviceToHost));
+    V2_HANDLE_CUDA(cudaMemcpy(h_dx.data(), d_dx, sz_pairs, cudaMemcpyDeviceToHost), fs);
+    V2_HANDLE_CUDA(cudaMemcpy(h_dy.data(), d_dy, sz_pairs, cudaMemcpyDeviceToHost), fs);
 
     std::vector<float> h_sx(n_frames, 0.0f), h_sy(n_frames, 0.0f);
     double cum_x = 0.0, cum_y = 0.0;
@@ -1623,17 +1658,17 @@ bool runConsecutiveLargeDriftV2Device(
         h_sy[i] = (float)(-cum_y / (double)pny);
     }
 
-    HANDLE_ERROR(cudaMemcpy(d_sx, h_sx.data(), sz_frames, cudaMemcpyHostToDevice));
-    HANDLE_ERROR(cudaMemcpy(d_sy, h_sy.data(), sz_frames, cudaMemcpyHostToDevice));
+    V2_HANDLE_CUDA(cudaMemcpy(d_sx, h_sx.data(), sz_frames, cudaMemcpyHostToDevice), fs);
+    V2_HANDLE_CUDA(cudaMemcpy(d_sy, h_sy.data(), sz_frames, cudaMemcpyHostToDevice), fs);
     dim3 gridShift((nfx + 15) / 16, (nfy + 15) / 16, n_frames - 1);
     fourierShiftKernel<<<gridShift, block2>>>(d_Fframes, d_sx, d_sy, nfx, nfy, nfy_half, n_frames);
-    HANDLE_ERROR(cudaGetLastError());
+    V2_HANDLE_CUDA(cudaGetLastError(), fs);
 
     logfile << " [v2] Coarse consecutive-frame capture (" << ccf_nx << "x" << ccf_ny
             << ", total shift = (" << cum_x << ", " << cum_y << ") px)" << std::endl;
 
-    (void)plan.releaseAll();
-    (void)mem.releaseAll();
+    V2_CUFFT_CHECK(plan.releaseAll(), fs);
+    V2_HANDLE_CUDA(mem.releaseAll(), fs);
     return true;
 }
 
@@ -1646,7 +1681,8 @@ bool runAlignPatchV2Core(
     int device_id, std::ostream &logfile,
     bool is_global, bool *out_hit_boundary,
     void *arena, size_t arena_bytes,
-    bool spectrum_windowed = false)
+    bool spectrum_windowed = false,
+    CudaFailureState *failure = nullptr)
 {
     if (n_frames == 0) return true;
     if (pny % 2 == 1 || pnx % 2 == 1) REPORT_ERROR("Patch size must be even");
@@ -1667,11 +1703,12 @@ bool runAlignPatchV2Core(
     const size_t sz_iccs   = (size_t)n_frames * ccf_ny * ccf_nx * sizeof(float);
     const size_t sz_shifts = (size_t)n_frames * sizeof(float);
 
-    CudaFailureState fs;
-    mc_cuda::ScopedDeviceMemory<10> mem(&fs);
-    mc_cuda::ScopedCufftPlan plan(&fs);
+    CudaFailureState local_fs;
+    CudaFailureState *fs = failure ? failure : &local_fs;
+    mc_cuda::ScopedDeviceMemory<10> mem(fs);
+    mc_cuda::ScopedCufftPlan plan(fs);
 
-    HANDLE_ERROR(cudaSetDevice(device_id));
+    V2_HANDLE_CUDA(cudaSetDevice(device_id), fs);
 
     float2 *d_Fref = nullptr, *d_Fccs = nullptr;
     float *d_weight = nullptr, *d_Iccs = nullptr;
@@ -1797,8 +1834,8 @@ bool runAlignPatchV2Core(
         }
     }
 
-    (void)plan.releaseAll();
-    (void)mem.releaseAll();
+    V2_CUFFT_CHECK(plan.releaseAll(), fs);
+    V2_HANDLE_CUDA(mem.releaseAll(), fs);
     return converged;
 }
 
@@ -1819,23 +1856,25 @@ bool cudaAlignPatchDeviceV2(
     bool is_global,
     void *arena,
     size_t arena_bytes,
-    bool spectrum_windowed)
+    bool spectrum_windowed,
+    CudaFailureState *failure)
 {
     bool hit_boundary = false;
     bool converged = runAlignPatchV2Core((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
         xshifts, yshifts, confidences, max_iter, ccf_downsample, device_id, logfile,
-        is_global, is_global ? &hit_boundary : nullptr, arena, arena_bytes, spectrum_windowed);
+        is_global, is_global ? &hit_boundary : nullptr, arena, arena_bytes, spectrum_windowed, failure);
 
     if (is_global && (!converged || hit_boundary) && n_frames >= 2) {
         logfile << " [v2] Global alignment " << (hit_boundary ? "saturated search_range" : "did not converge")
                 << "; running coarse consecutive-frame capture + refinement." << std::endl;
-        runConsecutiveLargeDriftV2Device((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
-            xshifts, yshifts, device_id, logfile);
-        bool hit2 = false;
-        const int refine_iters = std::max(max_iter, 8);
-        converged = runAlignPatchV2Core((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
-            xshifts, yshifts, confidences, refine_iters, ccf_downsample, device_id, logfile,
-            is_global, &hit2, arena, arena_bytes, false);
+        if (runConsecutiveLargeDriftV2Device((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
+                xshifts, yshifts, device_id, logfile, failure)) {
+            bool hit2 = false;
+            const int refine_iters = std::max(max_iter, 8);
+            converged = runAlignPatchV2Core((float2*)d_Fframes, n_frames, pnx, pny, scaled_B,
+                xshifts, yshifts, confidences, refine_iters, ccf_downsample, device_id, logfile,
+                is_global, &hit2, arena, arena_bytes, false, failure);
+        }
     }
 
     const char *stage_name = is_global ? "Global Alignment" : "Patch Alignment";
@@ -1855,35 +1894,39 @@ bool cudaAlignPatchV2(
     const RFLOAT ccf_downsample,
     const int device_id,
     std::ostream &logfile,
-    bool is_global)
+    bool is_global,
+    CudaFailureState *failure)
 {
     const int n_frames = (int)xshifts.size();
     if (n_frames == 0) return true;
     const int nfx = XSIZE(Fframes[0]), nfy = YSIZE(Fframes[0]);
     const size_t sz_fframes = (size_t)n_frames * nfy * nfx * sizeof(float2);
 
-    mc_cuda::ScopedDeviceMemory<1> mem;
+    CudaFailureState local_fs;
+    CudaFailureState *fs = failure ? failure : &local_fs;
+    mc_cuda::ScopedDeviceMemory<1> mem(fs);
     float2 *d_Fframes = nullptr;
-    HANDLE_ERROR(cudaSetDevice(device_id));
-    HANDLE_ERROR(cudaMalloc(&d_Fframes, sz_fframes));
+    V2_HANDLE_CUDA(cudaSetDevice(device_id), fs);
+    V2_HANDLE_CUDA(cudaMalloc(&d_Fframes, sz_fframes), fs);
     mem.add(d_Fframes);
 
     for (int i = 0; i < n_frames; ++i) {
-        HANDLE_ERROR(cudaMemcpy(d_Fframes + (size_t)i * nfy * nfx, Fframes[i].data,
-            (size_t)nfy * nfx * sizeof(float2), cudaMemcpyHostToDevice));
+        V2_HANDLE_CUDA(cudaMemcpy(d_Fframes + (size_t)i * nfy * nfx, Fframes[i].data,
+            (size_t)nfy * nfx * sizeof(float2), cudaMemcpyHostToDevice), fs);
     }
 
     bool converged = cudaAlignPatchDeviceV2((cufftComplex*)d_Fframes, n_frames, pnx, pny, scaled_B,
-        xshifts, yshifts, confidences, max_iter, ccf_downsample, device_id, logfile, is_global);
+        xshifts, yshifts, confidences, max_iter, ccf_downsample, device_id, logfile, is_global,
+        nullptr, 0, false, fs);
 
     if (is_global) {
         for (int i = 0; i < n_frames; ++i) {
-            HANDLE_ERROR(cudaMemcpy(Fframes[i].data, d_Fframes + (size_t)i * nfy * nfx,
-                (size_t)nfy * nfx * sizeof(float2), cudaMemcpyDeviceToHost));
+            V2_HANDLE_CUDA(cudaMemcpy(Fframes[i].data, d_Fframes + (size_t)i * nfy * nfx,
+                (size_t)nfy * nfx * sizeof(float2), cudaMemcpyDeviceToHost), fs);
         }
     }
 
-    HANDLE_ERROR(mem.releaseAll());
+    V2_HANDLE_CUDA(mem.releaseAll(), fs);
     return converged;
 }
 

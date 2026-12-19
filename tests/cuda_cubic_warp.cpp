@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Verify CPU vs CUDA parity for --local_interp cubic in both v1 and v2 warps,
+// Verify CPU vs CUDA parity for --local_interp cubic in both v1 and v2 warps
+// by calling the PRODUCTION MotioncorrRunner methods via MotioncorrRunnerTestAccess,
 // plus non-finite/border-safe clamping under v2 cubic and v2 bilinear.
 
 #include "src/acc/cuda/cuda_realspace_dw.h"
-#include "src/local_interp.h"
 #include "src/micrograph_model.h"
-#include "src/motion_engine_v2.h"
-#include "src/warp_floor.h"
+#include "src/motioncorr_runner.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -14,6 +13,19 @@
 #include <limits>
 #include <sstream>
 #include <vector>
+
+struct MotioncorrRunnerTestAccess {
+    static void v1Poly(MotioncorrRunner &r, Image<float> &sum,
+                       std::vector<Image<float> > &frames,
+                       ThirdOrderPolynomialModel &model, std::ostream &log) {
+        r.realSpaceInterpolation_ThirdOrderPolynomial(sum, frames, model, log);
+    }
+    static void v2Poly(MotioncorrRunner &r, Image<float> &sum,
+                       std::vector<Image<float> > &frames,
+                       ThirdOrderPolynomialModel &model, std::ostream &log) {
+        r.realSpaceInterpolation_ThirdOrderPolynomial_V2(sum, frames, model, log);
+    }
+};
 
 static void require(bool cond, const char *msg) {
     if (!cond) {
@@ -48,75 +60,6 @@ static ThirdOrderPolynomialModel makeModel() {
     return m;
 }
 
-static void cpuV1Cubic(const std::vector<Image<float> > &frames, const ThirdOrderPolynomialModel &model, Image<float> &out) {
-    const int n_frames = (int)frames.size();
-    const int nx = XSIZE(frames[0]()), ny = YSIZE(frames[0]());
-    out().reshape(ny, nx);
-    out().initZeros();
-    for (int f = 0; f < n_frames; ++f) {
-        const double z = f, z2 = z * z, z3 = z * z2;
-        double cx[6], cy[6];
-        for (int i = 0; i < 6; ++i) {
-            const int c = 3 * i;
-            cx[i] = model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;
-            cy[i] = model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;
-        }
-        for (int iy = 0; iy < ny; ++iy) {
-            const double y = (double)iy / ny - 0.5;
-            for (int ix = 0; ix < nx; ++ix) {
-                const double x = (double)ix / nx - 0.5;
-                const double xf = cx[0] + (cx[1] + cx[2] * x) * x + (cx[3] + cx[4] * y + cx[5] * x) * y;
-                const double yf = cy[0] + (cy[1] + cy[2] * x) * x + (cy[3] + cy[4] * y + cy[5] * x) * y;
-                const double xt = (double)ix - xf, yt = (double)iy - yf;
-                int x0 = mc_warp::floorToInt(xt);
-                int y0 = mc_warp::floorToInt(yt);
-                const int x1 = x0 + 1, y1 = y0 + 1;
-                bool valid = true;
-                if (x0 < 0 || x1 < 0) { x0 = 0; valid = false; }
-                if (y0 < 0 || y1 < 0) { y0 = 0; valid = false; }
-                if (x1 >= nx || x0 >= nx - 1) { x0 = nx - 1; valid = false; }
-                if (y1 >= ny || y0 >= ny - 1) { y0 = ny - 1; valid = false; }
-                const double val = valid
-                    ? keysCubicSample(MULTIDIM_ARRAY(frames[f]()), nx, ny, x0, y0, xt - x0, yt - y0)
-                    : (double)DIRECT_A2D_ELEM(frames[f](), y0, x0);
-                DIRECT_A2D_ELEM(out(), iy, ix) = (float)((double)DIRECT_A2D_ELEM(out(), iy, ix) + val);
-            }
-        }
-    }
-}
-
-static void cpuV2Cubic(const std::vector<Image<float> > &frames, const ThirdOrderPolynomialModel &model, Image<float> &out) {
-    const int n_frames = (int)frames.size();
-    const int nx = XSIZE(frames[0]()), ny = YSIZE(frames[0]());
-    out().reshape(ny, nx);
-    out().initZeros();
-    for (int f = 0; f < n_frames; ++f) {
-        const double z = f, z2 = z * z, z3 = z * z2;
-        double cx[6], cy[6];
-        for (int i = 0; i < 6; ++i) {
-            const int c = 3 * i;
-            cx[i] = model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;
-            cy[i] = model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;
-        }
-        for (int iy = 0; iy < ny; ++iy) {
-            const double y = (double)iy / ny - 0.5;
-            for (int ix = 0; ix < nx; ++ix) {
-                const double x = (double)ix / nx - 0.5;
-                const double xf = cx[0] + (cx[1] + cx[2] * x) * x + (cx[3] + cx[4] * y + cx[5] * x) * y;
-                const double yf = cy[0] + (cy[1] + cy[2] * x) * x + (cy[3] + cy[4] * y + cy[5] * x) * y;
-                double xs = (double)ix - xf, ys = (double)iy - yf;
-                const double mx = (double)(nx - 1), my = (double)(ny - 1);
-                if (!(xs >= 0.0)) xs = 0.0; else if (xs > mx) xs = mx;
-                if (!(ys >= 0.0)) ys = 0.0; else if (ys > my) ys = my;
-                int x0, x1, y0, y1; float fx, fy;
-                MotionEngineV2::clampBilinearCoords(xs, ys, nx, ny, x0, x1, y0, y1, fx, fy);
-                const double val = keysCubicSample(MULTIDIM_ARRAY(frames[f]()), nx, ny, x0, y0, xs - x0, ys - y0);
-                DIRECT_A2D_ELEM(out(), iy, ix) = (float)((double)DIRECT_A2D_ELEM(out(), iy, ix) + val);
-            }
-        }
-    }
-}
-
 static double maxAbsDiff(const Image<float> &a, const Image<float> &b) {
     double mx = 0.0;
     for (long i = 0; i < (long)a().nzyxdim; ++i) {
@@ -134,50 +77,60 @@ int main() {
     opts.cubic = true;
     std::ostringstream log;
 
-    Image<float> cpu1, gpu1, cpu2, gpu2, gpu2_nan;
+    MotioncorrRunner runner;
+    runner.n_threads = 1;
+    runner.local_interp_cubic = true;
+
+    Image<float> cpu1, gpu1, cpu2, gpu2, cpu2_nan, gpu2_nan;
+    cpu1().reshape(ny, nx); cpu1().initZeros();
+    cpu2().reshape(ny, nx); cpu2().initZeros();
+    cpu2_nan().reshape(ny, nx); cpu2_nan().initZeros();
     gpu1().reshape(ny, nx);
     gpu2().reshape(ny, nx);
     gpu2_nan().reshape(ny, nx);
 
-    cpuV1Cubic(frames, model, cpu1);
+    MotioncorrRunnerTestAccess::v1Poly(runner, cpu1, frames, model, log);
     require(cudaRealSpaceInterpolation(gpu1, nullptr, nullptr, frames, &model, 0, log, nullptr, &opts),
             "cudaRealSpaceInterpolation(cubic) succeeded");
     const double d1 = maxAbsDiff(cpu1, gpu1);
-    std::cout << "v1 cubic CPU vs CUDA max abs diff = " << d1 << std::endl;
-    if (d1 > 1e-6) {
-        for (int y = 0; y < ny; ++y)
-            for (int x = 0; x < nx; ++x)
-                if (std::fabs((double)DIRECT_A2D_ELEM(cpu1(), y, x) - (double)DIRECT_A2D_ELEM(gpu1(), y, x)) > 1e-5) {
-                    std::cout << "  first diff at (x=" << x << ",y=" << y << "): cpu="
-                              << DIRECT_A2D_ELEM(cpu1(), y, x) << " gpu=" << DIRECT_A2D_ELEM(gpu1(), y, x) << std::endl;
-                    goto done_p;
-                }
-    }
-    done_p:
-    require(d1 <= 1e-6, "v1 cubic CPU vs CUDA parity <= 1e-6");
+    std::cout << "v1 cubic production CPU vs CUDA max abs diff = " << d1 << std::endl;
+    require(d1 <= 1e-6, "v1 cubic production CPU vs CUDA parity <= 1e-6");
 
-    cpuV2Cubic(frames, model, cpu2);
+    MotioncorrRunnerTestAccess::v2Poly(runner, cpu2, frames, model, log);
     require(cudaRealSpaceInterpolationV2(gpu2, nullptr, nullptr, frames, &model, 0, log, nullptr, &opts),
             "cudaRealSpaceInterpolationV2(cubic) succeeded");
     const double d2 = maxAbsDiff(cpu2, gpu2);
-    std::cout << "v2 cubic CPU vs CUDA max abs diff = " << d2 << std::endl;
-    require(d2 <= 1e-6, "v2 cubic CPU vs CUDA parity <= 1e-6");
+    std::cout << "v2 cubic production CPU vs CUDA max abs diff = " << d2 << std::endl;
+    require(d2 <= 1e-6, "v2 cubic production CPU vs CUDA parity <= 1e-6");
 
-    // NaN/inf model guard under v2 cubic and v2 bilinear: output must be finite.
+    // NaN/inf model guard under BOTH production CPU and CUDA v2 cubic & bilinear.
     ThirdOrderPolynomialModel nan_model = makeModel();
     nan_model.coeffX(0) = std::numeric_limits<double>::quiet_NaN();
     nan_model.coeffY(0) = std::numeric_limits<double>::infinity();
+
+    MotioncorrRunnerTestAccess::v2Poly(runner, cpu2_nan, frames, nan_model, log);
+    for (long i = 0; i < (long)cpu2_nan().nzyxdim; ++i)
+        require(std::isfinite(cpu2_nan().data[i]), "CPU v2 cubic NaN/inf output is finite");
+
     require(cudaRealSpaceInterpolationV2(gpu2_nan, nullptr, nullptr, frames, &nan_model, 0, log, nullptr, &opts),
-            "v2 cubic NaN/inf model runs cleanly");
+            "CUDA v2 cubic NaN/inf model runs cleanly");
     for (long i = 0; i < (long)gpu2_nan().nzyxdim; ++i)
-        require(std::isfinite(gpu2_nan().data[i]), "v2 cubic NaN/inf output is finite");
+        require(std::isfinite(gpu2_nan().data[i]), "CUDA v2 cubic NaN/inf output is finite");
+    require(maxAbsDiff(cpu2_nan, gpu2_nan) <= 1e-6, "v2 cubic NaN/inf CPU vs CUDA match");
+
+    runner.local_interp_cubic = false;
+    cpu2_nan().initZeros();
+    MotioncorrRunnerTestAccess::v2Poly(runner, cpu2_nan, frames, nan_model, log);
+    for (long i = 0; i < (long)cpu2_nan().nzyxdim; ++i)
+        require(std::isfinite(cpu2_nan().data[i]), "CPU v2 bilinear NaN/inf output is finite");
 
     ReconstructionOptions bi_opts;
     bi_opts.cubic = false;
     require(cudaRealSpaceInterpolationV2(gpu2_nan, nullptr, nullptr, frames, &nan_model, 0, log, nullptr, &bi_opts),
-            "v2 bilinear NaN/inf model runs cleanly");
+            "CUDA v2 bilinear NaN/inf model runs cleanly");
     for (long i = 0; i < (long)gpu2_nan().nzyxdim; ++i)
-        require(std::isfinite(gpu2_nan().data[i]), "v2 bilinear NaN/inf output is finite");
+        require(std::isfinite(gpu2_nan().data[i]), "CUDA v2 bilinear NaN/inf output is finite");
+    require(maxAbsDiff(cpu2_nan, gpu2_nan) <= 1e-6, "v2 bilinear NaN/inf CPU vs CUDA match");
 
     std::cout << "cuda_cubic_warp: ALL PASSED" << std::endl;
     return 0;

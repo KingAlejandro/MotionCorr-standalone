@@ -1075,6 +1075,8 @@ int ngmc_extract_tile_spectra_cuda(
     return 0;
 }
 
+void ngmc_stage2_destroy(void* vctx);
+
 void* ngmc_stage2_create(
     const float* h_F_complex64, // (W, N, nky, nkx, 2)
     const float* h_kx_flat,     // (n_k,)
@@ -1084,6 +1086,7 @@ void* ngmc_stage2_create(
     int n_tiles, int n_frames, int nky, int nkx
 ) {
     Stage2GPUContext* ctx = new Stage2GPUContext();
+    memset(ctx, 0, sizeof(Stage2GPUContext));
     ctx->n_tiles = n_tiles;
     ctx->n_frames = n_frames;
     ctx->nky = nky;
@@ -1091,25 +1094,30 @@ void* ngmc_stage2_create(
     ctx->n_k = nky * nkx;
     int n_k = ctx->n_k;
 
+    auto fail = [&]() -> void* {
+        ngmc_stage2_destroy(ctx);
+        return nullptr;
+    };
+
     size_t F_bytes = (size_t)n_tiles * n_frames * n_k * sizeof(cufftComplex);
-    if (cudaMalloc(&ctx->d_F, F_bytes) != cudaSuccess) { delete ctx; return nullptr; }
-    cudaMemcpy(ctx->d_F, h_F_complex64, F_bytes, cudaMemcpyHostToDevice);
+    if (cudaMalloc(&ctx->d_F, F_bytes) != cudaSuccess) return fail();
+    if (cudaMemcpy(ctx->d_F, h_F_complex64, F_bytes, cudaMemcpyHostToDevice) != cudaSuccess) return fail();
 
-    cudaMalloc(&ctx->d_kx, (size_t)n_k * sizeof(float));
-    cudaMalloc(&ctx->d_ky, (size_t)n_k * sizeof(float));
-    cudaMalloc(&ctx->d_dose_amp, (size_t)n_frames * n_k * sizeof(float));
-    cudaMalloc(&ctx->d_W_eff, (size_t)n_k * sizeof(float));
-    cudaMalloc(&ctx->d_Z, (size_t)n_tiles * n_k * sizeof(float2));
-    cudaMalloc(&ctx->d_u_wt, (size_t)n_tiles * n_frames * 2 * sizeof(double));
-    cudaMalloc(&ctx->d_rho_wt, (size_t)n_tiles * n_frames * sizeof(double));
-    cudaMalloc(&ctx->d_obj_tile, (size_t)n_tiles * sizeof(double));
-    cudaMalloc(&ctx->d_grad_u, (size_t)n_tiles * n_frames * 2 * sizeof(double));
-    cudaMalloc(&ctx->d_scores_wt, (size_t)n_tiles * n_frames * sizeof(double));
+    if (cudaMalloc(&ctx->d_kx, (size_t)n_k * sizeof(float)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_ky, (size_t)n_k * sizeof(float)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_dose_amp, (size_t)n_frames * n_k * sizeof(float)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_W_eff, (size_t)n_k * sizeof(float)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_Z, (size_t)n_tiles * n_k * sizeof(float2)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_u_wt, (size_t)n_tiles * n_frames * 2 * sizeof(double)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_rho_wt, (size_t)n_tiles * n_frames * sizeof(double)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_obj_tile, (size_t)n_tiles * sizeof(double)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_grad_u, (size_t)n_tiles * n_frames * 2 * sizeof(double)) != cudaSuccess) return fail();
+    if (cudaMalloc(&ctx->d_scores_wt, (size_t)n_tiles * n_frames * sizeof(double)) != cudaSuccess) return fail();
 
-    cudaMemcpy(ctx->d_kx, h_kx_flat, (size_t)n_k * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(ctx->d_ky, h_ky_flat, (size_t)n_k * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(ctx->d_dose_amp, h_dose_amp, (size_t)n_frames * n_k * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(ctx->d_W_eff, h_W_eff, (size_t)n_k * sizeof(float), cudaMemcpyHostToDevice);
+    if (cudaMemcpy(ctx->d_kx, h_kx_flat, (size_t)n_k * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return fail();
+    if (cudaMemcpy(ctx->d_ky, h_ky_flat, (size_t)n_k * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return fail();
+    if (cudaMemcpy(ctx->d_dose_amp, h_dose_amp, (size_t)n_frames * n_k * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return fail();
+    if (cudaMemcpy(ctx->d_W_eff, h_W_eff, (size_t)n_k * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return fail();
     return (void*)ctx;
 }
 
@@ -1383,21 +1391,29 @@ void* ngmc_session_create(const float* h_frames, int n_frames, int H, int W) {
     return (void*)s;
 }
 
+static void free_session_stage12_buffers(MovieGPUSession* s) {
+    if (!s) return;
+    if (s->d_F_tiles) { cudaFree(s->d_F_tiles); s->d_F_tiles = nullptr; }
+    if (s->d_kx) { cudaFree(s->d_kx); s->d_kx = nullptr; }
+    if (s->d_ky) { cudaFree(s->d_ky); s->d_ky = nullptr; }
+    if (s->d_dose_amp) { cudaFree(s->d_dose_amp); s->d_dose_amp = nullptr; }
+    if (s->d_W_eff) { cudaFree(s->d_W_eff); s->d_W_eff = nullptr; }
+    if (s->d_Z) { cudaFree(s->d_Z); s->d_Z = nullptr; }
+    if (s->d_u_wt) { cudaFree(s->d_u_wt); s->d_u_wt = nullptr; }
+    if (s->d_rho_wt) { cudaFree(s->d_rho_wt); s->d_rho_wt = nullptr; }
+    if (s->d_obj_tile) { cudaFree(s->d_obj_tile); s->d_obj_tile = nullptr; }
+    if (s->d_grad_u) { cudaFree(s->d_grad_u); s->d_grad_u = nullptr; }
+    if (s->d_scores_wt) { cudaFree(s->d_scores_wt); s->d_scores_wt = nullptr; }
+    s->n_tiles = 0;
+    s->nky = 0;
+    s->nkx = 0;
+}
+
 void ngmc_session_destroy(void* vs) {
     MovieGPUSession* s = (MovieGPUSession*)vs;
     if (!s) return;
-    if (s->d_frames) cudaFree(s->d_frames);
-    if (s->d_F_tiles) cudaFree(s->d_F_tiles);
-    if (s->d_kx) cudaFree(s->d_kx);
-    if (s->d_ky) cudaFree(s->d_ky);
-    if (s->d_dose_amp) cudaFree(s->d_dose_amp);
-    if (s->d_W_eff) cudaFree(s->d_W_eff);
-    if (s->d_Z) cudaFree(s->d_Z);
-    if (s->d_u_wt) cudaFree(s->d_u_wt);
-    if (s->d_rho_wt) cudaFree(s->d_rho_wt);
-    if (s->d_obj_tile) cudaFree(s->d_obj_tile);
-    if (s->d_grad_u) cudaFree(s->d_grad_u);
-    if (s->d_scores_wt) cudaFree(s->d_scores_wt);
+    if (s->d_frames) { cudaFree(s->d_frames); s->d_frames = nullptr; }
+    free_session_stage12_buffers(s);
     delete s;
 }
 
@@ -1499,9 +1515,9 @@ int ngmc_session_stage1_tiles_and_power(
     if (!s) return -1;
     int n_frames = s->n_frames, H = s->H, W = s->W;
     int n_k = nky * nkx;
+    free_session_stage12_buffers(s);
     s->n_tiles = n_tiles; s->nky = nky; s->nkx = nkx;
 
-    if (s->d_F_tiles) cudaFree(s->d_F_tiles);
     CUDA_CHECK(cudaMalloc(&s->d_F_tiles, (size_t)n_tiles * n_frames * n_k * sizeof(cufftComplex)));
 
     float* d_bmap = nullptr;

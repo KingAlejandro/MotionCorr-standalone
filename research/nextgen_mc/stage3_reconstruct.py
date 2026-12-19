@@ -1,14 +1,15 @@
-"""Stage 3: Single-pass tiled Fourier-exact warp + blur-aware anisotropic BLUE/Wiener.
+"""Stage 3: Single-pass tiled Fourier-exact warp + blur-aware matched filter.
 
 Key properties:
 - Single resampling pass directly from raw gain-corrected frames (NO circular
   global wrap and NO bilinear/cubic interpolation MTF attenuation!).
 - Integer-pixel tile extraction + fractional Fourier phase ramp (|u_frac| <= 0.5 px)
-  inside padded 256x256 tiles (192x192 Hann partition-of-unity core + 32-px halo).
-- Anisotropic blur-aware BLUE/Wiener combination combining:
+  inside padded 256x256/384x384 tiles (Hann partition-of-unity core + 32-px halo).
+- Anisotropic matched-filter frame combination with dose, velocity-blur, and
+  motion-uncertainty Debye-Waller factors:
     H_t(k) = H_dose,t(k) * sinc(k . v_{w,t}) * exp(-2 pi^2 k^T Sigma_u(q_w, t) k)
   with white-noise-preserving normalization sqrt(N) * sum(H_t * F_t) / sqrt(sum(H_t^2)).
-- Outputs both aligned_dw (anisotropic blur-aware BLUE/Wiener) and aligned_noDW
+- Outputs both aligned_dw (matched-filter dose/blur-weighted sum) and aligned_noDW
   (single-pass Fourier-exact unweighted sum), plus an exact temporal coverage mask.
 """
 
@@ -27,7 +28,7 @@ from .stage1_weights import equivalent_300kv_doses, grant_grigorieff_amp
 class Stage3Result:
     """Output micrographs and temporal coverage mask from Stage 3."""
 
-    micrograph_dw: np.ndarray  # (H, W) float32 blur-aware anisotropic BLUE/Wiener sum
+    micrograph_dw: np.ndarray  # (H, W) float32 matched-filter dose/blur-weighted sum
     micrograph_nodw: np.ndarray  # (H, W) float32 single-pass Fourier-exact unweighted sum
     coverage_mask: np.ndarray  # (H, W) float32 fraction of frames with full detector support [0, 1]
     tile_fft_size: int

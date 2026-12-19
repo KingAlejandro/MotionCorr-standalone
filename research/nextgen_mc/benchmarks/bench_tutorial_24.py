@@ -286,6 +286,7 @@ def run_v1_single(
     n_frames: int,
     do_dw: bool = True,
     skip_defect: bool = False,
+    pre_exposure: float = 0.0,
 ) -> Tuple[Path, Optional[Path], float]:
     """Run v0.1.0-rc2 CUDA on one movie via a temporary 1-row STAR file."""
     if out_dir.exists():
@@ -322,6 +323,8 @@ def run_v1_single(
         cmd += ["--gainref", str(gain_path.resolve())]
     if do_dw:
         cmd += ["--dose_weighting", "--dose_per_frame", str(dose_per_frame), "--save_noDW"]
+        if pre_exposure > 0.0:
+            cmd += ["--preexposure", f"{pre_exposure:.6f}"]
     if skip_defect:
         cmd.append("--skip_defect")
 
@@ -356,6 +359,7 @@ def main() -> None:
     ap.add_argument("--scratch", type=Path, required=True)
     ap.add_argument("--out-json", type=Path, required=True)
     ap.add_argument("--n-thinned", type=int, default=24, help="Number of movies for 2-way & 3-way thinned SSNR")
+    ap.add_argument("--thinned-only", action="store_true", help="Run only the matched-gauge/matched-preexposure thinned SSNR subset")
     args = ap.parse_args()
 
     optics, movie_paths = parse_movies_star(TUTORIAL_DIR / "movies.star")
@@ -384,6 +388,122 @@ def main() -> None:
         output_gauge="centroid",
         use_cuda=(cuda_backend is not None),
     )
+    # Matched frame0 gauge for thinned-subset cross-frame SSNR (identical to v1's frame0 gauge)
+    ng_thin_cfg = MotionCorrConfig(
+        spatial_kind="bspline",
+        temporal_kind="relaxation",
+        bspline_grid=5,
+        do_dose_weighting=True,
+        use_velocity_blur=True,
+        use_uncertainty_envelope=True,
+        use_dose_envelope_in_align=True,
+        remove_fixed_pattern=True,
+        output_gauge="frame0",
+        use_cuda=(cuda_backend is not None),
+    )
+
+    if args.thinned_only:
+        thin_results = []
+        for idx, mpath in enumerate(movie_paths[: args.n_thinned]):
+            stem = mpath.stem
+            print(f"\n[Thinned {idx + 1:02d}/{args.n_thinned}] {mpath.name}", flush=True)
+            movie = load_movie(
+                mpath, gain_path=gain_path, pixel_size=apix, voltage=voltage,
+                dose_per_frame=dose_per_frame, skip_defect=False,
+            )
+            tmp_thin = work / "thinned_fair_tmp" / stem
+            tmp_thin.mkdir(parents=True, exist_ok=True)
+
+            v1_halves_dw, ng_halves_dw = [], []
+            v1_halves_nodw, ng_halves_nodw = [], []
+            for h_idx in (0, 1):
+                sub_frames = np.ascontiguousarray(movie.frames[h_idx::2], dtype=np.float32)
+                sub_mrc = tmp_thin / f"half_{h_idx}.mrcs"
+                write_mrc_stack_f32(sub_mrc, sub_frames, apix)
+                pre_exp = h_idx * dose_per_frame
+
+                v1_h_nodw, v1_h_dw, _ = run_v1_single(
+                    args.v1_binary, sub_mrc, None, tmp_thin / f"v1_h{h_idx}",
+                    apix=apix, voltage=voltage, dose_per_frame=dose_per_frame * 2.0,
+                    n_frames=sub_frames.shape[0], do_dw=True, skip_defect=True,
+                    pre_exposure=pre_exp,
+                )
+                v1_halves_nodw.append(read_mrc(v1_h_nodw)[0][0])
+                v1_halves_dw.append(read_mrc(v1_h_dw)[0][0])
+
+                sub_movie = MovieData(
+                    frames=sub_frames, pixel_size=apix, voltage=voltage,
+                    dose_per_frame=dose_per_frame * 2.0, pre_exposure=pre_exp,
+                )
+                ng_h = run_motion_correction(sub_movie, ng_thin_cfg, cuda_backend=cuda_backend)
+                ng_halves_nodw.append(ng_h.stage3.micrograph_nodw)
+                ng_halves_dw.append(ng_h.stage3.micrograph_dw)
+
+            thin_2way = {
+                "v1_nodw": pair_frc_ssnr(v1_halves_nodw[0], v1_halves_nodw[1], apix=apix),
+                "ng_nodw": pair_frc_ssnr(ng_halves_nodw[0], ng_halves_nodw[1], apix=apix),
+                "v1_dw": pair_frc_ssnr(v1_halves_dw[0], v1_halves_dw[1], apix=apix),
+                "ng_dw": pair_frc_ssnr(ng_halves_dw[0], ng_halves_dw[1], apix=apix),
+            }
+
+            v1_thirds_dw, ng_thirds_dw = [], []
+            for k_idx in (0, 1, 2):
+                sub_frames = np.ascontiguousarray(movie.frames[k_idx::3], dtype=np.float32)
+                sub_mrc = tmp_thin / f"third_{k_idx}.mrcs"
+                write_mrc_stack_f32(sub_mrc, sub_frames, apix)
+                pre_exp = k_idx * dose_per_frame
+
+                _, v1_t_dw, _ = run_v1_single(
+                    args.v1_binary, sub_mrc, None, tmp_thin / f"v1_t{k_idx}",
+                    apix=apix, voltage=voltage, dose_per_frame=dose_per_frame * 3.0,
+                    n_frames=sub_frames.shape[0], do_dw=True, skip_defect=True,
+                    pre_exposure=pre_exp,
+                )
+                v1_thirds_dw.append(read_mrc(v1_t_dw)[0][0])
+
+                sub_movie = MovieData(
+                    frames=sub_frames, pixel_size=apix, voltage=voltage,
+                    dose_per_frame=dose_per_frame * 3.0, pre_exposure=pre_exp,
+                )
+                ng_t = run_motion_correction(sub_movie, ng_thin_cfg, cuda_backend=cuda_backend)
+                ng_thirds_dw.append(ng_t.stage3.micrograph_dw)
+
+            def _avg_3way_fair(imgs: List[np.ndarray]) -> Dict[str, float]:
+                pairs_m = [
+                    pair_frc_ssnr(imgs[0], imgs[1], apix=apix),
+                    pair_frc_ssnr(imgs[0], imgs[2], apix=apix),
+                    pair_frc_ssnr(imgs[1], imgs[2], apix=apix),
+                ]
+                return {k: float(np.mean([p[k] for p in pairs_m])) for k in pairs_m[0]}
+
+            thin_3way = {
+                "v1_dw": _avg_3way_fair(v1_thirds_dw),
+                "ng_dw": _avg_3way_fair(ng_thirds_dw),
+            }
+            shutil.rmtree(tmp_thin, ignore_errors=True)
+            thin_results.append({
+                "movie": mpath.name,
+                "gauge": "frame0_matched",
+                "preexposure_matched": True,
+                "thinned_2way": thin_2way,
+                "thinned_3way": thin_3way,
+            })
+            print(
+                f"  2-way DW SSNR(8-5A / 5-3.5A): v1={thin_2way['v1_dw']['ssnr_8_5A']:.4f}/{thin_2way['v1_dw']['ssnr_5_3.5A']:.4f} "
+                f"vs NG={thin_2way['ng_dw']['ssnr_8_5A']:.4f}/{thin_2way['ng_dw']['ssnr_5_3.5A']:.4f} | "
+                f"3-way DW SSNR(8-5A / 5-3.5A): v1={thin_3way['v1_dw']['ssnr_8_5A']:.4f}/{thin_3way['v1_dw']['ssnr_5_3.5A']:.4f} "
+                f"vs NG={thin_3way['ng_dw']['ssnr_8_5A']:.4f}/{thin_3way['ng_dw']['ssnr_5_3.5A']:.4f}",
+                flush=True,
+            )
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps({
+            "n_movies": len(thin_results),
+            "gauge": "frame0_matched",
+            "preexposure_matched": True,
+            "movies": thin_results,
+        }, indent=2) + "\n")
+        print(f"\nWrote fair matched-gauge thinned SSNR results to {args.out_json}", flush=True)
+        return
 
     per_movie_results = []
     for idx, mpath in enumerate(movie_paths):
@@ -444,21 +564,22 @@ def main() -> None:
                 sub_mrc = tmp_thin / f"half_{h_idx}.mrcs"
                 write_mrc_stack_f32(sub_mrc, sub_frames, apix)
 
-                # v1 on half-movie (no gainref since already gain-corrected & defect-cleaned)
+                # v1 on half-movie (no gainref since already gain-corrected & defect-cleaned; matched preexposure)
                 v1_h_nodw, v1_h_dw, _ = run_v1_single(
                     args.v1_binary, sub_mrc, None, tmp_thin / f"v1_h{h_idx}",
                     apix=apix, voltage=voltage, dose_per_frame=dose_per_frame * 2.0,
                     n_frames=sub_frames.shape[0], do_dw=True, skip_defect=True,
+                    pre_exposure=h_idx * dose_per_frame,
                 )
                 v1_halves_nodw.append(read_mrc(v1_h_nodw)[0][0])
                 v1_halves_dw.append(read_mrc(v1_h_dw)[0][0])
 
-                # nextgen on half-movie
+                # nextgen on half-movie (matched frame0 gauge & preexposure)
                 sub_movie = MovieData(
                     frames=sub_frames, pixel_size=apix, voltage=voltage,
                     dose_per_frame=dose_per_frame * 2.0, pre_exposure=h_idx * dose_per_frame,
                 )
-                ng_h = run_motion_correction(sub_movie, ng_cfg, cuda_backend=cuda_backend)
+                ng_h = run_motion_correction(sub_movie, ng_thin_cfg, cuda_backend=cuda_backend)
                 ng_halves_nodw.append(ng_h.stage3.micrograph_nodw)
                 ng_halves_dw.append(ng_h.stage3.micrograph_dw)
 
@@ -480,6 +601,7 @@ def main() -> None:
                     args.v1_binary, sub_mrc, None, tmp_thin / f"v1_t{k_idx}",
                     apix=apix, voltage=voltage, dose_per_frame=dose_per_frame * 3.0,
                     n_frames=sub_frames.shape[0], do_dw=True, skip_defect=True,
+                    pre_exposure=k_idx * dose_per_frame,
                 )
                 v1_thirds_dw.append(read_mrc(v1_t_dw)[0][0])
 
@@ -487,7 +609,7 @@ def main() -> None:
                     frames=sub_frames, pixel_size=apix, voltage=voltage,
                     dose_per_frame=dose_per_frame * 3.0, pre_exposure=k_idx * dose_per_frame,
                 )
-                ng_t = run_motion_correction(sub_movie, ng_cfg, cuda_backend=cuda_backend)
+                ng_t = run_motion_correction(sub_movie, ng_thin_cfg, cuda_backend=cuda_backend)
                 ng_thirds_dw.append(ng_t.stage3.micrograph_dw)
 
             def _avg_3way(imgs: List[np.ndarray]) -> Dict[str, float]:

@@ -5,31 +5,30 @@
 A clean-sheet motion-correction prototype (`research/nextgen_mc/`) replaces the two-stage patch-CCF-then-OLS architecture and two-pass circular+cubic resampling of `MotionCorr v0.1.0-rc2` (`031ccc93`) with four coupled stages:
 
 1. **Stage 0 (Global capture):** 4× box-downsampled pyramid + banded/anchor bandpass pairwise phase correlation + IRLS Huber trajectory solve + direct Fourier leave-one-out refinement (no `search_range=50` limit; verified on 78 px drift).
-2. **Stage 1 (Data-derived Fisher weights & fixed-pattern separation):** Unbiased cross-frame power spectrum $\hat{S}_{\text{cross}}(\mathbf{k})$ ($f \neq g$ identity, immune to independent shot noise and same-frame K2 MTF noise correlation), empirical 2D SSNR & marginal Gaussian log-likelihood Fisher weights $W_{\text{eff}}(\mathbf{k})$ (calibrated by the analytic Welch 2D window-correlation bandwidth factor $\beta_{\text{win}} = L_y L_x \sum w^4 / (\sum w^2)^2$), high-pass cutoff ($k \lesssim 1/500\text{ Å}$), and regularized Wiener-shrunk static fixed-pattern separation $\hat{b}(\mathbf{x})$ that vanishes identically at zero motion.
+2. **Stage 1 (Data-derived Fisher weights & fixed-pattern separation):** Unbiased cross-frame power spectrum $\hat{S}_{\text{cross}}(\mathbf{k})$ ($f \neq g$ identity, immune to independent shot noise and same-frame K2 MTF noise correlation), empirical 2D SSNR & marginal Gaussian log-likelihood Fisher weights $W_{\text{eff}}(\mathbf{k})$ (scaled by the analytic Welch 2D window-correlation bandwidth factor $\beta_{\text{win}} = L_y L_x \sum w^4 / (\sum w^2)^2$), high-pass cutoff ($k \lesssim 1/500\text{ Å}$), and regularized Wiener-shrunk static fixed-pattern separation $\hat{b}(\mathbf{x})$ that vanishes identically at zero motion.
 3. **Stage 2 (Direct coupled Fourier-domain likelihood solver):** Joint optimization of a continuous low-rank relaxation-mode spatio-temporal displacement field ($\mathbf{u}_g(t)$ in dose-weighted centroid gauge + $5\times 5$ cubic B-spline spatial modes $\times$ log-spaced exponential relaxation modes $\tau \in \{0.5, 2, 8, 25\}\text{ e}^-/\text{Å}^2$ plus linear drift) directly on the exact leave-one-out Fourier log-likelihood using analytic $O(N\cdot K)$ gradients, exact coupled Fisher-Information Hessian (Fisher scoring / Levenberg–Marquardt), Huber tile-frame IRLS, MacKay Empirical Bayes local precision adaptation, and Laplace uncertainty covariance $\Sigma_\theta = (H_{\text{FI}} + \Lambda)^{-1}$ yielding a per-position Debye–Waller map $B_{\text{mot}}(\mathbf{r})$.
-4. **Stage 3 (Single-pass tiled Fourier-exact warp):** Integer-pixel tile extraction (zero circular border wrap) + Hermitian-symmetric fractional Fourier phase ramp inside padded $384\times 384$ tiles ($320\times 320$ Hann partition-of-unity core, 32-px halo, single `C2R` IFFT per tile) + blur-aware anisotropic BLUE/Wiener combination ($H_{\text{dose}} \cdot \text{sinc}(\mathbf{k}\cdot\mathbf{v}) \cdot \exp(-2\pi^2 \mathbf{k}^T\Sigma_u\mathbf{k})$) + exact temporal coverage mask.
+4. **Stage 3 (Single-pass tiled Fourier-exact warp):** Integer-pixel tile extraction (zero circular border wrap) + Hermitian-symmetric fractional Fourier phase ramp inside padded $384\times 384$ tiles ($320\times 320$ Hann partition-of-unity core, 32-px halo, single `C2R` IFFT per tile) + matched-filter frame combination with Grant–Grigorieff dose, directional $\text{sinc}(\mathbf{k}\cdot\mathbf{v})$ velocity-blur, and motion-uncertainty Debye–Waller $\exp(-2\pi^2 \mathbf{k}^T\Sigma_u\mathbf{k})$ factors + exact temporal coverage mask.
 
 **Headline results against `v0.1.0-rc2` CUDA (`031ccc93`) on NVIDIA A100 80GB (`4GPUs`):**
 
 - **Synthetic truth (26/26 wins):** `nextgen_mc` beats `v0.1.0-rc2` on all 26 synthetic fixtures (`km_local_noisy`: `-47.8%` RMS error; `km_local_realscale`: `-25.9%`; 4K×40 realistic `dose05`–`dose4`: `-36%` to `-52%`; `outmodel` sinusoidal warp: `-73.9%`, high-k signal transfer `0.8018 → 1.0003`; exponential early-jump + radial $r^3$ ice doming: `-58.9%` overall / `-70.7%` at `dose=1`, high-k transfer `0.8440 → 0.9855`; `zero_control`: `-65.6%` less hallucinated motion).
-- **Laplace uncertainty calibration (9 diverse 4K×40 movies):** With the analytic Welch 2D window-bandwidth factor $\beta_{\text{win}}$, mean empirical 2D Mahalanobis coverage is **`64.8%`** (nominal `68.3%`) and **`92.1%`** (nominal `95.0%`), with mean predicted/empirical RMS ratio **`0.977`**.
+- **Laplace uncertainty calibration (9 diverse 4K×40 movies):** After deriving the analytic Welch 2D window-bandwidth factor $\beta_{\text{win}}$ to correct initial undercoverage observed on the development suite, mean empirical 2D Mahalanobis coverage is **`64.8%`** (nominal `68.3%`) and **`92.1%`** (nominal `95.0%`), with mean predicted/empirical RMS ratio **`0.977`**.
 - **Real 24 RELION 3.0 tutorial movies (`3710×3838×24`, 200 kV K2):**
   - **CTFFIND4:** `nextgen_mc` improves mean DW fit resolution `3.482 → 3.422 Å` (15 wins, 4 ties, 5 losses) and noDW `3.477 → 3.435 Å` (14 wins, 4 ties, 6 losses).
   - **Radial Thon-ring oscillation power (6–3 Å):** `+4.27%` DW (21/24 wins), `+1.36%` noDW (17/24 wins).
-  - **Reference-free cross-frame thinned SSNR ($f \neq g$, 8 movies):** **8/8 wins** across all bands (`2-way DW 5–3.5 Å: +18.0%`; `3-way DW 5–3.5 Å: +16.8%`; `2-way noDW 5–3.5 Å: +10.7%`).
+  - **Reference-free cross-frame thinned SSNR ($f \neq g$, 8 movies, matched `frame0` gauge & matched `--preexposure`):** **8/8 wins** across all bands (`2-way DW 5–3.5 Å: +16.2%`; `3-way DW 5–3.5 Å: +14.1%`; `2-way noDW 5–3.5 Å: +9.8%`).
   - **Gold-standard RELION 5.0 3D reconstruction (all 24 movies, 4,452 particles, D2 symmetry, `Refine3D/job029` fixed Euler angles + CTF):**
     - On **unregistered** fixed `job029` particle origins (which were refined against `v1`), `nextgen_mc` is penalized by the smooth local micrograph coordinate offset between methods (`0.55 px` RMS in `frame0` gauge → `3.155 Å`, `FSC(4–2.8 Å) = 0.3195`; larger in `centroid` gauge → `3.252 Å`).
-    - Transferring only each particle's subpixel `(rlnOriginXAngst, rlnOriginYAngst)` by the smooth 6-parameter quadratic micrograph-to-micrograph frame offset (**zero pixel edits**; opposite-sign negative control degrades to `3.285 Å` / `FSC 0.2071`), `nextgen_mc` outperforms `v0.1.0-rc2` on every high-resolution shell with **24-fold leave-one-movie-out (LOMO) jackknife significance**:
-      - Gold-standard resolution (FSC=0.143): **`2.951 Å`** vs `2.978 Å` (`-0.028 ± 0.088 Å`, `z = -0.31`)
-      - Guinier B-factor: **`-52.67 Å²`** vs `-56.23 Å²` (`+3.56 ± 25.22 Å²`, `z = +0.14`)
+    - Transferring only each particle's subpixel `(rlnOriginXAngst, rlnOriginYAngst)` by the smooth 6-parameter quadratic micrograph-to-micrograph frame offset (**zero pixel edits**; opposite-sign negative control degrades to `3.285 Å` / `FSC 0.2071`), `nextgen_mc` (`nextgen_f0_pure`) delivers a statistically significant high-resolution 3D FSC gain under 24-fold leave-one-movie-out (LOMO) jackknife, while thresholded 0.143 resolution and Guinier B-factor are statistically indistinguishable:
       - Masked `FSC(5–3 Å)`: **`0.5927`** vs `0.5799` (**`+0.0127 ± 0.0034`, `z = +3.79`**)
       - Masked `FSC(4–2.8 Å)`: **`0.3700`** vs `0.3558` (**`+0.0142 ± 0.0044`, `z = +3.20`**)
-      - Masked `FSC(3.5–2.5 Å)`: **`0.1514`** vs `0.1403` (**`+0.0111 ± 0.0046`, `z = +2.42`**)
+      - Masked `FSC(3.5–2.5 Å)`: **`0.1514`** vs `0.1403` (**`+0.0111 ± 0.0046`, `z = +2.42`**) *(note: these three overlapping masked bands share Fourier shells and represent correlated views of one high-resolution FSC gain)*
       - Unmasked `FSC(4–2.8 Å)`: **`0.0580`** vs `0.0541` (**`+0.0039 ± 0.0012`, `z = +3.35`**)
+      - Gold-standard resolution (FSC=0.143) & Guinier B-factor: `2.951 Å` vs `2.978 Å` (`-0.028 ± 0.088 Å`, `z = -0.31`) and `-52.67 Å²` vs `-56.23 Å²` (`+3.56 ± 25.22 Å²`, `z = +0.14`) — **statistically indistinguishable**.
       - `held22` (22 movies, 4,117 particles): `FSC(4–2.8 Å)` **`0.3589`** vs `0.3462` (`+0.0127`).
+      - Attribution between Stage 2's continuous displacement field vs Stage 3's single-pass Fourier-exact warp has not yet been ablated on the 3D real-data benchmark.
 - **A100 GPU-resident throughput (`MovieGPUSession`, CUDA 12.8):**
-  - Tutorial movie (`3710×3838×24`): **`2.658 s`** mean compute (`2.619 s` min; `0.37 s` H2D upload + `1.02 s` Stage 0 + `0.18 s` Stage 1 + `0.43 s` Stage 2 + `0.65 s` Stage 3), vs `~1.25 s` wall time for `v0.1.0-rc2` CUDA.
-  - Full 4K×40 movie (`4096×4096×40`): **`4.803 s`** mean compute (`4.756 s` min; `0.67 s` upload + `1.90 s` Stage 0 + `0.21 s` Stage 1 + `1.24 s` Stage 2 + `0.78 s` Stage 3), vs `~1.35 s` wall time for `v0.1.0-rc2` CUDA (down from `70.1 s` before GPU residency — a `14.6×` speedup).
+  - `v0.1.0-rc2` CUDA remains **`~2.1×` faster** on tutorial movies (`~1.25 s` wall time including I/O vs **`2.658 s`** mean / `2.619 s` min compute-only for `nextgen_mc` on `3710×3838×24`) and **`~3.6×` faster** on 4K×40 (`~1.35 s` wall time vs **`4.803 s`** mean / `4.756 s` min compute-only for `nextgen_mc`, down `14.6×` from `70.1 s` prior to GPU residency).
 
 ---
 
@@ -40,16 +39,18 @@ A clean-sheet motion-correction prototype (`research/nextgen_mc/`) replaces the 
 - **Host & hardware:** `4GPUs` (`NVIDIA A100 80GB PCIe`, CUDA 12.8 / `nvcc 12.8.61`, GCC 13.3.0).
   - Baseline binary: `/mnt/clathrin/alex-research-20261218/trackD/build-v1-cuda/motioncorr` (`-DCUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80`).
   - Synthetic 26-movie & tutorial 24-movie runs: `CUDA_VISIBLE_DEVICES=3`, `taskset -c 72-95`, `/tmp/motioncorr-gpu3-correctness.lock`.
-  - Final A100 GPU-resident 5-rep timing & origin-registered RELION 5.0 3D LOMO jackknife: `CUDA_VISIBLE_DEVICES=2`, `taskset -c 48-71`, `/tmp/motioncorr-gpu2-correctness.lock`.
+  - Final A100 GPU-resident 5-rep timing, origin-registered RELION 5.0 3D LOMO jackknife, matched-gauge/preexposure 8-movie thinned SSNR, and unit-test verification: `CUDA_VISIBLE_DEVICES=2`, `taskset -c 48-71`, `/tmp/motioncorr-gpu2-correctness.lock`.
   - Python: `/home/alex/miniforge3/envs/cil/bin/python3` (`numpy 1.26.4`, `scipy 1.13.1`, `tifffile 2026.3.3`).
   - Downstream evaluation binaries: `/home/alex/relion-container-tests/bin/relion-container-bin-r2/{ctffind,relion_preprocess,relion_reconstruct,relion_postprocess}` (RELION 5.1.0 / CTFFIND 4.1.14).
-- **Machine-readable evidence:** [`results.json`](results.json) (all 26 synthetic cases, 9 Welch-calibrated cases, 24 tutorial movies, 8 thinned SSNR movies, 5-rep A100 GPU timings, and all RELION 5.0 3D PostProcess + LOMO runs).
+- **Benchmark scripts & machine-readable evidence:**
+  - Scripts: `research/nextgen_mc/benchmarks/bench_known_motion.py`, `bench_tutorial_24.py`, `finish_tutorial_and_relion3d.py`, and `run_final_speed_and_3d_lomo.py` (exact script for A100 5-rep timings, `f0_pure`/`f0_full`, unregistered `frame0`, 6-parameter quadratic origin registration, opposite-sign negative control, and 24-fold LOMO jackknife).
+  - Data: [`results.json`](results.json) (all 26 synthetic cases, 9 Welch-calibrated cases, 24 tutorial movies, matched-gauge/preexposure 8 thinned SSNR movies, 5-rep A100 GPU timings, and all RELION 5.0 3D PostProcess + full 24-fold LOMO arrays for both `v1` and `nextgen_mc`, allowing independent recomputation of every jackknife SE and $z$-score).
 
 ---
 
 ## 1. Unit Verification (`test_nextgen_mc.py`)
 
-All 7 unit tests pass on A100 (`4.16 s`, exit 0):
+All 7 unit tests pass on A100 (`4.15 s`, exit 0):
 
 | Test | What it verifies | Result |
 |---|---|---|
@@ -59,7 +60,7 @@ All 7 unit tests pass on A100 (`4.16 s`, exit 0):
 | `test_zero_motion_negative_control` | Noisy 512×512×12 zero-motion movie: MacKay EB suppresses local hallucination; fixed-pattern vanishes | PASS (`total < 0.04 px`, `local < 0.02 px`, `fp < 1e-3`) |
 | `test_fixed_pattern_removal` | Synthetic moving movie + static detector stripes: `estimate_fixed_pattern` recovers stripes | PASS (`corr > 0.90`) |
 | `test_stage3_single_pass_nyquist_mtf` | High-frequency sinusoid (`k=0.35 cyc/px`) shifted by `(+0.37, -0.41)` px via Stage 3 tiled warp | PASS (`transfer > 0.995`) |
-| `test_cuda_parity_if_available` | End-to-end CPU `fp64` oracle vs CUDA `MovieGPUSession` parity (Stages 0–3, field & micrographs) | PASS (`field < 1e-3 px`, `DW relRMSE < 2e-3`) |
+| `test_cuda_parity_if_available` | End-to-end CPU `fp64` oracle vs CUDA `MovieGPUSession` parity (Stages 0–3, field, micrographs, and repeated Stage 1 session reuse) | PASS (`field < 1e-3 px`, `DW relRMSE < 2e-3`, session reuse `< 1e-6`) |
 
 ---
 
@@ -113,7 +114,7 @@ Evaluated on the fixed 129×129 interior lattice (`tools/check_realistic_motion.
 
 ### 2.4 Laplace Uncertainty & $B_{\text{mot}}(\mathbf{r})$ Calibration
 
-Initially (dividing tile Fisher information only by pixel overlap multiplicity $\eta_{\text{ov}}$), empirical 2D Mahalanobis coverage across 17 in-model/zero movies was tight (`cov68 = 0.523`, `cov95 = 0.848`, `pred/emp = 0.827`, variance ratio `1 / 0.827^2 = 1.462`). Incorporating the exact analytic 2D Welch/Bartlett window-correlation bandwidth factor $\beta_{\text{win}} = L_y L_x \sum w^4 / (\sum w^2)^2 = 1.496$ for Tukey($\alpha=0.35$) tiles brought calibration directly on target with zero empirical tuning (9 diverse 4K×40 movies):
+Initially (dividing tile Fisher information only by pixel overlap multiplicity $\eta_{\text{ov}}$), empirical 2D Mahalanobis coverage across 17 in-model/zero development movies was tight (`cov68 = 0.523`, `cov95 = 0.848`, `pred/emp = 0.827`, variance ratio `1 / 0.827^2 = 1.462`). Diagnosing this undercoverage on the development set led us to incorporate the closed-form 2D Welch/Bartlett window-correlation bandwidth factor $\beta_{\text{win}} = L_y L_x \sum w^4 / (\sum w^2)^2 = 1.496$ for Tukey($\alpha=0.35$) tiles, which has no free fitted constants and brought calibration directly on target across 9 diverse 4K×40 movies (all from the same synthetic development suite):
 
 | Movie | 68.3% ellipse coverage | 95.0% ellipse coverage | $\sigma_{\text{pred}} / \sigma_{\text{emp}}$ |
 |---|---:|---:|---:|
@@ -136,6 +137,8 @@ Dataset: `/home/alex/MotionCorr-standalone/relion30_tutorial/Movies/*.tiff` + `g
 
 ### 3.1 2D Micrograph Metrics (CTFFIND4, Thon Rings, Reference-Free Cross-Frame Thinned SSNR)
 
+For the 8-movie thinned cross-frame ($f \neq g$) SSNR benchmark, both `v0.1.0-rc2` and `nextgen_mc` are evaluated in matched **`frame0` gauge** with matched **`--preexposure h_idx * dose`** on every half/third sub-movie (removing gauge and pre-exposure asymmetry).
+
 | Metric | `v0.1.0-rc2` CUDA | `nextgen_mc` CUDA | Delta / Win rate |
 |---|---:|---:|---|
 | CTFFIND4 `noDW` fit res (mean / median, 24 movies) | 3.477 / 3.414 Å | **3.435 / 3.365 Å** | `-0.042 Å` (14 W / 4 T / 6 L) |
@@ -143,11 +146,12 @@ Dataset: `/home/alex/MotionCorr-standalone/relion30_tutorial/Movies/*.tiff` + `g
 | CTFFIND4 `DW` fit res (mean / median, 24 movies) | 3.482 / 3.405 Å | **3.422 / 3.303 Å** | `-0.060 Å` (15 W / 4 T / 5 L) |
 | Radial Thon-ring osc RMS `6–3 Å` (`noDW`, 24 movies) | 0.01687 | **0.01710** | `+1.36%` (17/24 wins) |
 | Radial Thon-ring osc RMS `6–3 Å` (`DW`, 24 movies) | 0.01529 | **0.01595** | **`+4.27%` (21/24 wins)** |
-| 2-way cross-frame ($f \neq g$) `DW` SSNR `8–5 Å` (8 movies) | 0.0344 | **0.0367** | **`+6.6%` (8/8 wins)** |
-| 2-way cross-frame ($f \neq g$) `DW` SSNR `5–3.5 Å` (8 movies) | 0.0347 | **0.0409** | **`+18.0%` (8/8 wins)** |
-| 2-way cross-frame ($f \neq g$) `noDW` SSNR `5–3.5 Å` (8 movies) | 0.0391 | **0.0432** | **`+10.7%` (8/8 wins)** |
-| 3-way cross-frame ($f \neq g$) `DW` SSNR `8–5 Å` (8 movies) | 0.0225 | **0.0244** | **`+8.4%` (8/8 wins)** |
-| 3-way cross-frame ($f \neq g$) `DW` SSNR `5–3.5 Å` (8 movies) | 0.0225 | **0.0263** | **`+16.8%` (8/8 wins)** |
+| 2-way cross-frame ($f \neq g$) `DW` SSNR `8–5 Å` (8 movies, matched `frame0`) | 0.0344 | **0.0365** | **`+5.97%` (8/8 wins)** |
+| 2-way cross-frame ($f \neq g$) `DW` SSNR `5–3.5 Å` (8 movies, matched `frame0`) | 0.0347 | **0.0403** | **`+16.19%` (8/8 wins)** |
+| 2-way cross-frame ($f \neq g$) `noDW` SSNR `8–5 Å` (8 movies, matched `frame0`) | 0.0401 | **0.0414** | **`+3.30%` (8/8 wins)** |
+| 2-way cross-frame ($f \neq g$) `noDW` SSNR `5–3.5 Å` (8 movies, matched `frame0`) | 0.0391 | **0.0429** | **`+9.81%` (8/8 wins)** |
+| 3-way cross-frame ($f \neq g$) `DW` SSNR `8–5 Å` (8 movies, matched `frame0`) | 0.0225 | **0.0242** | **`+7.32%` (8/8 wins)** |
+| 3-way cross-frame ($f \neq g$) `DW` SSNR `5–3.5 Å` (8 movies, matched `frame0`) | 0.0225 | **0.0257** | **`+14.13%` (8/8 wins)** |
 
 ### 3.2 Gold-Standard RELION 5.0 3D Reconstruction & 24-Fold LOMO Jackknife
 
@@ -160,39 +164,42 @@ Particles: all 4,452 refined $\beta$-galactosidase particles across all 24 micro
 | `nextgen_f0_full` | `frame0` / rigid only (unregistered local) | 3.155 | -51.83 | 0.5477 | 0.3178 | 0.1147 | 0.0433 | 0.3099 |
 | `nextgen_f0_pure` | `frame0` / rigid only (unregistered local) | 3.155 | -53.12 | 0.5491 | 0.3195 | 0.1160 | 0.0436 | 0.3114 |
 | `nextgen_f0_pure` (wrong sign control) | `frame0` / `+1` opposite-sign origin shift | 3.285 | -49.95 | 0.4335 | 0.2071 | 0.0570 | — | — |
-| **`nextgen_f0_full` (orig-reg)** | `frame0` / 6-param smooth origin transfer | **2.951** | **-52.65** | **0.5906** | **0.3675** | **0.1496** | — | **0.3566** |
-| **`nextgen_f0_pure` (orig-reg)** | `frame0` / 6-param smooth origin transfer | **2.951** | **-52.67** | **0.5927** | **0.3700** | **0.1514** | **0.0580** | **0.3589** |
+| **`nextgen_f0_full` (orig-reg)** | `frame0` / 6-param smooth origin transfer | 2.951 | -52.65 | **0.5906** | **0.3675** | **0.1496** | — | **0.3566** |
+| **`nextgen_f0_pure` (orig-reg)** | `frame0` / 6-param smooth origin transfer | 2.951 | -52.67 | **0.5927** | **0.3700** | **0.1514** | **0.0580** | **0.3589** |
 
 **24-fold Leave-One-Movie-Out (LOMO) Jackknife (`nextgen_f0_pure` origin-registered minus `v1`):**
 
-| Metric | `v1` (`all24`) | `nextgen_mc` (`all24`) | Paired diff ± LOMO SE | LOMO $z$-score |
-|---|---:|---:|---:|---:|
-| Final Resolution (Å, lower better) | 2.9783 | **2.9507** | `-0.0276 ± 0.0882` | `-0.31` |
-| Guinier B-factor (Å², higher/less neg better) | -56.2266 | **-52.6713** | `+3.5554 ± 25.2229` | `+0.14` |
-| Masked `FSC(5–3 Å)` | 0.5799 | **0.5927** | **`+0.0127 ± 0.0034`** | **`+3.79`** |
-| Masked `FSC(4–2.8 Å)` | 0.3558 | **0.3700** | **`+0.0142 ± 0.0044`** | **`+3.20`** |
-| Masked `FSC(3.5–2.5 Å)` | 0.1403 | **0.1514** | **`+0.0111 ± 0.0046`** | **`+2.42`** |
-| Unmasked `FSC(4–2.8 Å)` | 0.0541 | **0.0580** | **`+0.0039 ± 0.0012`** | **`+3.35`** |
+| Metric | `v1` (`all24`) | `nextgen_mc` (`all24`) | Paired diff ± LOMO SE | LOMO $z$-score | Interpretation |
+|---|---:|---:|---:|---:|---|
+| Final Resolution (Å, lower better) | 2.9783 | 2.9507 | `-0.0276 ± 0.0882` | `-0.31` | Indistinguishable |
+| Guinier B-factor (Å², less neg better) | -56.2266 | -52.6713 | `+3.5554 ± 25.2229` | `+0.14` | Indistinguishable |
+| Masked `FSC(5–3 Å)` | 0.5799 | **0.5927** | **`+0.0127 ± 0.0034`** | **`+3.79`** | Significant gain* |
+| Masked `FSC(4–2.8 Å)` | 0.3558 | **0.3700** | **`+0.0142 ± 0.0044`** | **`+3.20`** | Significant gain* |
+| Masked `FSC(3.5–2.5 Å)` | 0.1403 | **0.1514** | **`+0.0111 ± 0.0046`** | **`+2.42`** | Significant gain* |
+| Unmasked `FSC(4–2.8 Å)` | 0.0541 | **0.0580** | **`+0.0039 ± 0.0012`** | **`+3.35`** | Significant gain |
 
-**Methodological finding on fixed-pose 3D benchmarks:** Because `job029/run_data.star` particle coordinates were refined against `v1`'s micrographs, any motion corrector whose continuous early-jump local model shifts the reference frame smoothly across the micrograph (`0.55 px = 0.48 Å` RMS between `nextgen_f0_pure` and `v1`) suffers an artificial fixed-pose misregistration penalty (`3.155 Å`) unless particle origins are re-aligned (or re-refined in `relion_refine`). Applying only the smooth 6-parameter 2D quadratic frame offset to `(rlnOriginXAngst, rlnOriginYAngst)` leaves every pixel of `nextgen_mc`'s micrographs untouched, passes the opposite-sign negative control (`3.285 Å`), and reveals a statistically significant high-resolution 3D FSC gain (`z = +3.20` to `+3.79`) across all 24 movies. Notice also that pure Grant–Grigorieff Fourier-exact DW (`FSC(4–2.8 Å) = 0.3700`) slightly edged out adding velocity-blur + uncertainty envelopes (`0.3675`), suggesting mild over-attenuation by the `sinc(k.v)` envelope on this 24-frame dataset where intra-frame drift is modest (`~0.5 px/frame`).
+*\*The three masked FSC bands share Fourier shells and therefore represent correlated views of one underlying high-resolution FSC improvement rather than three independent hypothesis tests.*
+
+**Methodological finding on fixed-pose 3D benchmarks:** Because `job029/run_data.star` particle coordinates were refined against `v1`'s micrographs, any motion corrector whose continuous early-jump local model shifts the reference frame smoothly across the micrograph (`0.55 px = 0.48 Å` RMS between `nextgen_f0_pure` and `v1`) suffers an artificial fixed-pose misregistration penalty (`3.155 Å`) unless particle origins are re-aligned (or re-refined in `relion_refine`). Applying only the smooth 6-parameter 2D quadratic frame offset to `(rlnOriginXAngst, rlnOriginYAngst)` leaves every pixel of `nextgen_mc`'s micrographs untouched, passes the opposite-sign negative control (`3.285 Å`), and reveals a statistically significant high-resolution 3D FSC gain (`z = +3.20` to `+3.79` masked, `+3.35` unmasked) across all 24 movies. Notice also that pure Grant–Grigorieff Fourier-exact DW (`FSC(4–2.8 Å) = 0.3700`) slightly edged out adding velocity-blur + uncertainty matched-filter envelopes (`0.3675`), suggesting mild over-attenuation by the `sinc(k.v)` factor on this 24-frame dataset where intra-frame drift is modest (`~0.5 px/frame`).
 
 ---
 
 ## 4. A100 GPU-Resident Performance Breakdown (`MovieGPUSession`)
 
-Measured on `4GPUs` (`NVIDIA A100 80GB PCIe`, `CUDA_VISIBLE_DEVICES=2`, `taskset -c 48-71`, 1 warmup + 5 timed repetitions, excluding host disk I/O):
+Measured on `4GPUs` (`NVIDIA A100 80GB PCIe`, `CUDA_VISIBLE_DEVICES=2`, `taskset -c 48-71`, 1 warmup + 5 timed repetitions; `nextgen_mc` times below exclude host disk I/O, while `v0.1.0-rc2` times are full process wall time including disk I/O):
 
-| Workload | H2D Upload | Stage 0 (Global) | Stage 1 (FP + Tiles + Fisher) | Stage 2 (Direct Likelihood) | Stage 3 (Exact Warp) | **Total GPU Compute (mean / min)** | `v0.1.0-rc2` CUDA wall |
+| Workload | H2D Upload | Stage 0 (Global) | Stage 1 (FP + Tiles + Fisher) | Stage 2 (Direct Likelihood) | Stage 3 (Exact Warp) | **Total GPU Compute (mean / min)** | `v0.1.0-rc2` CUDA wall (incl. I/O) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Tutorial `3710×3838×24` | 0.372 s | 1.022 s | 0.178 s | 0.430 s | 0.646 s | **2.658 s / 2.619 s** | ~1.25 s |
-| Realistic `4096×4096×40` | 0.668 s | 1.895 s | 0.207 s | 1.242 s | 0.779 s | **4.803 s / 4.756 s** | ~1.35 s |
+| Tutorial `3710×3838×24` | 0.372 s | 1.022 s | 0.178 s | 0.430 s | 0.646 s | **2.658 s / 2.619 s** | ~1.25 s (~2.1× faster) |
+| Realistic `4096×4096×40` | 0.668 s | 1.895 s | 0.207 s | 1.242 s | 0.779 s | **4.803 s / 4.756 s** | ~1.35 s (~3.6× faster) |
 
-**Key optimization insight:** Moving `frames` and cropped tile spectra `d_F_tiles` into a single GPU-resident `MovieGPUSession`, computing Stage 1 cross-frame power on GPU (`0.18–0.21 s`), using a 2D block grid with `__sincosf` in Stage 2 (`0.43–1.24 s`), border-only coverage masking, and fixing odd-width Stage 0 downsampling (`nx_d &= ~1`) cut `4K×40` compute time from `70.1 s` to **`4.80 s`** (`14.6×` speedup). The remaining gap to `v0.1.0-rc2` (`~1.3 s`) is dominated by Stage 0's Python/NumPy `_refine_global_fourier` (`~1.0–1.9 s`) and Python host TIFF decode (`tifffile` ~20 s vs C++ libdeflate ~0.4 s); porting Stage 0's refinement and C++ TIFF ingest into native C++/CUDA would bring total end-to-end runtime under `~1.8 s` per tutorial movie.
+**Key optimization insight:** Moving `frames` and cropped tile spectra `d_F_tiles` into a single GPU-resident `MovieGPUSession`, computing Stage 1 cross-frame power on GPU (`0.18–0.21 s`), using a 2D block grid with `__sincosf` in Stage 2 (`0.43–1.24 s`), border-only coverage masking, and fixing odd-width Stage 0 downsampling (`nx_d &= ~1`) cut `4K×40` compute time from `70.1 s` to **`4.80 s`** (`14.6×` speedup). Nevertheless, `v0.1.0-rc2` CUDA remains **`~2.1×` faster** on tutorial movies (`1.25 s` wall vs `2.66 s` compute-only) and **`~3.6×` faster** on 4K×40 (`1.35 s` wall vs `4.80 s` compute-only). The remaining compute gap is dominated by Stage 0's Python/NumPy `_refine_global_fourier` (`1.02–1.90 s`), and end-to-end wall time is additionally limited by Python host TIFF decode (`tifffile` ~20 s vs C++ libdeflate ~0.4 s); porting Stage 0's refinement and TIFF ingest into native C++/CUDA is required to match `v0.1.0-rc2` throughput.
 
 ---
 
 ## 5. Limitations and Next Steps
 
-1. **Prototype packaging:** Currently implemented as a Python + C++/CUDA (`ctypes`) prototype under `research/nextgen_mc/`. Host TIFF decoding uses Python `tifffile` (slow compared to MotionCorr's C++ libdeflate/nvCOMP ingest); production integration should port Stages 0–3 directly into C++/CUDA (`src/acc/cuda/`).
-2. **Default Stage 3 weighting:** On the 24 real K2 tutorial movies, pure Grant–Grigorieff single-pass tiled Fourier-exact DW (`FSC(4–2.8 Å) = 0.3700`) outperformed enabling `sinc(k.v)` + $\Sigma_u$ envelopes (`0.3675`) by `+0.0025` FSC. Velocity-blur attenuation should be benchmarked on higher-drift datasets (e.g., high-flux K3/Falcon 4 movies with >3 px early frame velocity) before enabling by default.
-3. **Full RELION 3D re-refinement:** Fixed-pose 3D evaluation with 6-parameter micrograph origin transfer removes rigid/smooth coordinate bias cleanly (`z = +3.20..+3.79`), and an unconstrained `relion_refine` local-search run from `nextgen_mc` micrographs is the logical next confirmation step before production adoption.
+1. **Stage 2 vs Stage 3 attribution on real 3D data:** We have not yet ablated how much of the `+0.0142` 3D `FSC(4–2.8 Å)` gain comes from Stage 2's direct Fourier-likelihood displacement field versus Stage 3's single-pass tiled Fourier-exact warp (e.g., warping `v1`'s displacement field through Stage 3, or `nextgen_mc`'s field through cubic B-spline interpolation). That 2×2 crossover ablation is the immediate next experiment before choosing which components to port into `MotionCorr`.
+2. **Throughput and prototype packaging:** Currently implemented as a Python + C++/CUDA (`ctypes`) prototype under `research/nextgen_mc/`. `v0.1.0-rc2` is still ~2.1×–3.6× faster even before accounting for Python `tifffile` disk decode; production integration requires porting Stages 0–3 directly into C++/CUDA (`src/acc/cuda/`).
+3. **Default Stage 3 matched-filter weighting:** On the 24 real K2 tutorial movies, pure Grant–Grigorieff single-pass tiled Fourier-exact DW (`FSC(4–2.8 Å) = 0.3700`) outperformed enabling `sinc(k.v)` + $\Sigma_u$ matched-filter factors (`0.3675`) by `+0.0025` FSC. Velocity-blur attenuation should be benchmarked on higher-drift datasets (e.g., high-flux K3/Falcon 4 movies with >3 px early frame velocity) before enabling by default.
+4. **Full RELION 3D re-refinement & out-of-sample calibration:** Fixed-pose 3D evaluation with 6-parameter micrograph origin transfer removes rigid/smooth coordinate bias cleanly (`z = +3.20..+3.79` masked, `+3.35` unmasked), and an unconstrained `relion_refine` local-search run from `nextgen_mc` micrographs is the logical next confirmation step. Similarly, $\beta_{\text{win}}$ calibration should be confirmed on a held-out synthetic test suite separate from the development movies.

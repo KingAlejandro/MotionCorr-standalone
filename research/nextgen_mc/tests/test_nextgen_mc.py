@@ -251,6 +251,13 @@ class TestNextGenMC(unittest.TestCase):
         rel_rmse = float(np.sqrt(np.mean((dw_cpu - dw_gpu) ** 2)) / (np.std(dw_cpu) + 1e-12))
         self.assertLess(rel_rmse, 2e-3, f"CPU vs CUDA Stage 3 DW relRMSE: {rel_rmse}")
 
+        # Verify repeated stage1_tiles_and_power on same MovieSession frees prior buffers cleanly
+        from research.nextgen_mc.stage1_weights import run_stage1
+        with backend.open_session(frames) as sess:
+            s1_a = run_stage1(frames, res_gpu.stage0.shifts, pixel_size=0.885, tile_size=128, cuda_backend=sess)
+            s1_b = run_stage1(frames, res_gpu.stage0.shifts, pixel_size=0.885, tile_size=128, cuda_backend=sess)
+            self.assertLess(float(np.max(np.abs(s1_a.W_eff - s1_b.W_eff))), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

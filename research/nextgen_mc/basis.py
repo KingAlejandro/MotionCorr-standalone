@@ -245,6 +245,26 @@ class DisplacementBasis:
         uy = self.Q_global @ tgy
         return np.stack([ux, uy], axis=-1)
 
+    def eval_field_with_phi(
+        self,
+        theta: np.ndarray,
+        Phi_s: np.ndarray,
+        gauge: Literal["centroid", "frame0"] = "centroid",
+    ) -> np.ndarray:
+        """Evaluate displacement u(t, p) using precomputed Phi_s(x, y), shape (N, n_pts, 2)."""
+        tgx, tlx, tgy, tly = self.unpack(theta)
+        Ms, Rt = self.n_spatial, self.n_temporal
+        gx = self.Q_global @ tgx
+        gy = self.Q_global @ tgy
+        Cx = tlx.reshape(Ms, Rt)
+        Cy = tly.reshape(Ms, Rt)
+        lx = (self.Psi @ Cx.T) @ Phi_s.T
+        ly = (self.Psi @ Cy.T) @ Phi_s.T
+        field = np.stack([gx[:, None] + lx, gy[:, None] + ly], axis=-1)
+        if gauge == "frame0":
+            field = field - field[0:1, :, :]
+        return field
+
     def eval_field(
         self,
         theta: np.ndarray,
@@ -253,24 +273,7 @@ class DisplacementBasis:
         gauge: Literal["centroid", "frame0"] = "centroid",
     ) -> np.ndarray:
         """Evaluate displacement u(t, p) at points (x, y). Returns shape (N, n_pts, 2)."""
-        tgx, tlx, tgy, tly = self.unpack(theta)
-        Phi_s = self.eval_spatial(x, y)  # (n_pts, M_s)
-        Ms, Rt = self.n_spatial, self.n_temporal
-
-        gx = self.Q_global @ tgx  # (N,)
-        gy = self.Q_global @ tgy  # (N,)
-        Cx = tlx.reshape(Ms, Rt)
-        Cy = tly.reshape(Ms, Rt)
-        # Local: (N, n_pts) = Psi @ C^T @ Phi_s^T
-        lx = (self.Psi @ Cx.T) @ Phi_s.T
-        ly = (self.Psi @ Cy.T) @ Phi_s.T
-
-        ux = gx[:, None] + lx
-        uy = gy[:, None] + ly
-        field = np.stack([ux, uy], axis=-1)
-        if gauge == "frame0":
-            field = field - field[0:1, :, :]
-        return field
+        return self.eval_field_with_phi(theta, self.eval_spatial(x, y), gauge=gauge)
 
     def eval_velocities(
         self, theta: np.ndarray, x: np.ndarray, y: np.ndarray
@@ -338,20 +341,40 @@ class DisplacementBasis:
         Phi_s = self.eval_spatial(x, y)
         n_pts = Phi_s.shape[0]
         na = self.n_axis
-        Sxx = Sigma_theta[:na, :na]
-        Sxy = Sigma_theta[:na, na:]
-        Syy = Sigma_theta[na:, na:]
+        ng = self.n_global_axis
+        Ms = self.n_spatial
+        Rt = self.n_temporal
+
+        Q_eff = self.Q_global - self.Q_global[0:1] if gauge == "frame0" else self.Q_global
+        P_eff = self.Psi - self.Psi[0:1] if gauge == "frame0" else self.Psi
+
+        def _eval_block(S: np.ndarray) -> np.ndarray:
+            S_gg = S[:ng, :ng]
+            S_gl = S[:ng, ng:].reshape(ng, Ms, Rt)
+            S_lg = S[ng:, :ng].reshape(Ms, Rt, ng)
+            S_ll = S[ng:, ng:].reshape(Ms, Rt, Ms, Rt)
+            c_gg = np.sum((Q_eff @ S_gg) * Q_eff, axis=1)
+            # (N, ng) @ (ng, Ms*Rt) -> (N, Ms, Rt)
+            Q_Sgl = (Q_eff @ S[:ng, ng:]).reshape(self.n_frames, Ms, Rt)
+            v_gl = np.sum(Q_Sgl * P_eff[:, None, :], axis=2)
+            Slg_Q = (S[ng:, :ng] @ Q_eff.T).reshape(Ms, Rt, self.n_frames)
+            v_lg = np.sum(Slg_Q * P_eff.T[None, :, :], axis=1).T
+            c_cross = (v_gl + v_lg) @ Phi_s.T
+            # BLAS contraction: S_ll (Ms, Rt, Ms, Rt) -> M_ll (N, Ms, Ms)
+            # Reshape S_ll to (Ms*Ms, Rt, Rt)? Transpose (0,2,1,3) -> (Ms, Ms, Rt, Rt)
+            S_ll_t = S_ll.transpose(0, 2, 1, 3).reshape(Ms * Ms, Rt, Rt)
+            # (N, Rt) @ (Ms*Ms, Rt, Rt) -> contract via (Ms*Ms*Rt, Rt) @ (Rt, N)
+            tmp = (S_ll_t.reshape(Ms * Ms * Rt, Rt) @ P_eff.T).reshape(Ms * Ms, Rt, self.n_frames)
+            M_ll = np.sum(tmp * P_eff.T[None, :, :], axis=1).T.reshape(self.n_frames, Ms, Ms)
+            MP = (M_ll.reshape(-1, Ms) @ Phi_s.T).reshape(self.n_frames, Ms, -1)
+            c_ll = np.sum(MP * Phi_s.T[None, :, :], axis=1)
+            return c_gg[:, None] + c_cross + c_ll
 
         cov = np.empty((self.n_frames, n_pts, 2, 2), dtype=np.float64)
-        A0 = self.axis_design_at(Phi_s, 0) if gauge == "frame0" else None
-        for t in range(self.n_frames):
-            At = self.axis_design_at(Phi_s, t)
-            if A0 is not None:
-                At = At - A0
-            cov[t, :, 0, 0] = np.sum((At @ Sxx) * At, axis=1)
-            cov[t, :, 0, 1] = np.sum((At @ Sxy) * At, axis=1)
-            cov[t, :, 1, 0] = cov[t, :, 0, 1]
-            cov[t, :, 1, 1] = np.sum((At @ Syy) * At, axis=1)
+        cov[:, :, 0, 0] = _eval_block(Sigma_theta[:na, :na])
+        cov[:, :, 0, 1] = _eval_block(Sigma_theta[:na, na:])
+        cov[:, :, 1, 0] = cov[:, :, 0, 1]
+        cov[:, :, 1, 1] = _eval_block(Sigma_theta[na:, na:])
         return cov
 
 

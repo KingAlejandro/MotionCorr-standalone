@@ -258,6 +258,229 @@ class TestNextGenMC(unittest.TestCase):
             s1_b = run_stage1(frames, res_gpu.stage0.shifts, pixel_size=0.885, tile_size=128, cuda_backend=sess)
             self.assertLess(float(np.max(np.abs(s1_a.W_eff - s1_b.W_eff))), 1e-6)
 
+    def test_native_ingest_tiff_and_mrc_equivalence(self) -> None:
+        """Native C++ TIFF (uncompressed, deflate, LZW) & MRC (modes 0/1/2/6) ingest
+        must match tifffile / read_mrc bit-for-bit, including Y-flip and frame slicing."""
+        import struct
+        import tempfile
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.io import read_mrc
+
+        backend = get_cuda_backend(device_id=0)
+        if backend is None:
+            self.skipTest("libnextgen_mc_cuda.so not built on this host")
+
+        rng = np.random.Generator(np.random.PCG64(2026))
+        nf, ny, nx = 6, 96, 112
+
+        def _write_mrc_stack(path: Path, arr: np.ndarray, mode: int, apix: float) -> None:
+            hdr = bytearray(1024)
+            struct.pack_into("<4i", hdr, 0, arr.shape[2], arr.shape[1], arr.shape[0], mode)
+            struct.pack_into("<3i", hdr, 28, arr.shape[2], arr.shape[1], arr.shape[0])
+            struct.pack_into("<3f", hdr, 40, arr.shape[2] * apix, arr.shape[1] * apix, arr.shape[0] * apix)
+            struct.pack_into("<3i", hdr, 64, 1, 2, 3)
+            hdr[208:212] = b"MAP "
+            hdr[212:216] = bytes([0x44, 0x41, 0x00, 0x00])
+            with open(path, "wb") as f:
+                f.write(hdr)
+                f.write(np.ascontiguousarray(arr).tobytes())
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            pool = backend.create_ingest_pool(n_threads=4)
+            try:
+                # 1. MRC modes 0 (int8), 1 (int16), 2 (float32), 6 (uint16) + frame slice
+                mrc_cases = [
+                    (0, rng.integers(-60, 60, size=(nf, ny, nx), dtype=np.int8)),
+                    (1, rng.integers(-5000, 5000, size=(nf, ny, nx), dtype=np.int16)),
+                    (2, rng.standard_normal((nf, ny, nx)).astype(np.float32)),
+                    (6, rng.integers(0, 65000, size=(nf, ny, nx), dtype=np.uint16)),
+                ]
+                for idx, (mode, arr) in enumerate(mrc_cases):
+                    mp = tdp / f"stack_m{mode}.mrcs"
+                    _write_mrc_stack(mp, arr, mode=mode, apix=0.885)
+                    ref, meta = read_mrc(mp)
+                    hm = pool.read_sync(mp, first_frame=1, last_frame=-1, slot_idx=idx & 1)
+                    got = np.array(hm.as_numpy_view(), dtype=np.float32, copy=True)
+                    np.testing.assert_array_equal(got, ref)
+                    self.assertAlmostEqual(hm.pixel_size, meta["pixel_size"], places=5)
+
+                    # Frame slice [2..5] (1-based inclusive) via async prefetch
+                    pool.prefetch_start(mp, first_frame=2, last_frame=5, slot_idx=(idx + 1) & 1)
+                    hm_sl = pool.prefetch_wait()
+                    got_sl = np.array(hm_sl.as_numpy_view(), dtype=np.float32, copy=True)
+                    np.testing.assert_array_equal(got_sl, ref[1:5])
+
+                # 2. TIFF stacks (Uncompressed, Deflate, LZW) vs tifffile + Y-flip
+                try:
+                    import tifffile
+                except ImportError:
+                    tifffile = None
+
+                if tifffile is not None:
+                    tiff_cases = [
+                        ("none_f32.tiff", rng.standard_normal((nf, ny, nx)).astype(np.float32), None),
+                        ("deflate_u16.tiff", rng.integers(0, 50000, size=(nf, ny, nx), dtype=np.uint16), "zlib"),
+                        ("lzw_u8.tiff", rng.integers(0, 250, size=(nf, ny, nx), dtype=np.uint8), "lzw"),
+                    ]
+                    for idx, (fname, arr, comp) in enumerate(tiff_cases):
+                        tp = tdp / fname
+                        try:
+                            tifffile.imwrite(str(tp), arr, compression=comp, rowsperstrip=16)
+                        except Exception:
+                            # Skip codec if optional imagecodecs encoder is absent
+                            continue
+                        raw_ref = tifffile.imread(str(tp))
+                        ref_flipped = np.ascontiguousarray(raw_ref[:, ::-1, :], dtype=np.float32)
+                        hm = pool.read_sync(tp, first_frame=1, last_frame=-1, slot_idx=idx & 1)
+                        got = np.array(hm.as_numpy_view(), dtype=np.float32, copy=True)
+                        np.testing.assert_array_equal(got, ref_flipped)
+
+                # 3. Missing / corrupt files must fail cleanly (raise RuntimeError)
+                with self.assertRaises(RuntimeError):
+                    pool.read_sync(tdp / "does_not_exist.tiff", first_frame=1, last_frame=-1, slot_idx=0)
+                bad_mrc = tdp / "truncated.mrcs"
+                bad_mrc.write_bytes(b"\x00" * 100)
+                with self.assertRaises(RuntimeError):
+                    pool.read_sync(bad_mrc, first_frame=1, last_frame=-1, slot_idx=0)
+            finally:
+                pool.close()
+
+    def test_gpu_hot_pixel_clean_matches_cpu(self) -> None:
+        """GPU radix-median hot-pixel cleaning must match CPU clean_hot_pixels exactly."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.io import clean_hot_pixels
+
+        backend = get_cuda_backend(device_id=0)
+        if backend is None:
+            self.skipTest("libnextgen_mc_cuda.so not built on this host")
+
+        rng = np.random.Generator(np.random.PCG64(31415))
+        frames = (10.0 + rng.standard_normal((12, 128, 128))).astype(np.float32)
+        # Inject isolated hot/dead pixels and a small 2x2 hot cluster
+        frames[:, 20, 30] += 80.0
+        frames[:, 50, 60] -= 95.0
+        frames[:, 90:92, 90:92] += 120.0
+
+        cpu_clean, cpu_n_hot = clean_hot_pixels(frames, sigma_thresh=6.0, max_fraction=0.01)
+        self.assertGreaterEqual(cpu_n_hot, 6)
+
+        sess = backend.create_resident_session()
+        try:
+            gpu_n_hot = sess.load_frames_f32(frames, apply_gain=False, clean_hot=True)
+            gpu_clean = sess.get_frames_f32()
+        finally:
+            sess.destroy()
+
+        self.assertEqual(gpu_n_hot, cpu_n_hot)
+        self.assertLess(float(np.max(np.abs(gpu_clean - cpu_clean))), 1e-5)
+
+    def test_stage0_cuda_matches_numpy(self) -> None:
+        """Full GPU Stage 0 (pairwise + fine LOO Fourier refine) must match NumPy Stage 0."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        if backend is None:
+            self.skipTest("libnextgen_mc_cuda.so not built on this host")
+
+        ny, nx, nf = 512, 512, 12
+        scene = _make_bandlimited_scene(ny, nx, seed=404)
+        rng = np.random.Generator(np.random.PCG64(505))
+        true_shifts = np.stack(
+            [np.linspace(0.0, 28.5, nf), np.linspace(0.0, -19.2, nf)], axis=-1
+        )
+        frames = np.stack(
+            [_shift_fourier(scene, true_shifts[t, 0], true_shifts[t, 1]) + 0.7 * rng.standard_normal((ny, nx)) for t in range(nf)],
+            axis=0,
+        ).astype(np.float32)
+
+        s0_cpu = run_stage0_global(frames, pixel_size=0.885, do_fine_refine=True, cuda_backend=None)
+        with backend.open_session(frames) as sess:
+            s0_gpu = run_stage0_global(None, pixel_size=0.885, do_fine_refine=True, cuda_backend=sess)
+
+        max_coarse_diff = float(np.max(np.abs(s0_cpu.coarse_shifts - s0_gpu.coarse_shifts)))
+        max_fine_diff = float(np.max(np.abs(s0_cpu.shifts - s0_gpu.shifts)))
+        self.assertLess(max_coarse_diff, 1e-2, f"Stage 0 coarse GPU vs CPU diff: {max_coarse_diff}")
+        self.assertLess(max_fine_diff, 1e-3, f"Stage 0 fine GPU vs CPU diff: {max_fine_diff}")
+        est_f0 = s0_gpu.shifts - s0_gpu.shifts[0:1]
+        self.assertLess(float(np.max(np.abs(est_f0 - true_shifts))), 0.1)
+
+    def test_resident_batch_driver_overlapped_parity(self) -> None:
+        """Multi-movie overlapped CUDA driver (prefetch + async H2D + fast MRC write +
+        duplicate stem disambiguation) must match single-movie CPU reference."""
+        import struct
+        import tempfile
+        from research.nextgen_mc.cli import run_movie_batch_cuda
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.io import read_mrc
+
+        backend = get_cuda_backend(device_id=0)
+        if backend is None:
+            self.skipTest("libnextgen_mc_cuda.so not built on this host")
+
+        ny, nx, nf = 256, 256, 10
+        scene = _make_bandlimited_scene(ny, nx, seed=808)
+        rng = np.random.Generator(np.random.PCG64(909))
+
+        def _write_f32_mrcs(path: Path, arr: np.ndarray, apix: float) -> None:
+            hdr = bytearray(1024)
+            struct.pack_into("<4i", hdr, 0, arr.shape[2], arr.shape[1], arr.shape[0], 2)
+            struct.pack_into("<3i", hdr, 28, arr.shape[2], arr.shape[1], arr.shape[0])
+            struct.pack_into("<3f", hdr, 40, arr.shape[2] * apix, arr.shape[1] * apix, arr.shape[0] * apix)
+            struct.pack_into("<3i", hdr, 64, 1, 2, 3)
+            hdr[208:212] = b"MAP "
+            hdr[212:216] = bytes([0x44, 0x41, 0x00, 0x00])
+            with open(path, "wb") as f:
+                f.write(hdr)
+                f.write(np.ascontiguousarray(arr, dtype=np.float32).tobytes())
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            movie_paths = []
+            cpu_refs = []
+            for idx, (dx, dy) in enumerate([(4.5, -3.1), (-2.8, 5.2)]):
+                shifts = np.stack([np.linspace(0.0, dx, nf), np.linspace(0.0, dy, nf)], axis=-1)
+                frames = np.stack(
+                    [_shift_fourier(scene, shifts[t, 0], shifts[t, 1]) + 0.5 * rng.standard_normal((ny, nx)) for t in range(nf)],
+                    axis=0,
+                ).astype(np.float32)
+                sub = tdp / f"s0{idx}"
+                sub.mkdir()
+                # Deliberately identical basename "movie.mrcs" to exercise stem disambiguation
+                mp = sub / "movie.mrcs"
+                _write_f32_mrcs(mp, frames, apix=0.885)
+                movie_paths.append(mp)
+
+                cfg_cpu = MotionCorrConfig(use_cuda=False, tile_size=128, recon_fft_size=128, recon_pad=16)
+                cpu_refs.append(
+                    run_motion_correction(MovieData(frames=frames, pixel_size=0.885, voltage=300.0, dose_per_frame=1.2), cfg_cpu)
+                )
+
+            outdir = tdp / "out"
+            cfg_gpu = MotionCorrConfig(use_cuda=True, tile_size=128, recon_fft_size=128, recon_pad=16)
+            recs = run_movie_batch_cuda(
+                movie_paths=movie_paths,
+                outdir=outdir,
+                cfg=cfg_gpu,
+                apix=0.885,
+                voltage=300.0,
+                dose_per_frame=1.2,
+                save_noDW=True,
+                enable_prefetch=True,
+                quiet=True,
+            )
+            self.assertEqual(len(recs), 2)
+            sl = np.s_[16:-16, 16:-16]
+            for idx, ref in enumerate(cpu_refs):
+                dw_path = outdir / f"s0{idx}_movie_DW.mrc"
+                nodw_path = outdir / f"s0{idx}_movie.mrc"
+                self.assertTrue(dw_path.exists())
+                self.assertTrue(nodw_path.exists())
+                dw_gpu, _ = read_mrc(dw_path)
+                dw_cpu = ref.stage3.micrograph_dw
+                rel_rmse = float(np.sqrt(np.mean((dw_gpu[0][sl] - dw_cpu[sl]) ** 2)) / (np.std(dw_cpu[sl]) + 1e-12))
+                self.assertLess(rel_rmse, 2e-3, f"Batch movie {idx} DW relRMSE vs CPU: {rel_rmse}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

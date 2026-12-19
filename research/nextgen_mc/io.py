@@ -66,7 +66,12 @@ def read_mrc(path: Path) -> Tuple[np.ndarray, Dict[str, float]]:
     return arr, meta
 
 
-def write_mrc_2d(path: Path, image: np.ndarray, pixel_size: float = 1.0) -> None:
+def write_mrc_2d(
+    path: Path,
+    image: np.ndarray,
+    pixel_size: float = 1.0,
+    stats: Optional[Tuple[float, float, float, float]] = None,
+) -> None:
     """Write a 2D float32 MRC2014 micrograph compatible with CTFFIND4 and RELION."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,10 +80,13 @@ def write_mrc_2d(path: Path, image: np.ndarray, pixel_size: float = 1.0) -> None
         raise ValueError(f"write_mrc_2d expects 2D image, got shape {img.shape}")
     ny, nx = img.shape
     nz = 1
-    dmin = float(np.min(img))
-    dmax = float(np.max(img))
-    dmean = float(np.mean(img, dtype=np.float64))
-    rms = float(np.std(img, dtype=np.float64))
+    if stats is not None:
+        dmin, dmax, dmean, rms = (float(stats[0]), float(stats[1]), float(stats[2]), float(stats[3]))
+    else:
+        dmin = float(np.min(img))
+        dmax = float(np.max(img))
+        dmean = float(np.mean(img, dtype=np.float64))
+        rms = float(np.std(img, dtype=np.float64))
     apix = float(pixel_size) if pixel_size > 0 else 1.0
 
     header = bytearray(1024)
@@ -195,29 +203,46 @@ def load_movie(
     skip_defect: bool = False,
     first_frame: int = 1,
     last_frame: int = -1,
+    use_native: bool = True,
 ) -> MovieData:
     """Load an MRC or TIFF movie stack, apply gain reference, and clean defects."""
     movie_path = Path(movie_path)
     suffix = movie_path.suffix.lower()
-    if suffix in (".mrc", ".mrcs"):
-        frames, meta = read_mrc(movie_path)
-        if pixel_size <= 0 and meta["pixel_size"] > 0:
-            pixel_size = meta["pixel_size"]
-    elif suffix in (".tif", ".tiff"):
-        import tifffile
+    frames = None
+    if use_native and suffix in (".mrc", ".mrcs", ".tif", ".tiff"):
+        try:
+            from .cuda.wrapper import get_cuda_backend
 
-        raw = tifffile.imread(str(movie_path), maxworkers=16)
-        if raw.ndim == 2:
-            raw = raw[None, :, :]
-        # RELION flips TIFF rows vertically to match MRC bottom-left origin.
-        frames = np.ascontiguousarray(raw[:, ::-1, :], dtype=np.float32)
-    else:
-        raise ValueError(f"Unsupported movie format: {movie_path}")
+            backend = get_cuda_backend(device_id=0)
+            if backend is not None:
+                pool = backend.get_shared_ingest_pool()
+                hm = pool.read_sync(movie_path, first_frame=first_frame, last_frame=last_frame, slot_idx=0)
+                frames = np.array(hm.as_numpy_view(), dtype=np.float32, copy=True)
+                if pixel_size <= 0 and hm.pixel_size > 0:
+                    pixel_size = float(hm.pixel_size)
+        except Exception:
+            frames = None
 
-    f0 = max(0, int(first_frame) - 1)
-    f1 = frames.shape[0] if last_frame <= 0 else min(frames.shape[0], int(last_frame))
-    if f0 > 0 or f1 < frames.shape[0]:
-        frames = np.ascontiguousarray(frames[f0:f1], dtype=np.float32)
+    if frames is None:
+        if suffix in (".mrc", ".mrcs"):
+            frames, meta = read_mrc(movie_path)
+            if pixel_size <= 0 and meta["pixel_size"] > 0:
+                pixel_size = meta["pixel_size"]
+        elif suffix in (".tif", ".tiff"):
+            import tifffile
+
+            raw = tifffile.imread(str(movie_path), maxworkers=16)
+            if raw.ndim == 2:
+                raw = raw[None, :, :]
+            # RELION flips TIFF rows vertically to match MRC bottom-left origin.
+            frames = np.ascontiguousarray(raw[:, ::-1, :], dtype=np.float32)
+        else:
+            raise ValueError(f"Unsupported movie format: {movie_path}")
+
+        f0 = max(0, int(first_frame) - 1)
+        f1 = frames.shape[0] if last_frame <= 0 else min(frames.shape[0], int(last_frame))
+        if f0 > 0 or f1 < frames.shape[0]:
+            frames = np.ascontiguousarray(frames[f0:f1], dtype=np.float32)
 
     if gain_path is not None:
         gain_arr, _ = read_mrc(Path(gain_path))

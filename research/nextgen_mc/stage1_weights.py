@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional, Tuple
 
 import numpy as np
@@ -88,6 +89,7 @@ def equivalent_300kv_doses(
     return doses
 
 
+@lru_cache(maxsize=16)
 def build_tile_geometry(
     ny: int,
     nx: int,
@@ -276,9 +278,14 @@ def _finalize_fisher_weights(
     se_thresh: float = 1.5,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Smooth, threshold, high-pass, and normalize S_raw and P_mean into calibrated W_eff."""
-    a = np.asarray(dose_amp, dtype=np.float64)
-    A_k = np.sum(a * a, axis=0)
-    A2_minus_A4 = np.maximum(1e-12, A_k * A_k - np.sum(a**4, axis=0))
+    if float(dose_amp.min()) == 1.0 and float(dose_amp.max()) == 1.0:
+        A_k = np.full(S_raw.shape, float(n_frames), dtype=np.float64)
+        A2_minus_A4 = np.full(S_raw.shape, max(1e-12, float(n_frames * (n_frames - 1))), dtype=np.float64)
+    else:
+        a = np.asarray(dose_amp, dtype=np.float64)
+        a2 = a * a
+        A_k = np.sum(a2, axis=0)
+        A2_minus_A4 = np.maximum(1e-12, A_k * A_k - np.sum(a2 * a2, axis=0))
     N_raw = np.maximum(P_mean - (A_k / float(n_frames)) * np.maximum(S_raw, 0.0), 1e-12)
 
     ky_order = np.argsort(ky)
@@ -380,7 +387,7 @@ def compute_fisher_weights(
 
 
 def run_stage1(
-    frames: np.ndarray,
+    frames: Optional[np.ndarray],
     global_shifts: np.ndarray,
     pixel_size: float = 0.885,
     voltage: float = 300.0,
@@ -393,7 +400,12 @@ def run_stage1(
     cuda_backend=None,
 ) -> Stage1Data:
     """Execute Stage 1: fixed-pattern removal, tile FFT+crop, and Fisher weights."""
-    n_frames, ny, nx = frames.shape
+    if frames is not None:
+        n_frames, ny, nx = frames.shape
+    elif cuda_backend is not None:
+        n_frames, ny, nx = cuda_backend.n_frames, cuda_backend.ny, cuda_backend.nx
+    else:
+        raise ValueError("Either frames or a resident cuda_backend must be provided")
     geom = build_tile_geometry(ny, nx, tile_size=tile_size)
 
     if remove_fixed_pattern:

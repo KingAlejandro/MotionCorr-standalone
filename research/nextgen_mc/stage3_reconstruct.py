@@ -16,6 +16,7 @@ Key properties:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal, Optional, Tuple
 
 import numpy as np
@@ -36,6 +37,7 @@ class Stage3Result:
     n_tiles: int
 
 
+@lru_cache(maxsize=16)
 def _build_recon_tile_plan(
     ny: int,
     nx: int,

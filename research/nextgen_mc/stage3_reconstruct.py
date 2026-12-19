@@ -1,0 +1,373 @@
+"""Stage 3: Single-pass tiled Fourier-exact warp + blur-aware anisotropic BLUE/Wiener.
+
+Key properties:
+- Single resampling pass directly from raw gain-corrected frames (NO circular
+  global wrap and NO bilinear/cubic interpolation MTF attenuation!).
+- Integer-pixel tile extraction + fractional Fourier phase ramp (|u_frac| <= 0.5 px)
+  inside padded 256x256 tiles (192x192 Hann partition-of-unity core + 32-px halo).
+- Anisotropic blur-aware BLUE/Wiener combination combining:
+    H_t(k) = H_dose,t(k) * sinc(k . v_{w,t}) * exp(-2 pi^2 k^T Sigma_u(q_w, t) k)
+  with white-noise-preserving normalization sqrt(N) * sum(H_t * F_t) / sqrt(sum(H_t^2)).
+- Outputs both aligned_dw (anisotropic blur-aware BLUE/Wiener) and aligned_noDW
+  (single-pass Fourier-exact unweighted sum), plus an exact temporal coverage mask.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal, Optional, Tuple
+
+import numpy as np
+
+from .basis import DisplacementBasis
+from .stage1_weights import equivalent_300kv_doses, grant_grigorieff_amp
+
+
+@dataclass
+class Stage3Result:
+    """Output micrographs and temporal coverage mask from Stage 3."""
+
+    micrograph_dw: np.ndarray  # (H, W) float32 blur-aware anisotropic BLUE/Wiener sum
+    micrograph_nodw: np.ndarray  # (H, W) float32 single-pass Fourier-exact unweighted sum
+    coverage_mask: np.ndarray  # (H, W) float32 fraction of frames with full detector support [0, 1]
+    tile_fft_size: int
+    tile_stride: int
+    n_tiles: int
+
+
+def _build_recon_tile_plan(
+    ny: int,
+    nx: int,
+    fft_size: int = 256,
+    pad: int = 32,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """Build exact partition-of-unity Hann synthesis tile grid with safety halo.
+
+    Core Hann support has width hann_w = fft_size - 2*pad, stride = hann_w // 2.
+    For two adjacent tiles separated by stride = hann_w // 2:
+      sin^2(pi*(i+0.5)/hann_w) + sin^2(pi*(i+0.5-stride)/hann_w) == 1.0 identically.
+    """
+    # Adapt cleanly for small test movies (e.g. 512x512)
+    min_dim = min(ny, nx)
+    if min_dim < fft_size:
+        fft_size = 128 if min_dim >= 128 else 64
+        pad = fft_size // 8
+    hann_w = fft_size - 2 * pad
+    stride = hann_w // 2
+
+    def _tile_starts(length: int) -> list[int]:
+        # Tile core starts at c0; FFT box starts at c0 - pad
+        # Cover [0, length) completely with stride spacing
+        starts = list(range(-stride, length, stride))
+        # Keep only tiles whose core [c0, c0 + hann_w) intersects [0, length)
+        return [c0 for c0 in starts if (c0 + hann_w > 0) and (c0 < length)]
+
+    cy_starts = _tile_starts(ny)
+    cx_starts = _tile_starts(nx)
+
+    c0y_list, c0x_list = [], []
+    for c0y in cy_starts:
+        for c0x in cx_starts:
+            c0y_list.append(c0y)
+            c0x_list.append(c0x)
+
+    c0y_arr = np.array(c0y_list, dtype=np.int32)
+    c0x_arr = np.array(c0x_list, dtype=np.int32)
+
+    # Exact sin^2 (Hann) window on [0, hann_w)
+    idx = np.arange(hann_w, dtype=np.float64)
+    w1d = np.sin(np.pi * (idx + 0.5) / float(hann_w)) ** 2
+    syn_win = np.outer(w1d, w1d).astype(np.float32)  # (hann_w, hann_w)
+
+    return c0y_arr, c0x_arr, syn_win, fft_size, pad
+
+
+def _extract_clamped_tile(
+    frames: np.ndarray,
+    y_start: int,
+    x_start: int,
+    size: int,
+) -> np.ndarray:
+    """Extract (N, size, size) tile from frames with fast edge-clamp padding (zero wrap)."""
+    n_frames, ny, nx = frames.shape
+    y_end = y_start + size
+    x_end = x_start + size
+    if y_start >= 0 and y_end <= ny and x_start >= 0 and x_end <= nx:
+        return frames[:, y_start:y_end, x_start:x_end]
+    ys = np.clip(np.arange(y_start, y_end), 0, ny - 1)
+    xs = np.clip(np.arange(x_start, x_end), 0, nx - 1)
+    return frames[:, ys, :][:, :, xs]
+
+
+def compute_coverage_mask(
+    basis: DisplacementBasis,
+    theta: np.ndarray,
+    gauge: Literal["centroid", "frame0"] = "centroid",
+) -> np.ndarray:
+    """Compute exact per-pixel temporal support fraction in [0, 1] across all frames.
+
+    Evaluates the smooth displacement field on a 65x65 lattice and checks only
+    border pixels within max(|u|) + 2 of the four detector edges (interior pixels
+    have exact coverage == 1.0 identically).
+    """
+    ny, nx = basis.ny, basis.nx
+    gx = min(65, nx)
+    gy = min(65, ny)
+    xs = np.linspace(0.0, nx - 1.0, gx)
+    ys = np.linspace(0.0, ny - 1.0, gy)
+    xx, yy = np.meshgrid(xs, ys, indexing="xy")
+    u_grid = basis.eval_field(theta, xx.ravel(), yy.ravel(), gauge=gauge).reshape(
+        basis.n_frames, gy, gx, 2
+    )
+
+    max_ux = int(np.ceil(float(np.max(np.abs(u_grid[..., 0]))))) + 2
+    max_uy = int(np.ceil(float(np.max(np.abs(u_grid[..., 1]))))) + 2
+    cov = np.ones((ny, nx), dtype=np.float32)
+    if max_ux <= 0 and max_uy <= 0:
+        return cov
+
+    # Build boolean mask of border candidate pixels only
+    border = np.zeros((ny, nx), dtype=bool)
+    my = min(ny, max_uy)
+    mx = min(nx, max_ux)
+    border[:my, :] = True
+    border[ny - my :, :] = True
+    border[:, :mx] = True
+    border[:, nx - mx :] = True
+
+    by, bx = np.nonzero(border)
+    if by.size == 0:
+        return cov
+
+    fy = by.astype(np.float64) * ((gy - 1) / max(1.0, ny - 1.0))
+    fx = bx.astype(np.float64) * ((gx - 1) / max(1.0, nx - 1.0))
+    iy0 = np.clip(np.floor(fy).astype(np.int32), 0, gy - 2)
+    ix0 = np.clip(np.floor(fx).astype(np.int32), 0, gx - 2)
+    wy = (fy - iy0).astype(np.float32)
+    wx = (fx - ix0).astype(np.float32)
+    w00 = (1.0 - wy) * (1.0 - wx)
+    w01 = (1.0 - wy) * wx
+    w10 = wy * (1.0 - wx)
+    w11 = wy * wx
+
+    ug32 = u_grid.astype(np.float32)
+    bx32 = bx.astype(np.float32)
+    by32 = by.astype(np.float32)
+    hits = np.zeros(by.size, dtype=np.float32)
+    for t in range(basis.n_frames):
+        ux_t = ug32[t, :, :, 0]
+        uy_t = ug32[t, :, :, 1]
+        ux = (
+            w00 * ux_t[iy0, ix0]
+            + w01 * ux_t[iy0, ix0 + 1]
+            + w10 * ux_t[iy0 + 1, ix0]
+            + w11 * ux_t[iy0 + 1, ix0 + 1]
+        )
+        uy = (
+            w00 * uy_t[iy0, ix0]
+            + w01 * uy_t[iy0, ix0 + 1]
+            + w10 * uy_t[iy0 + 1, ix0]
+            + w11 * uy_t[iy0 + 1, ix0 + 1]
+        )
+        sx = bx32 + ux
+        sy = by32 + uy
+        hits += ((sx >= 0.0) & (sx <= nx - 1.0) & (sy >= 0.0) & (sy <= ny - 1.0))
+
+    cov[by, bx] = hits / float(basis.n_frames)
+    return cov
+
+
+def reconstruct_single_pass_cpu(
+    frames: np.ndarray,
+    basis: DisplacementBasis,
+    theta: np.ndarray,
+    Sigma_theta: Optional[np.ndarray],
+    pixel_size: float = 0.885,
+    voltage: float = 300.0,
+    dose_per_frame: float = 1.0,
+    pre_exposure: float = 0.0,
+    do_dose_weighting: bool = True,
+    use_velocity_blur: bool = True,
+    use_uncertainty_envelope: bool = True,
+    gauge: Literal["centroid", "frame0"] = "centroid",
+    fft_size: int = 256,
+    pad: int = 32,
+) -> Stage3Result:
+    """CPU reference implementation of Stage 3 single-pass tiled Fourier-exact warp."""
+    n_frames, ny, nx = frames.shape
+    c0y_arr, c0x_arr, syn_win, fft_size, pad = _build_recon_tile_plan(
+        ny, nx, fft_size=fft_size, pad=pad
+    )
+    hann_w = fft_size - 2 * pad
+    stride = hann_w // 2
+    n_tiles = len(c0y_arr)
+
+    centers_x = c0x_arr.astype(np.float64) + 0.5 * hann_w
+    centers_y = c0y_arr.astype(np.float64) + 0.5 * hann_w
+
+    # Displacements (N, W, 2) and intra-frame velocities (N, W, 2) at tile centers
+    u_nw = basis.eval_field(theta, centers_x, centers_y, gauge=gauge)
+    v_nw = basis.eval_velocities(theta, centers_x, centers_y)
+
+    # Per-tile-frame posterior displacement covariance (N, W, 2, 2)
+    if use_uncertainty_envelope and Sigma_theta is not None:
+        cov_nw = basis.point_displacement_covariance(
+            Sigma_theta, centers_x, centers_y, gauge=gauge
+        )
+    else:
+        cov_nw = np.zeros((n_frames, n_tiles, 2, 2), dtype=np.float64)
+
+    # Frequency grid for fft_size x fft_size rfft2
+    ky = np.fft.fftfreq(fft_size)[:, None]
+    kx = np.fft.rfftfreq(fft_size)[None, :]
+    k_inv_ang = np.hypot(kx, ky) / max(1e-6, float(pixel_size))
+
+    if do_dose_weighting and dose_per_frame > 0.0:
+        doses_300 = equivalent_300kv_doses(
+            n_frames, dose_per_frame, voltage, pre_exposure=pre_exposure, midpoint=False
+        )
+        H_dose = grant_grigorieff_amp(k_inv_ang, doses_300).astype(np.float64)
+    else:
+        H_dose = np.ones((n_frames, fft_size, fft_size // 2 + 1), dtype=np.float64)
+
+    out_dw = np.zeros((ny, nx), dtype=np.float64)
+    out_nodw = np.zeros((ny, nx), dtype=np.float64)
+    w_sum = np.zeros((ny, nx), dtype=np.float64)
+    sqrt_N = np.sqrt(float(n_frames))
+
+    for w in range(n_tiles):
+        c0y = int(c0y_arr[w])
+        c0x = int(c0x_arr[w])
+        # Clip core intersection with [0, ny) x [0, nx)
+        iy0 = max(0, c0y)
+        iy1 = min(ny, c0y + hann_w)
+        ix0 = max(0, c0x)
+        ix1 = min(nx, c0x + hann_w)
+        sy0 = iy0 - c0y
+        sy1 = iy1 - c0y
+        sx0 = ix0 - c0x
+        sx1 = ix1 - c0x
+
+        # Extract per-frame integer-shifted tiles (N, fft_size, fft_size)
+        u_int = np.rint(u_nw[:, w, :]).astype(np.int32)  # (N, 2)
+        u_frac = u_nw[:, w, :] - u_int.astype(np.float64)  # (N, 2) in [-0.5, 0.5]
+
+        stack = np.empty((n_frames, fft_size, fft_size), dtype=np.float32)
+        for t in range(n_frames):
+            ty = c0y - pad + int(u_int[t, 1])
+            tx = c0x - pad + int(u_int[t, 0])
+            stack[t] = _extract_clamped_tile(frames[t : t + 1], ty, tx, fft_size)[0]
+
+        F_stack = np.fft.rfft2(stack, axes=(-2, -1))  # (N, fft_size, fft_size//2+1)
+
+        # Apply fractional phase ramp and accumulate both noDW and blur-aware BLUE/Wiener DW
+        acc_nodw = np.zeros(F_stack.shape[1:], dtype=np.complex128)
+        acc_dw = np.zeros(F_stack.shape[1:], dtype=np.complex128)
+        H2_sum = np.zeros(F_stack.shape[1:], dtype=np.float64)
+
+        for t in range(n_frames):
+            ph_x = 2.0 * np.pi * kx * u_frac[t, 0]
+            ph_y = 2.0 * np.pi * ky * u_frac[t, 1]
+            # Exact Hermitian-symmetric Fourier shift (real cos at Nyquist kx=0.5 / ky=-0.5)
+            mx = np.exp(1j * ph_x)
+            mx[:, -1] = np.cos(np.pi * u_frac[t, 0])
+            my = np.exp(1j * ph_y)
+            my[fft_size // 2, :] = np.cos(np.pi * u_frac[t, 1])
+            shifted = F_stack[t] * (my * mx)
+            acc_nodw += shifted
+
+            H_t = H_dose[t]
+            if use_velocity_blur:
+                kv = kx * v_nw[t, w, 0] + ky * v_nw[t, w, 1]
+                H_t = H_t * np.sinc(kv)
+            if use_uncertainty_envelope and Sigma_theta is not None:
+                c00 = cov_nw[t, w, 0, 0]
+                c01 = cov_nw[t, w, 0, 1]
+                c11 = cov_nw[t, w, 1, 1]
+                quad = kx * kx * c00 + 2.0 * kx * ky * c01 + ky * ky * c11
+                H_t = H_t * np.exp(-2.0 * (np.pi**2) * np.maximum(0.0, quad))
+
+            acc_dw += H_t * shifted
+            H2_sum += H_t * H_t
+
+        # White-noise-preserving BLUE/Wiener normalization
+        acc_dw = acc_dw * (sqrt_N / np.sqrt(H2_sum + 1e-12))
+
+        tile_nodw = np.fft.irfft2(acc_nodw, s=(fft_size, fft_size))[
+            pad : pad + hann_w, pad : pad + hann_w
+        ]
+        tile_dw = np.fft.irfft2(acc_dw, s=(fft_size, fft_size))[
+            pad : pad + hann_w, pad : pad + hann_w
+        ]
+
+        win_sub = syn_win[sy0:sy1, sx0:sx1]
+        out_nodw[iy0:iy1, ix0:ix1] += win_sub * tile_nodw[sy0:sy1, sx0:sx1]
+        out_dw[iy0:iy1, ix0:ix1] += win_sub * tile_dw[sy0:sy1, sx0:sx1]
+        w_sum[iy0:iy1, ix0:ix1] += win_sub
+
+    w_safe = np.maximum(w_sum, 1e-12)
+    out_nodw = (out_nodw / w_safe).astype(np.float32)
+    out_dw = (out_dw / w_safe).astype(np.float32)
+    cov_mask = compute_coverage_mask(basis, theta, gauge=gauge)
+
+    return Stage3Result(
+        micrograph_dw=out_dw,
+        micrograph_nodw=out_nodw,
+        coverage_mask=cov_mask,
+        tile_fft_size=fft_size,
+        tile_stride=stride,
+        n_tiles=n_tiles,
+    )
+
+
+def run_stage3_reconstruct(
+    frames: np.ndarray,
+    basis: DisplacementBasis,
+    theta: np.ndarray,
+    Sigma_theta: Optional[np.ndarray],
+    pixel_size: float = 0.885,
+    voltage: float = 300.0,
+    dose_per_frame: float = 1.0,
+    pre_exposure: float = 0.0,
+    do_dose_weighting: bool = True,
+    use_velocity_blur: bool = True,
+    use_uncertainty_envelope: bool = True,
+    gauge: Literal["centroid", "frame0"] = "centroid",
+    fft_size: int = 256,
+    pad: int = 32,
+    cuda_backend=None,
+) -> Stage3Result:
+    """Dispatch Stage 3 reconstruction to CUDA backend if available, else CPU."""
+    if cuda_backend is not None:
+        return cuda_backend.reconstruct_single_pass(
+            frames=frames,
+            basis=basis,
+            theta=theta,
+            Sigma_theta=Sigma_theta,
+            pixel_size=pixel_size,
+            voltage=voltage,
+            dose_per_frame=dose_per_frame,
+            pre_exposure=pre_exposure,
+            do_dose_weighting=do_dose_weighting,
+            use_velocity_blur=use_velocity_blur,
+            use_uncertainty_envelope=use_uncertainty_envelope,
+            gauge=gauge,
+            fft_size=fft_size,
+            pad=pad,
+        )
+    return reconstruct_single_pass_cpu(
+        frames=frames,
+        basis=basis,
+        theta=theta,
+        Sigma_theta=Sigma_theta,
+        pixel_size=pixel_size,
+        voltage=voltage,
+        dose_per_frame=dose_per_frame,
+        pre_exposure=pre_exposure,
+        do_dose_weighting=do_dose_weighting,
+        use_velocity_blur=use_velocity_blur,
+        use_uncertainty_envelope=use_uncertainty_envelope,
+        gauge=gauge,
+        fft_size=fft_size,
+        pad=pad,
+    )

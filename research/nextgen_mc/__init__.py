@@ -13,6 +13,13 @@ Architecture:
   BLUE/Wiener frame combination and temporal coverage mask.
 """
 
+import os as _os
+
+# Avoid OpenBLAS/OMP thread-pool futex thrashing on small Stage 0/2 linear solves
+# under tight CPU affinity caps alongside the C++ ingest pool.
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    _os.environ.setdefault(_v, "1")
+
 from .pipeline import MotionCorrConfig, MotionCorrResult, run_motion_correction
 
 __all__ = ["MotionCorrConfig", "MotionCorrResult", "run_motion_correction"]

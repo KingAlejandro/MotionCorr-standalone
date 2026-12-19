@@ -156,6 +156,23 @@ def _solve_pairwise_irls_huber(
     return u
 
 
+def _build_stage0_pairs(n_frames: int, band: int = 6) -> List[Tuple[int, int]]:
+    """Build banded + long-range anchor edge set for Stage 0 pairwise correlation."""
+    pair_set = set()
+    eff_band = min(band, n_frames - 1)
+    for i in range(n_frames):
+        for step in range(1, eff_band + 1):
+            if i + step < n_frames:
+                pair_set.add((i, i + step))
+    anchor_step = max(eff_band + 1, n_frames // 5)
+    for i in range(0, n_frames, max(1, n_frames // 8)):
+        for j in range(i + anchor_step, n_frames, anchor_step):
+            pair_set.add((i, j))
+    if n_frames > 2:
+        pair_set.add((0, n_frames - 1))
+    return sorted(pair_set)
+
+
 def _pairwise_pyramid_level(
     frames: np.ndarray,
     ds: int,
@@ -191,20 +208,7 @@ def _pairwise_pyramid_level(
     bp[0, 0] = 0.0
     bp = bp.astype(np.float32)
 
-    # Build banded + long-range anchor edge set
-    pair_set = set()
-    eff_band = min(band, n_frames - 1)
-    for i in range(n_frames):
-        for step in range(1, eff_band + 1):
-            if i + step < n_frames:
-                pair_set.add((i, i + step))
-    anchor_step = max(eff_band + 1, n_frames // 5)
-    for i in range(0, n_frames, max(1, n_frames // 8)):
-        for j in range(i + anchor_step, n_frames, anchor_step):
-            pair_set.add((i, j))
-    if n_frames > 2:
-        pair_set.add((0, n_frames - 1))
-    pairs = sorted(pair_set)
+    pairs = _build_stage0_pairs(n_frames, band=band)
 
     deltas = np.zeros((len(pairs), 2), dtype=np.float64)
     weights = np.zeros(len(pairs), dtype=np.float64)
@@ -423,15 +427,140 @@ def _refine_global_fourier(
     return u, actual_iters
 
 
+def _refine_global_fourier_resident(
+    cuda_session,
+    init_shifts: np.ndarray,
+    ny: int,
+    nx: int,
+    ds_in: int,
+    ny_d: int,
+    nx_d: int,
+    pixel_size: float,
+    gauge_weights: np.ndarray,
+    k_max: float = 0.16,
+    n_iters: int = 8,
+) -> Tuple[np.ndarray, int]:
+    """GPU-resident continuous Fourier leave-one-out refinement matching _refine_global_fourier."""
+    n_frames = cuda_session.n_frames
+    ds = int(ds_in)
+    do_extra_ds2 = min(ny_d, nx_d) > 640
+    if do_extra_ds2:
+        wy, wx = ny_d // 2, nx_d // 2
+        ds *= 2
+    else:
+        wy, wx = ny_d, nx_d
+    if ds >= 4:
+        k_max = min(k_max, 0.45 / float(ds))
+
+    ky_full = np.fft.fftfreq(wy) / float(ds)
+    kx_full = np.fft.rfftfreq(wx) / float(ds)
+    kx_idx = np.ascontiguousarray(np.nonzero(kx_full <= k_max)[0], dtype=np.int32)
+    ky_idx = np.ascontiguousarray(np.nonzero(np.abs(ky_full) <= k_max)[0], dtype=np.int32)
+    nky, nkx = len(ky_idx), len(kx_idx)
+
+    kx = kx_full[kx_idx][None, :].astype(np.float32)
+    ky = ky_full[ky_idx][:, None].astype(np.float32)
+    kx2d = np.ascontiguousarray(np.broadcast_to(kx, (nky, nkx)).ravel(), dtype=np.float32)
+    ky2d = np.ascontiguousarray(np.broadcast_to(ky, (nky, nkx)).ravel(), dtype=np.float32)
+    k2 = (kx * kx + ky * ky).astype(np.float64)
+
+    u = init_shifts.astype(np.float64).copy()
+    u -= np.sum(gauge_weights[:, None] * u, axis=0, keepdims=True)
+
+    S_cross, N_pow = cuda_session.stage0_fine_prepare(
+        do_extra_ds2=do_extra_ds2,
+        ky_idx=ky_idx,
+        kx_idx=kx_idx,
+        kx_flat=kx2d,
+        ky_flat=ky2d,
+        u_init=u,
+    )
+    S_cross = S_cross.reshape(nky, nkx)
+    N_pow = N_pow.reshape(nky, nkx)
+
+    k_mag = np.sqrt(k2)
+    dk = 1.0 / float(min(ny, nx))
+    n_bins = max(8, int(np.ceil(k_max / (2.0 * dk))))
+    bin_idx = np.clip((k_mag / k_max * n_bins).astype(np.int32), 0, n_bins - 1)
+    cnt = np.bincount(bin_idx.ravel(), minlength=n_bins).astype(np.float64)
+    S_rad = np.bincount(bin_idx.ravel(), weights=S_cross.ravel(), minlength=n_bins) / np.maximum(cnt, 1.0)
+    N_rad = np.bincount(bin_idx.ravel(), weights=N_pow.ravel(), minlength=n_bins) / np.maximum(cnt, 1.0)
+    se = N_rad / np.sqrt(np.maximum(cnt, 1.0) * max(1.0, n_frames * (n_frames - 1) / 2.0))
+    S_rad = np.maximum(0.0, S_rad - 1.5 * se)
+    N_rad = np.maximum(N_rad, 1e-12)
+
+    S_2d = S_rad[bin_idx]
+    N_2d = N_rad[bin_idx]
+    W_lik = S_2d / (N_2d * (N_2d + n_frames * S_2d))
+
+    k_hp = max(pixel_size / 500.0, 2.0 / float(min(ny, nx)))
+    hp = 1.0 - np.exp(-k2 / (2.0 * k_hp * k_hp))
+    W_lik *= hp
+    c_mult = np.ones_like(W_lik)
+    c_mult[:, 0] = 0.5
+    W_eff = (W_lik * c_mult).astype(np.float64)
+    W_kx = (-4.0 * np.pi * W_eff * kx).astype(np.float32)
+    W_ky = (-4.0 * np.pi * W_eff * ky).astype(np.float32)
+
+    G_info = np.zeros((2, 2), dtype=np.float64)
+    WS = W_eff * S_2d
+    G_info[0, 0] = 8.0 * np.pi**2 * float(np.sum(WS * kx * kx))
+    G_info[0, 1] = 8.0 * np.pi**2 * float(np.sum(WS * kx * ky))
+    G_info[1, 0] = G_info[0, 1]
+    G_info[1, 1] = 8.0 * np.pi**2 * float(np.sum(WS * ky * ky))
+
+    if float(np.trace(G_info)) <= 1e-12:
+        return u, 0
+
+    H_block = max(1.0, float(n_frames - 1)) * G_info + 1e-6 * np.eye(2)
+    H_inv = np.linalg.inv(H_block)
+
+    cuda_session.stage0_fine_set_weights(W_eff, W_kx, W_ky)
+    obj, grad = cuda_session.stage0_fine_eval(u)
+
+    actual_iters = 0
+    for it in range(n_iters):
+        actual_iters = it + 1
+        step = grad @ H_inv.T
+        step -= np.sum(gauge_weights[:, None] * step, axis=0, keepdims=True)
+        max_step = float(np.max(np.hypot(step[:, 0], step[:, 1])))
+        if max_step < 1e-4:
+            break
+        if max_step > 3.0:
+            step *= 3.0 / max_step
+
+        alpha = 1.0
+        accepted = False
+        for _ in range(6):
+            u_try = u + alpha * step
+            u_try -= np.sum(gauge_weights[:, None] * u_try, axis=0, keepdims=True)
+            obj_try, grad_try = cuda_session.stage0_fine_eval(u_try)
+            if obj_try >= obj - 1e-9:
+                u, obj, grad = u_try, obj_try, grad_try
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            break
+
+    return u, actual_iters
+
+
 def run_stage0_global(
-    frames: np.ndarray,
+    frames: Optional[np.ndarray],
     pixel_size: float = 0.885,
     gauge_weights: Optional[np.ndarray] = None,
     do_fine_refine: bool = True,
     cuda_backend=None,
 ) -> Stage0Result:
     """Run Stage 0 coarse-to-fine robust global capture."""
-    n_frames, ny, nx = frames.shape
+    if frames is not None:
+        n_frames, ny, nx = frames.shape
+    elif cuda_backend is not None:
+        n_frames, ny, nx = cuda_backend.n_frames, cuda_backend.ny, cuda_backend.nx
+    else:
+        raise ValueError("Either frames or a resident cuda_backend must be provided")
+
     if gauge_weights is None:
         gauge_weights = np.full(n_frames, 1.0 / n_frames, dtype=np.float64)
     else:
@@ -440,6 +569,59 @@ def run_stage0_global(
 
     min_dim = min(ny, nx)
     ds = 4 if min_dim >= 1536 else (2 if min_dim >= 512 else 1)
+
+    # Full GPU-resident Stage 0 path (zero full-frame D2H/H2D, GPU fine Fourier LOO!)
+    can_gpu_stage0 = (
+        cuda_backend is not None
+        and hasattr(cuda_backend, "stage0_pairwise_resident")
+        and ((ds > 1) or (nx % 2 == 0))
+    )
+    if can_gpu_stage0:
+        pairs = _build_stage0_pairs(n_frames, band=min(6, n_frames - 1))
+        pair_i = np.array([p[0] for p in pairs], dtype=np.int32)
+        pair_j = np.array([p[1] for p in pairs], dtype=np.int32)
+        dx, dy, psr, ny_d, nx_d = cuda_backend.stage0_pairwise_resident(
+            ds=ds,
+            pixel_size=pixel_size,
+            pair_i=pair_i,
+            pair_j=pair_j,
+        )
+        deltas = np.stack([dx * float(ds), dy * float(ds)], axis=-1)
+        weights = np.maximum(0.05, psr)
+        u_coarse = _solve_pairwise_irls_huber(
+            n_frames=n_frames,
+            pairs=pairs,
+            deltas=deltas,
+            base_weights=weights,
+            gauge_weights=gauge_weights,
+            huber_delta=max(0.75, 0.5 * ds),
+        )
+        if do_fine_refine:
+            u_fine, n_fine_iters = _refine_global_fourier_resident(
+                cuda_session=cuda_backend,
+                init_shifts=u_coarse,
+                ny=ny,
+                nx=nx,
+                ds_in=ds,
+                ny_d=ny_d,
+                nx_d=nx_d,
+                pixel_size=pixel_size,
+                gauge_weights=gauge_weights,
+            )
+        else:
+            u_fine, n_fine_iters = u_coarse.copy(), 0
+        return Stage0Result(
+            shifts=u_fine,
+            coarse_shifts=u_coarse,
+            pyramid_factor=ds,
+            n_pairs=len(pairs),
+            n_fine_iters=n_fine_iters,
+        )
+
+    if frames is None:
+        # Resident-only input the GPU path cannot take (ds == 1 with odd width):
+        # fetch the session's preprocessed frames once and use the host path.
+        frames = cuda_backend.get_frames_f32()
 
     # Downsample ONCE (on GPU if cuda_backend supports it, else CPU)
     if cuda_backend is not None and ds > 1 and hasattr(cuda_backend, "downsample_frames"):

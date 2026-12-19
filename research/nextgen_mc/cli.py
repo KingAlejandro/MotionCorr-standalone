@@ -1,14 +1,29 @@
-"""Command-line interface for nextgen_mc."""
+"""Command-line interface and overlapped multi-movie driver for nextgen_mc."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from .io import load_movie, parse_movies_star, write_mrc_2d
-from .pipeline import MotionCorrConfig, run_motion_correction
+# Prevent OpenBLAS/MKL/OMP thread-pool futex thrashing on tiny 300x300 solves
+# when running alongside the C++ ingest pool under tight CPU affinity caps.
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+
+import numpy as np
+
+from .io import load_movie, parse_movies_star, read_mrc, transform_gain, write_mrc_2d
+from .pipeline import (
+    MotionCorrConfig,
+    run_motion_correction,
+    run_motion_correction_on_session,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,7 +50,307 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--no_fixed_pattern", action="store_true")
     ap.add_argument("--no_velocity_blur", action="store_true")
+    ap.add_argument("--ingest_threads", type=int, default=0, help="C++ native ingest worker threads (0=auto)")
+    ap.add_argument("--no_prefetch", action="store_true", help="Disable 1-movie background ingest prefetch")
     return ap
+
+
+def _write_movie_outputs(
+    outdir: Path,
+    stem: str,
+    pixel_size: float,
+    dose_weighting: bool,
+    save_noDW: bool,
+    micrograph_dw: Optional[np.ndarray],
+    micrograph_nodw: Optional[np.ndarray],
+    coverage_mask: Optional[np.ndarray],
+    b_mot_grid: np.ndarray,
+    rec: Dict[str, object],
+    stats: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
+    backend=None,
+) -> None:
+    """Write per-movie MRC outputs and JSON metadata (runs on async writer thread)."""
+    writer = backend.write_mrc_2d_fast if (backend is not None and hasattr(backend, "write_mrc_2d_fast")) else write_mrc_2d
+    st = stats or {}
+    if micrograph_dw is not None and dose_weighting:
+        writer(outdir / f"{stem}_DW.mrc", micrograph_dw, pixel_size=pixel_size, stats=st.get("dw"))
+    if micrograph_nodw is not None and (save_noDW or not dose_weighting):
+        writer(outdir / f"{stem}.mrc", micrograph_nodw, pixel_size=pixel_size, stats=st.get("nodw"))
+    if coverage_mask is not None:
+        writer(outdir / f"{stem}_coverage.mrc", coverage_mask, pixel_size=pixel_size, stats=st.get("cov"))
+    writer(outdir / f"{stem}_Bmot.mrc", b_mot_grid, pixel_size=pixel_size, stats=None)
+    (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
+
+
+def _output_stems(movie_paths: List[Path]) -> List[str]:
+    """Unique output stem per input movie, in input order.
+
+    A basename shared by several movies is prefixed with its parent directory name
+    (dose1-s00/movie.mrcs -> dose1-s00_movie). Any name that still collides, including
+    with another movie's plain stem (a/movie vs a_movie), gets a numeric suffix, so
+    distinct movies can never overwrite each other's products.
+    """
+    counts: Dict[str, int] = {}
+    for mp in movie_paths:
+        counts[mp.stem] = counts.get(mp.stem, 0) + 1
+    wanted = [f"{mp.parent.name}_{mp.stem}" if counts[mp.stem] > 1 else mp.stem for mp in movie_paths]
+    taken = set()
+    out: List[str] = []
+    for w in wanted:
+        name, k = w, 2
+        while name in taken:
+            name, k = f"{w}_{k}", k + 1
+        taken.add(name)
+        out.append(name)
+    return out
+
+
+def run_movie_batch_cuda(
+    movie_paths: Sequence[Path],
+    outdir: Path,
+    cfg: MotionCorrConfig,
+    apix: float,
+    voltage: float,
+    dose_per_frame: float,
+    pre_exposure: float = 0.0,
+    gain_path: Optional[Path] = None,
+    gain_rot: int = 0,
+    gain_flip: int = 0,
+    skip_defect: bool = False,
+    save_noDW: bool = False,
+    ingest_threads: int = 0,
+    enable_prefetch: bool = True,
+    quiet: bool = False,
+) -> List[Dict[str, object]]:
+    """Overlapped multi-movie CUDA driver:
+    - C++ 2-slot pinned host prefetcher (Movie n+1)
+    - Resident MovieSession with cached cuFFT plans, gain, H_dose & buffers (Movie n)
+    - Bounded async output writer for MRCs & JSON (Movie n-1)
+    """
+    from .cuda.wrapper import get_cuda_backend
+
+    backend = get_cuda_backend(device_id=cfg.device_id)
+    if backend is None:
+        raise RuntimeError("CUDA backend libnextgen_mc_cuda.so not available")
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    n_movies = len(movie_paths)
+    if n_movies == 0:
+        return []
+    out_stems = _output_stems(movie_paths)
+
+    gain_2d = None
+    if gain_path is not None:
+        gain_arr, _ = read_mrc(Path(gain_path))
+        gain_2d = transform_gain(gain_arr, gain_rot=gain_rot, gain_flip=gain_flip)
+
+    ingest_pool = backend.create_ingest_pool(n_threads=ingest_threads)
+    ingest_pool.set_direct_mrc(True)
+    session = backend.create_resident_session(use_pinned_output_ring=True)
+    writer_pool = ThreadPoolExecutor(max_workers=2)
+    pending_writes: deque[Future] = deque()
+    records: List[Dict[str, object]] = []
+    use_prefetch = bool(enable_prefetch and n_movies > 1)
+    prefetch_in_flight = False
+    async_h2d_in_flight = False
+    next_prefetched_apix: float = float(apix)
+    next_io_wait_sec: float = 0.0
+
+    try:
+        if gain_2d is not None:
+            session.set_gain(gain_2d)
+
+        # Kick off Movie 0 immediately
+        if use_prefetch:
+            ingest_pool.prefetch_start(movie_paths[0], first_frame=1, last_frame=-1, slot_idx=0)
+            prefetch_in_flight = True
+
+        for idx, mpath in enumerate(movie_paths):
+            t_movie_start = time.perf_counter()
+            slot_cur = idx & 1
+            movie_apix = float(apix)
+            n_hot = 0
+
+            # 1 & 2. Obtain decoded host movie & load onto GPU (either finish overlapped H2D
+            #        that ran concurrently with previous movie's Stage 3, or synchronous load)
+            if async_h2d_in_flight:
+                t_io = next_io_wait_sec
+                movie_apix = next_prefetched_apix
+                t_up0 = time.perf_counter()
+                n_hot = session.finish_async_load_host_movie(clean_hot=(not skip_defect))
+                async_h2d_in_flight = False
+                t_upload = time.perf_counter() - t_up0
+            else:
+                t_io0 = time.perf_counter()
+                hm = None
+                fallback_movie = None
+                try:
+                    if prefetch_in_flight:
+                        hm = ingest_pool.prefetch_wait()
+                        prefetch_in_flight = False
+                    else:
+                        hm = ingest_pool.read_sync(mpath, first_frame=1, last_frame=-1, slot_idx=slot_cur)
+                    if movie_apix <= 0 and hm.pixel_size > 0:
+                        movie_apix = float(hm.pixel_size)
+                except Exception:
+                    prefetch_in_flight = False
+                    hm = None
+                    fallback_movie = load_movie(
+                        mpath,
+                        gain_path=gain_path,
+                        gain_rot=gain_rot,
+                        gain_flip=gain_flip,
+                        pixel_size=apix,
+                        voltage=voltage,
+                        dose_per_frame=dose_per_frame,
+                        pre_exposure=pre_exposure,
+                        skip_defect=skip_defect,
+                        use_native=False,
+                    )
+                    movie_apix = fallback_movie.pixel_size
+                    n_hot = fallback_movie.hot_pixel_count
+                t_io = time.perf_counter() - t_io0
+
+                t_up0 = time.perf_counter()
+                if hm is not None:
+                    if gain_2d is not None and (hm.ny, hm.nx) != gain_2d.shape:
+                        raise ValueError(
+                            f"Gain shape {gain_2d.shape} does not match movie frame shape {(hm.ny, hm.nx)}"
+                        )
+                    n_hot = session.load_host_movie(
+                        hm,
+                        apply_gain=(gain_2d is not None),
+                        clean_hot=(not skip_defect),
+                    )
+                else:
+                    session.load_frames_f32(fallback_movie.frames, apply_gain=False, clean_hot=False)
+                t_upload = time.perf_counter() - t_up0
+
+            # 3. Current host slot is now free: launch Movie n+1 C++ decode into alternate slot
+            #    while GPU executes Stages 0..2 for Movie n!
+            if use_prefetch and (idx + 1) < n_movies:
+                slot_next = (idx + 1) & 1
+                ingest_pool.prefetch_start(
+                    movie_paths[idx + 1], first_frame=1, last_frame=-1, slot_idx=slot_next
+                )
+                prefetch_in_flight = True
+
+            # Hook invoked right before Stage 2 of Movie n (Stage 2 only uses Stage 1's
+            # cropped tile spectra and never reads d_frames): start Movie n+1's async H2D
+            # + unpack + gain onto the alternate GPU frame bank concurrently with Stage 2!
+            def _kick_next_async_h2d() -> None:
+                nonlocal prefetch_in_flight, async_h2d_in_flight, next_prefetched_apix, next_io_wait_sec
+                if not prefetch_in_flight:
+                    return
+                t_w0 = time.perf_counter()
+                try:
+                    hm_next = ingest_pool.prefetch_wait()
+                    prefetch_in_flight = False
+                    next_io_wait_sec = time.perf_counter() - t_w0
+                    next_prefetched_apix = float(apix)
+                    if next_prefetched_apix <= 0 and hm_next.pixel_size > 0:
+                        next_prefetched_apix = float(hm_next.pixel_size)
+                    if gain_2d is not None and (hm_next.ny, hm_next.nx) != gain_2d.shape:
+                        raise ValueError(
+                            f"Gain shape {gain_2d.shape} does not match movie frame shape {(hm_next.ny, hm_next.nx)}"
+                        )
+                    session.begin_async_load_host_movie(hm_next, apply_gain=(gain_2d is not None))
+                    async_h2d_in_flight = True
+                except Exception:
+                    # Leave fallback to the top of iteration idx+1
+                    prefetch_in_flight = False
+                    async_h2d_in_flight = False
+
+            # Ensure at most 3 pending writes so the 4-slot output ring never collides
+            while len(pending_writes) >= 4:
+                pending_writes.popleft().result()
+
+            # 4. Run Stages 0..3 on resident GPU session.
+            # Overlap scheduling: uncompressed MRC has ~0 ms host decode and ~180 ms H2D, so
+            # start Movie n+1 H2D before Stage 2; compressed TIFF has ~100 ms host decode and
+            # ~18 ms uint16 H2D, so let decode finish across Stages 0..2 and start H2D before Stage 3.
+            _next_is_mrc = (
+                use_prefetch
+                and (idx + 1) < n_movies
+                and movie_paths[idx + 1].suffix.lower() in (".mrc", ".mrcs")
+            )
+            _next_is_other = (
+                use_prefetch
+                and (idx + 1) < n_movies
+                and not _next_is_mrc
+            )
+            res = run_motion_correction_on_session(
+                session=session,
+                pixel_size=movie_apix,
+                voltage=voltage,
+                dose_per_frame=dose_per_frame,
+                pre_exposure=pre_exposure,
+                config=cfg,
+                upload_sec=t_upload,
+                frames=None,
+                on_before_stage2=_kick_next_async_h2d if _next_is_mrc else None,
+                on_before_stage3=_kick_next_async_h2d if _next_is_other else None,
+            )
+
+            # 5. Enqueue bounded async output writes (max 2 in flight)
+            rec = res.summary_dict()
+            rec["movie"] = str(mpath)
+            rec["hot_pixel_count"] = int(n_hot)
+            rec["io_sec"] = float(t_io)
+            rec["wall_sec"] = float(time.perf_counter() - t_movie_start)
+            records.append(rec)
+
+            stem = out_stems[idx]
+            if res.stage3 is not None:
+                stats_copy = dict(session._last_stage3_stats)
+                fut = writer_pool.submit(
+                    _write_movie_outputs,
+                    outdir,
+                    stem,
+                    movie_apix,
+                    cfg.do_dose_weighting,
+                    save_noDW,
+                    res.stage3.micrograph_dw,
+                    res.stage3.micrograph_nodw,
+                    res.stage3.coverage_mask,
+                    res.stage2.b_mot_grid,
+                    rec,
+                    stats_copy,
+                    backend,
+                )
+                pending_writes.append(fut)
+            else:
+                (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
+
+            if not quiet:
+                print(
+                    f"[nextgen_mc:{res.backend}] {mpath.name}: "
+                    f"compute={res.timings_sec['total_compute']:.3f}s io={t_io:.3f}s "
+                    f"wall={rec['wall_sec']:.3f}s iters={res.stage2.n_iters} "
+                    f"alpha={res.stage2.alpha_local:.2g} B_mot={res.stage2.b_mot_mean:.3f} A^2",
+                    flush=True,
+                )
+
+        # Drain all pending async writes before returning
+        while pending_writes:
+            pending_writes.popleft().result()
+
+        (outdir / "run_summary.json").write_text(json.dumps(records, indent=2) + "\n")
+        return records
+    finally:
+        if prefetch_in_flight:
+            try:
+                ingest_pool.prefetch_cancel()
+            except Exception:
+                pass
+        for fut in pending_writes:
+            try:
+                fut.result()
+            except Exception:
+                pass
+        writer_pool.shutdown(wait=True)
+        session.destroy()
+        ingest_pool.close()
 
 
 def main() -> None:
@@ -63,8 +378,32 @@ def main() -> None:
         device_id=args.gpu,
     )
 
+    if cfg.use_cuda:
+        from .cuda.wrapper import get_cuda_backend
+
+        if get_cuda_backend(device_id=cfg.device_id) is not None:
+            run_movie_batch_cuda(
+                movie_paths=movie_paths,
+                outdir=args.outdir,
+                cfg=cfg,
+                apix=apix,
+                voltage=voltage,
+                dose_per_frame=args.dose_per_frame,
+                pre_exposure=args.preexposure,
+                gain_path=args.gainref,
+                gain_rot=args.gain_rot,
+                gain_flip=args.gain_flip,
+                skip_defect=args.skip_defect,
+                save_noDW=args.save_noDW,
+                ingest_threads=args.ingest_threads,
+                enable_prefetch=not args.no_prefetch,
+            )
+            return
+
+    # CPU fallback path
     records = []
-    for mpath in movie_paths:
+    out_stems = _output_stems(movie_paths)
+    for mpath, stem in zip(movie_paths, out_stems):
         t0 = time.perf_counter()
         movie = load_movie(
             mpath,
@@ -76,11 +415,11 @@ def main() -> None:
             dose_per_frame=args.dose_per_frame,
             pre_exposure=args.preexposure,
             skip_defect=args.skip_defect,
+            use_native=False,
         )
         t_io = time.perf_counter() - t0
         res = run_motion_correction(movie, cfg)
 
-        stem = mpath.stem
         if res.stage3 is not None:
             if args.dose_weighting:
                 write_mrc_2d(args.outdir / f"{stem}_DW.mrc", res.stage3.micrograph_dw, pixel_size=movie.pixel_size)

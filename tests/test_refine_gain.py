@@ -33,7 +33,7 @@ class TestRefineGain(unittest.TestCase):
         self.assertEqual(info["n_defect_zero"], 0)
         self.assertEqual(info["n_defect_outlier"], 0)
         self.assertFalse(info["wiener"]["any_active_weight"])
-        self.assertTrue(np.array_equal(g_ref, gain), "exact-gain output must be bit-identical")
+        self.assertTrue(np.array_equal(g_ref, gain), "exact-gain data array must be bit-identical")
 
     def test_broadband_low_snr_wiener_beats_baseline_and_unshrunk(self):
         rng = np.random.default_rng(20261219)
@@ -95,6 +95,22 @@ class TestRefineGain(unittest.TestCase):
         self.assertLess(ev["row_stripe_ratio"], 0.30)
         self.assertLess(ev["fp_power_ratio_all"], 0.15)
         self.assertLess(ev["total_var_delta"], 0.0)
+
+    def test_null_z_calibration(self):
+        rng = np.random.default_rng(314159)
+        shape = (64, 64)
+        z_col, z_row, z_rad = [], [], []
+        for _ in range(200):
+            res_a = rng.normal(0.0, 1.0, size=shape)
+            res_b = rng.normal(0.0, 1.0, size=shape)
+            _, info = rg.wiener_filter_2d(res_a, res_b, (10, 10), nbins=8, axis_wiener=True, z_gate=4.0)
+            z_col.append(info["axes"]["col_kx0"]["z_score"])
+            z_row.append(info["axes"]["row_ky0"]["z_score"])
+            z_rad.append(info["shells"]["z_score"][4])
+        for name, vals in (("col_kx0", z_col), ("row_ky0", z_row), ("radial_shell4", z_rad)):
+            sd = float(np.std(vals, ddof=1))
+            self.assertGreater(sd, 0.80, f"{name} z std too low: {sd:.3f}")
+            self.assertLess(sd, 1.20, f"{name} z std too high: {sd:.3f}")
 
     def test_mrc_roundtrip_and_stats(self):
         shape = (32, 48)

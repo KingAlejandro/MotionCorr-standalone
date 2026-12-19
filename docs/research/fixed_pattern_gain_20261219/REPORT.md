@@ -3,15 +3,15 @@
 ## Result
 
 - **Structure of the K2 fixed pattern (`explore.json`, 24 tutorial movies):** the 2.37 % RMS static multiplicative residual (`corr_odd_even = 0.1489`, linear in dose with slope `0.1718`, intercept `0.0403`) decomposes into three components:
-  1. **Unmasked dead/outlier pixels:** 2,442 pixels (0.017 % of the detector; 1,381 inside `y=[380,500], x=[3520,3630]`) record exact zero counts in every movie, plus ~1,780 persistent extreme outliers (`|mean_r| > 6.5 σ_MAD`). Together they carry **~31–33 %** of the total fixed-pattern variance (`corr = 0.995` across disjoint halves).
+  1. **Unmasked dead/outlier pixels:** 2,442 pixels (0.017 % of the detector; densest 128-bin histogram tile holds 714 px in `y=[397,529], x=[3445,3577]`, and 1,381 px fall inside `y=[380,500], x=[3520,3630]`) record exact zero counts in every movie, plus ~1,780 persistent extreme outliers (`|mean_r| > 6.5 σ_MAD`). Together they carry **~31–33 %** of the total fixed-pattern variance (`corr = 0.995` across disjoint halves).
   2. **Row/column stripes (`kx = 0`, `ky = 0`):** SNR `4.2×` (columns) and `1.7×` (rows).
   3. **Broadband per-pixel residual gain error:** **1.97 % RMS** flat across `k = 0.05–0.50` cyc/px in every detector quadrant (`corr_oe = 0.102–0.111`), with per-pixel SNR `~0.25` in the mean of 23 movies.
-- **Disjoint 2-fold CV (12 train / 12 test) of `tools/refine_gain.py`:** defect `gain=0` masking + separable row/column axis Wiener + off-axis radial Wiener with a 4σ null-SE gate cuts out-of-sample fixed-pattern power to **60.5 %** (`col` 35.2 %, `row` 27.7 %, `dVar = −0.000061`). Radial-only Wiener reaches **97.3 %**. Naive unshrunk division inflates fixed-pattern power to **592.1 %** (`dVar = +0.002984`). With 23 training movies (LOO), the estimator predicts **46.6 %** total fixed-pattern power removed.
-- **Unmasked dead pixels compress `MotionCorr` global trajectories by 5.2 % ± 0.2 % on 24/24 movies:** zeroing only the 2,442 exact-zero pixels (`dead_only`) stretches fitted global shifts by `1.0517 ± 0.0024` (range `1.033–1.070`, `rms = 0.314 px`, path `14.89 → 15.69 px`), and `wiener_gain` by `1.0529 ± 0.0026`. Independently maximizing cross-frame coherence of dead-masked frames (movies `00022`, `00035`) peaks at `1.03–1.05×` baseline's shifts across 30–3 Å.
+- **Disjoint 2-fold CV (12 train / 12 test) of `tools/refine_gain.py`:** defect `gain=0` masking + separable row/column axis Wiener + off-axis radial Wiener with a 4σ null-SE gate reduces out-of-sample fixed-pattern power to **60.5 % total** (including zeroing the defect pixels) and **87.7 % on clean non-defect pixels** (`col` 35.2 %, `row` 27.7 %, `dVar = −0.000061`). Radial-only Wiener reaches **97.3 %**. Naive unshrunk division inflates fixed-pattern power to **592.1 %** (`dVar = +0.002984`). With 23 training movies (LOO), the estimator predicts **46.6 %** total fixed-pattern power removed.
+- **Measured global trajectory scale change (24/24 movies):** zeroing only the 2,442 exact-zero dead pixels (`dead_only`) stretches fitted global shifts by **`1.0517 ± 0.0024`** (range `1.033–1.070`, `rms = 0.314 px`, path `14.89 → 15.69 px`), and `wiener_gain` by **`1.0529 ± 0.0026`**. *Inferred mechanism:* the unmasked dead-pixel cluster acts as a stationary zero-shift anchor in global FFT cross-correlation. On the 2 checked movies (`00022`, `00035`), independently maximizing cross-frame coherence of dead-masked frames peaks at `1.03–1.05×` baseline's shifts across 30–3 Å; however, particle poses were held fixed and `8–3 Å` SSNR did not improve (`0.9909 ± 0.0058`).
 - **RELION 5.0 3D reconstruction (matched 4,452 particles, `held22`, delete-one-movie jackknife SE):**
-  - `dead_only` and `wiener_gain` lift low/mid-res SSNR (`15–10 Å`: **+2.7 %**, `10–8 Å`: **+4.1 % / +4.5 %**), and are neutral to slightly negative in `8–3 Å` (`rho = 0.9909 ± 0.0058` and `0.9897 ± 0.0059`, ~1.6σ).
+  - `dead_only` and `wiener_gain` show higher per-shell median point estimates at low/mid resolution (`15–10 Å`: **+2.7 %**, `10–8 Å`: **+4.1 % / +4.5 %**; no jackknife SE computed per shell), and are neutral to slightly negative in `8–3 Å` (`rho = 0.9909 ± 0.0058` and `0.9897 ± 0.0059`, ~1.6σ).
   - `wiener_gain` vs `dead_only` is indistinguishable (`rho = 0.9997 ± 0.0008`). `wiener_radial` vs `baseline` is null (`0.9993 ± 0.0014`).
-  - `--local_interp cubic` stacks orthogonally: `+1.94 % ± 0.22 %` over `baseline` and `+1.93 % ± 0.35 %` over `wiener_gain` (`wiener_gain_cubic` `all24` `d143 = 3.186 Å` vs `3.218 Å` baseline/cubic; `held22` `dFSC 3.2 Å = +0.0113 ± 0.0061`).
+  - `--local_interp cubic` stacks orthogonally: `+1.94 % ± 0.22 %` over `baseline` and `+1.93 % ± 0.35 %` over `wiener_gain`. On the primary `held22` subset, `wiener_gain_cubic` gives `rho = 1.0056 ± 0.0066` vs `baseline`, `0.9903 ± 0.0075` vs `cubic`, `d143 = 3.154 vs 3.124 Å` (baseline/cubic), and `dFSC 3.2 Å = +0.0113 ± 0.0061` (secondary `all24` `d143` is `3.186 vs 3.218 Å`).
   - **`--empirical_dw` remains falsified** even with LOMO refined gain: `wiener_gain_emp` gives `rho = 0.7989 ± 0.0618` and `dFSC 3.5 Å = −0.2155 ± 0.0267` vs `baseline` (`0.8365 ± 0.0393` vs `wiener_gain`). The remaining ~53 % fixed-pattern power (mostly broadband 1.87 % RMS per-pixel residual) still dominates high-frequency cross-frame power (`median dB(f1) = +145.4 Å²` vs `+150.5 Å²` in Wave 2B; `median dB(f24) = −74.3 Å²` vs `−70.4 Å²`).
 - **Defaults are unchanged.** `src/` is unmodified; `tools/refine_gain.py` is standalone and opt-in.
 
@@ -21,11 +21,12 @@ Added `tools/refine_gain.py` (subcommands `sums`, `build`, `check`) and `tests/t
 
 Key invariants:
 - Defect pixels (`mean_raw == 0` or `|mean_r| > 6.5 σ_MAD`, estimated strictly from training movies) are written as `gain = 0` so MotionCorr's existing `defect_premask` (`src/motioncorr_runner.cpp:2056`) replaces them from valid neighbors.
-- Separate scalar Wiener filters handle `kx = 0` (columns) and `ky = 0` (rows); radial shells handle off-axis modes. Every group is gated against its analytical null SE under H₀ (`--z-gate 4.0`).
+- Separate scalar Wiener filters handle `kx = 0` (columns) and `ky = 0` (rows); radial shells handle off-axis modes. Every group is gated against its exact Parseval null SE under H₀ (`se_null = sqrt(half_scale * w_sum) * n_mean`, `--z-gate 4.0`). This accounts for conjugate-paired bins on `kx = 0` and `kx = nx/2` and purely real DC/Nyquist bins.
 - `build --mode loo` builds strictly out-of-sample gains and reports unbiased disjoint 2-fold CV statistics.
 
-Unit tests (`tests/test_refine_gain.py`, Python + NumPy, 0.32 s on `4GPUs`):
-- Exact `gain = 1.0` negative control: `exact_identity = True`, 0 defects masked, output bit-identical to input.
+Unit tests (`tests/test_refine_gain.py`, Python + NumPy, 0.44 s on `4GPUs`):
+- Exact `gain = 1.0` negative control: `exact_identity = True`, 0 defects masked, output data array bit-identical to input (MRC header min/max/mean/rms fields are recomputed on write).
+- Null z-score calibration (200 trials at `64×64`): `col_kx0`, `row_ky0`, and radial shell z-score std are all within `[0.80, 1.20]` (400-trial check: `1.049`, `1.085`, `1.024` at `64×64`; `1.141`, `1.098`, `1.052` at `63×65`).
 - 2.5 % broadband low-SNR positive control (16 train / 16 test): Wiener strictly reduces out-of-sample fixed-pattern power and total variance; `--no-shrink` strictly increases both.
 - Dead cluster + row/column stripes positive control: dead cluster zeroed, `col_stripe_ratio < 0.30`, `row_stripe_ratio < 0.30`, `fp_power_ratio_all < 0.15`, `total_var_delta < 0`.
 - MRC header/stats round-trip.
@@ -46,7 +47,7 @@ Note on `fp_diag.py` (detector-coordinate cross-frame power with zero-gain pixel
 
 ## Real data: 7-arm RELION 5.0 3D benchmark
 
-Hardware: `4GPUs`, GPU 1 (A100 80GB, `GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d`), CPUs 24–47, binary `wave2B/build-final/motioncorr` (SHA-256 `ebc0fbdb…`, built from `origin/feat/empirical-dw-and-cubic-warp-20261218`). Common flags: `--use_own --gpu 0 --j 8 --dose_weighting --dose_per_frame 1.277 --patch_x 5 --patch_y 5 --bfactor 150`. Downstream: CTFFIND 4.1, matched 4,452 particles, `relion_reconstruct --ctf --sym D2 --pad 2`, `relion_postprocess --auto_bfac` (288 half-maps, 144 postprocess runs).
+Hardware: `4GPUs`, GPU 1 (A100 80GB, `GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d`), CPUs 24–47, binary `wave2B/build-final/motioncorr` (SHA-256 `ebc0fbdb16484deb2c64729ea31b0897686231373fc4024df989dfb44ced6f6a`, built from `origin/feat/empirical-dw-and-cubic-warp-20261218` at commit `ff941e04bf1cf4d3e7a3e4aa5d8aa590e502a342`). Common flags: `--use_own --gpu 0 --j 8 --dose_weighting --dose_per_frame 1.277 --patch_x 5 --patch_y 5 --bfactor 150`. Downstream: CTFFIND 4.1, matched 4,452 particles, `relion_reconstruct --ctf --sym D2 --pad 2`, `relion_postprocess --auto_bfac` (288 half-maps, 144 postprocess runs for the 6-arm batch plus 48/24 for `dead_only`).
 
 Paired against `baseline` (`held22` primary ± delete-one-movie jackknife SE):
 
@@ -69,6 +70,8 @@ Per-shell median SSNR ratio vs `baseline` (`held22`):
 | `wiener_gain` | 1.006 | **1.027** | **1.045** | 0.996 | 1.000 | 0.990 | 0.986 | 0.986 | 0.971 | 0.994 | 0.969 |
 | `wiener_gain_cubic` | 1.007 | **1.032** | **1.047** | 0.999 | 1.011 | 1.005 | 1.011 | 1.021 | 0.996 | 1.055 | 1.018 |
 | `wiener_gain_emp` | 1.000 | 1.005 | 1.001 | 0.926 | 0.924 | 0.861 | 0.731 | 0.544 | 0.389 | 0.442 | 0.378 |
+
+Note: the `15–10 Å` and `10–8 Å` gains above are per-shell median point estimates without jackknife SE. The benchmark runs were generated before the `rfft2` conjugate-symmetry null-SE fix in `tools/refine_gain.py` (which only affects the 4σ null gate; real K2 `col_kx0` and `row_ky0` groups sit far above 4σ, so the generated MRC gains are unaffected).
 
 Global trajectories (24 movies, paired against `baseline`):
 

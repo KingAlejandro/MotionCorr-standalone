@@ -153,13 +153,19 @@ def halfplane_weight(shape: tuple[int, int]) -> np.ndarray:
     return np.broadcast_to(w[None, :], (shape[0], nfx))
 
 
-def _group_wiener(cross_sum: float, noise_sum: float, w_sum: float, w2_sum: float,
+def _group_wiener(cross_sum: float, noise_sum: float, w_sum: float,
                   half_scale: float, z_gate: float) -> tuple[float, float, float]:
-    """Return (weight, z_score, se_null) for a spectral group under H0."""
+    """Return (weight, z_score, se_null) for a spectral group under H0.
+
+    By Parseval symmetry over an orthogonal real subspace spanning ``w_sum``
+    full-DFT bins, Var_H0(sum w_m c_m) = half_scale * w_sum * n_mean^2.
+    Using ``w_sum`` (instead of 0.5 * sum w_m^2) handles conjugate-paired bins
+    on kx = 0 and kx = nx/2 as well as purely real DC/Nyquist bins exactly.
+    """
     if w_sum <= 0.0 or noise_sum <= 0.0:
         return 0.0, 0.0, 0.0
     n_mean = noise_sum / w_sum
-    se_null = np.sqrt(0.5 * half_scale * w2_sum) * n_mean
+    se_null = np.sqrt(half_scale * w_sum) * n_mean
     z = cross_sum / se_null if se_null > 0.0 else 0.0
     if cross_sum <= 0.0 or z < z_gate:
         return 0.0, float(z), float(se_null)
@@ -206,13 +212,12 @@ def wiener_filter_2d(
     cross_r = np.bincount(r_idx, r_w * c_map[rad_mask], nbins)
     noise_r = np.bincount(r_idx, r_w * n_map[rad_mask], nbins)
     w_r = np.bincount(r_idx, r_w, nbins)
-    w2_r = np.bincount(r_idx, r_w * r_w, nbins)
 
     filt_r = np.zeros(nbins, dtype=np.float64)
     z_r = np.zeros(nbins, dtype=np.float64)
     for b in range(nbins):
         filt_r[b], z_r[b], _ = _group_wiener(
-            float(cross_r[b]), float(noise_r[b]), float(w_r[b]), float(w2_r[b]),
+            float(cross_r[b]), float(noise_r[b]), float(w_r[b]),
             half_scale, z_gate,
         )
 
@@ -225,8 +230,7 @@ def wiener_filter_2d(
             cs = float((w[m_ax] * c_map[m_ax]).sum())
             ns = float((w[m_ax] * n_map[m_ax]).sum())
             ws = float(w[m_ax].sum())
-            w2s = float((w[m_ax] ** 2).sum())
-            wt, z, _ = _group_wiener(cs, ns, ws, w2s, half_scale, z_gate)
+            wt, z, _ = _group_wiener(cs, ns, ws, half_scale, z_gate)
             filt2d[m_ax] = wt
             axis_info[key] = {
                 "weight": wt,

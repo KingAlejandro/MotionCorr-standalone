@@ -6,7 +6,7 @@ Earlier 3D comparisons reconstructed particles with **fixed poses** from `Refine
 
 ## Current Results (2026-12-19)
 
-Committed machine-readable results and generated scoreboard: [`docs/v2/eval_refinement_20261219/results.json`](eval_refinement_20261219/results.json), [`docs/v2/eval_refinement_20261219/scoreboard.md`](eval_refinement_20261219/scoreboard.md). Full scratch artifacts: `/mnt/clathrin/alex-research-20261219/evalRefine/` on `4GPUs` (`proj/` trimmed to `9.7 GB` after deleting extracted stacks and LOMO fold postprocess MRC maps; `arms/` retains all 6 evaluated arms plus drop-in arms).
+Committed machine-readable results and generated scoreboard: [`docs/v2/eval_refinement_20261219/results.json`](eval_refinement_20261219/results.json), [`docs/v2/eval_refinement_20261219/scoreboard.md`](eval_refinement_20261219/scoreboard.md), and [`docs/v2/eval_refinement_20261219/attribution.json`](eval_refinement_20261219/attribution.json). Full scratch artifacts: `/mnt/clathrin/alex-research-20261219/evalRefine/` on `4GPUs` (`proj/` trimmed to `19 GB` after deleting extracted stacks and LOMO fold postprocess MRC maps; `arms/` retains all 11 evaluated arms = `29 GB`).
 
 All required controls pass. Under independent per-arm refinement, `nextgen` beats `v1` on `5/5` seeds (`ρ = 1.1004 ± 0.0227`, `z = +4.43` LOMO; paired 5-seed `1.0936 ± 0.0060`) and beats `v1_cubic` on `5/5` seeds (`ρ = 1.0689 ± 0.0169`, `z = +4.08` LOMO; paired 5-seed `1.0623 ± 0.0087`). The gain survives phase randomization and appears in unmasked FSC.
 
@@ -62,6 +62,36 @@ Checked `relion_postprocess` curves across all 5 seeds to rule out correlated-no
 | ≤ 2.9 Å | Phase-randomized masked | +0.0027 (0.0011) | +0.0034 (0.0016) | +0.0034 (0.0007) | +0.0007 (0.0011) |
 
 The `nextgen` gain is present in both unmasked FSC (`+0.0154` at `5–3.5 Å`, `+0.0054` at `4–2.8 Å`) and phase-randomization-corrected FSC (`+0.0227` and `+0.0269`), while the phase-randomized masked residual stays near zero (`+0.0011` to `+0.0021`, within ~1 SD of zero; `≤ 2.9 Å` tail matches `v1_cubic` at `+0.0034`). The gain is not a mask/correlated-noise artifact.
+
+### Engine Attribution (`16ad3c97`, 5 seeds `101–505`)
+
+All 5 attribution arms ran with identical protocol and seed→GPU mapping (`101, 202, 404` on GPU 3, `303, 505` on GPU 1; two concurrent refinements per GPU, `25` runs total, `2.66 GPU-h`; `libnextgen_mc_cuda.so` sha256 `d167c1bd89f33c693510eeefe12d958ed682a5494e52bf3cdb60247d3634ab06`). Percent columns give `(ρ_arm − 1) / (ρ_nextgen − 1)` where `nextgen` gain over `v1` is `+0.1004` (LOMO) / `+0.0936` (paired 5-seed).
+
+| Arm | Description | ρ vs `v1` (LOMO ± SE, z) | ρ vs `v1` (p5 ± SD) | ρ vs `nextgen` (LOMO ± SE, z) | ρ vs `nextgen` (p5 ± SD) | d0.143 (Å) mean [min, max] | B (Å²) mean | % `nextgen` gain (LOMO / p5) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `v1` | v1 poly field + bilinear | 1.0000 (ref) | 1.0000 (ref) | 0.9059 ± 0.0131 (-7.18) | 0.9137 ± 0.0049 | 3.180 [3.154, 3.218] | -38.2 | 0.0% / 0.0% |
+| `v1_cubic` | v1 poly field + Keys cubic | 1.0292 ± 0.0142 (+2.05) | 1.0286 ± 0.0053 | 0.9349 ± 0.0135 (-4.84) | 0.9404 ± 0.0085 | 3.167 [3.154, 3.218] | -34.3 | 29.0% / 30.6% |
+| `eng_v1field_ngwarp` | v1 STAR field + nextgen tiled Fourier warp | 1.0444 ± 0.0286 (+1.55) | 1.0318 ± 0.0065 | 0.9367 ± 0.0297 (-2.14) | 0.9446 ± 0.0062 | 3.167 [3.154, 3.218] | -35.7 | 44.2% / 34.0% |
+| `eng_ngfield_bilinear` | nextgen field + bilinear (`scipy` order 1) | 1.0803 ± 0.0238 (+3.37) | 1.0776 ± 0.0059 | 0.9754 ± 0.0149 (-1.65) | 0.9838 ± 0.0046 | 3.148 [3.124, 3.186] | -35.8 | 80.0% / 82.9% |
+| `eng_ngfield_cubic` | nextgen field + cubic B-spline (`scipy` order 3) | 1.1027 ± 0.0274 (+3.74) | 1.1002 ± 0.0102 | 1.0008 ± 0.0140 (+0.05) | 1.0040 ± 0.0042 | 3.142 [3.124, 3.154] | -32.6 | 102.3% / 107.1% |
+| `nextgen` | nextgen field + nextgen tiled Fourier warp | 1.1004 ± 0.0227 (+4.43) | 1.0936 ± 0.0060 | 1.0000 (ref) | 1.0000 (ref) | 3.142 [3.124, 3.154] | -34.6 | 100.0% / 100.0% |
+| `eng_ng_defects` | nextgen v2 + defect mask/inpaint, raw `gain.mrc` | 1.1279 ± 0.0293 (+4.37) | 1.1263 ± 0.0104 | 1.0146 ± 0.0159 (+0.92) | 1.0270 ± 0.0055 | 3.124 [3.063, 3.154] | -30.9 | 127.4% / 134.9% |
+| `eng_ng_defects_gain` | nextgen v2 + defect mask/inpaint + LOO refined gain | 1.1132 ± 0.0302 (+3.75) | 1.1139 ± 0.0067 | 1.0065 ± 0.0256 (+0.25) | 1.0156 ± 0.0058 | 3.142 [3.124, 3.154] | -32.6 | 112.7% / 121.7% |
+
+Key pairwise contrasts (LOMO seed `101` conditional SE / paired 5-seed mean ± SD):
+
+- **Motion field (~65–80% of `nextgen` gain over `v1`):**
+  - Holding warp bilinear (`eng_ngfield_bilinear` vs `v1`): LOMO `1.0803 ± 0.0238` (`z = +3.37`), p5 `1.0776 ± 0.0059` (`80.0%` / `82.9%` of `nextgen`'s gain).
+  - Holding warp cubic (`eng_ngfield_cubic` vs `v1_cubic`): LOMO `1.0719 ± 0.0225` (`z = +3.20`), p5 `1.0660 ± 0.0110`.
+  - Holding warp at `nextgen` Fourier warp (`nextgen` vs `eng_v1field_ngwarp`): LOMO `1.0676 ± 0.0344` (`z = +1.97`), p5 `1.0581 ± 0.0063`.
+- **Interpolation (~20–30% of `nextgen` gain; cubic captures all of the warp gain):**
+  - `v1_cubic` vs `v1`: LOMO `1.0292 ± 0.0142` (`z = +2.05`), p5 `1.0286 ± 0.0053` (`29.0%` / `30.6%` of `nextgen`'s gain).
+  - `eng_ngfield_cubic` vs `eng_ngfield_bilinear`: LOMO `1.0273 ± 0.0163` (`z = +1.67`), p5 `1.0205 ± 0.0027`.
+  - `nextgen` Fourier warp vs cubic: on `v1` field (`eng_v1field_ngwarp` vs `v1_cubic`), LOMO `1.0083 ± 0.0303` (`z = +0.27`), p5 `1.0044 ± 0.0023`; on `nextgen` field (`nextgen` vs `eng_ngfield_cubic`), LOMO `0.9992 ± 0.0139` (`z = -0.05`), p5 `0.9960 ± 0.0042`.
+- **Defect masking/inpainting (adds a further `+2.7%` SSNR above `nextgen`) vs LOO gain refinement (`-1.1%` vs raw gain):**
+  - `eng_ng_defects` vs `nextgen`: LOMO `1.0146 ± 0.0159` (`z = +0.92`), p5 `1.0270 ± 0.0055` (`+0.0061 ± 0.0007` corr / `+0.0042 ± 0.0013` unmasked FSC in `5–3.5 Å`; `+0.0081 ± 0.0025` corr / `+0.0017 ± 0.0005` unmasked in `4–2.8 Å`; phase-randomized masked residual `+0.0002` to `+0.0004`).
+  - `eng_ng_defects_gain` vs `eng_ng_defects`: LOMO `0.9918 ± 0.0129` (`z = -0.63`), p5 `0.9889 ± 0.0041` (raw `gain.mrc` wins on `5/5` seeds).
+  - *Caveat:* in `eng_ngfield_bilinear`, `eng_ngfield_cubic`, `eng_ng_defects`, and `eng_ng_defects_gain`, movie `20170629_00031_frameImage` reached `max_iters = 80` (`stage2_converged: false`). `eng_ngfield_cubic` uses `scipy` order-3 cubic B-spline interpolation rather than Keys `a = -0.5` cubic convolution.
 
 ### Secondary Tier (Fixed `job029` Poses — Biased Toward `v1`)
 
@@ -157,4 +187,4 @@ Then run `setup`, `ctffind`, `extract`, `refine` (for shared `--random_seed` val
 - Single dataset (24 K2 movies, 4,452 beta-galactosidase particles); results may differ on other detectors, defocus ranges, or ice thicknesses.
 - LOMO jackknife is computed on one seed (`101`); multi-seed uncertainty is captured separately via the paired-by-seed spread across `5` seeds (`3` for controls).
 - The LOMO folds drop one movie's particles and reconstruct with poses refined on all 24 movies, so the jackknife SE (and its `z`) is conditional on those poses. It does not include the uncertainty of the refinement itself; a movie that influenced other particles' alignment stays influential after exclusion. Read `z` as the strength of evidence given the poses; the 5/5 paired-seed agreement covers refinement-to-refinement variation.
-- `nextgen` combines a continuous displacement field (Stage 2) and a single-pass tiled Fourier-exact warp (Stage 3); this benchmark scores the end-to-end arm without attributing the gain between stages.
+- Attribution arms (`eng_ngfield_bilinear`, `eng_ngfield_cubic`, `eng_v1field_ngwarp`, `eng_ng_defects`, `eng_ng_defects_gain`) now decompose `nextgen`'s gain into motion field vs interpolation vs defect/gain handling; the residual difference between `scipy` order-3 cubic B-spline (`eng_ngfield_cubic`) and `nextgen`'s tiled Fourier warp is within `0.4%` SSNR.

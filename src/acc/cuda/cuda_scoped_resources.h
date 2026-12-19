@@ -53,6 +53,7 @@ public:
 
     bool overflowed() const { return overflowed_; }
     int count() const { return count_; }
+    void setFailureState(CudaFailureState *failure) noexcept { failure_ = failure; }
 
     cudaError_t releaseAll() {
         cudaError_t first_error = cudaSuccess;
@@ -100,6 +101,7 @@ public:
 
     bool overflowed() const { return overflowed_; }
     int count() const { return count_; }
+    void setFailureState(CudaFailureState *failure) noexcept { failure_ = failure; }
 
     cudaError_t releaseAll() {
         cudaError_t first_error = cudaSuccess;
@@ -140,6 +142,8 @@ public:
         plan_ = handle;
         owns_plan_ = true;
     }
+
+    void setFailureState(CudaFailureState *failure) noexcept { failure_ = failure; }
 
     cufftResult releaseAll() {
         if (!owns_plan_) return CUFFT_SUCCESS;

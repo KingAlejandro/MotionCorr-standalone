@@ -29,6 +29,18 @@ find_package(TIFF REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(ZLIB REQUIRED)
+option(USE_LIBDEFLATE "Use direct libdeflate strip decoding in TiffMovieReader when available" ON)
+if(USE_LIBDEFLATE)
+    find_path(LIBDEFLATE_INCLUDE_DIR libdeflate.h)
+    find_library(LIBDEFLATE_LIBRARY deflate)
+    if(LIBDEFLATE_INCLUDE_DIR AND LIBDEFLATE_LIBRARY)
+        message(STATUS "Direct libdeflate strip decoder: enabled (${LIBDEFLATE_LIBRARY})")
+    else()
+        message(STATUS "Direct libdeflate strip decoder: disabled (libdeflate headers/library not found; using LibTIFF)")
+    endif()
+else()
+    message(STATUS "Direct libdeflate strip decoder: disabled (USE_LIBDEFLATE=OFF; using LibTIFF)")
+endif()
 
 # Which DEFLATE implementation LibTIFF uses is fixed when LibTIFF itself is
 # built (libdeflate has been an option since 4.2) and is invisible from a
@@ -151,6 +163,11 @@ endif()
 target_link_libraries(motioncorr_core PUBLIC
     PkgConfig::FFTW_DOUBLE PkgConfig::FFTW_FLOAT
     motioncorr_openmp TIFF::TIFF PNG::PNG JPEG::JPEG ZLIB::ZLIB)
+if(USE_LIBDEFLATE AND LIBDEFLATE_INCLUDE_DIR AND LIBDEFLATE_LIBRARY)
+    target_include_directories(motioncorr_core PUBLIC "${LIBDEFLATE_INCLUDE_DIR}")
+    target_link_libraries(motioncorr_core PUBLIC "${LIBDEFLATE_LIBRARY}")
+    target_compile_definitions(motioncorr_core PUBLIC MOTIONCORR_HAVE_LIBDEFLATE=1)
+endif()
 
 option(TIMING "Enable internal timing" OFF)
 if(TIMING)
@@ -226,6 +243,12 @@ if(BUILD_TESTING)
     add_executable(lzw_strip tests/test_lzw_strip.cpp)
     target_link_libraries(lzw_strip PRIVATE TIFF::TIFF)
     add_test(NAME LzwStrip COMMAND lzw_strip ${CMAKE_CURRENT_BINARY_DIR}/lzw_strip.tif)
+    add_executable(tiff_movie_reader tests/test_tiff_movie_reader.cpp)
+    target_link_libraries(tiff_movie_reader PRIVATE motioncorr_core)
+    add_test(NAME TiffMovieReader COMMAND tiff_movie_reader ${CMAKE_CURRENT_BINARY_DIR}/tiff_movie_reader_tmp)
+    add_executable(movie_prefetcher tests/test_movie_prefetcher.cpp)
+    target_link_libraries(movie_prefetcher PRIVATE motioncorr_core)
+    add_test(NAME MoviePrefetcher COMMAND movie_prefetcher ${CMAKE_CURRENT_BINARY_DIR}/movie_prefetcher_tmp)
     add_executable(runner_numerics tests/test_runner_numerics.cpp)
     target_link_libraries(runner_numerics PRIVATE motioncorr_core)
     add_executable(cpu_dose_symmetry tests/test_cpu_dose_symmetry.cpp)
@@ -972,6 +995,10 @@ if(BUILD_TESTING AND CUDA)
         target_link_options(cuda_geometry_retention PRIVATE ${GEOMETRY_RETENTION_WRAPS})
         add_test(NAME CudaGeometryRetention COMMAND cuda_geometry_retention)
         set_tests_properties(CudaGeometryRetention PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
+        add_executable(cuda_retained_patch_thread_exit tests/cuda_retained_patch_thread_exit.cpp)
+        target_link_libraries(cuda_retained_patch_thread_exit PRIVATE motioncorr_core)
+        add_test(NAME CudaRetainedPatchThreadExit COMMAND cuda_retained_patch_thread_exit)
+        set_tests_properties(CudaRetainedPatchThreadExit PROPERTIES LABELS "cuda;hardware" TIMEOUT 180)
         # no_take: every movie allocates its own geometry (the predecessor behaviour).
         mc_cuda_mutant(CudaGeometryRetentionMutant tests/cuda_geometry_retention.cpp cuda_movie_session no_take
             "geometry.matches(device_id, nx, ny, n_frames);"
@@ -1097,6 +1124,11 @@ if(BUILD_TESTING AND CUDA)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_early_streaming_oom.py
                 --binary $<TARGET_FILE:motioncorr_faultinject>)
         set_tests_properties(CudaEarlyStreamingOom PROPERTIES LABELS "cuda;hardware" TIMEOUT 120)
+        add_test(NAME CudaEerPrefetchFallback
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_eer_prefetch_fallback.py
+                --binary $<TARGET_FILE:motioncorr_faultinject>)
+        set_tests_properties(CudaEerPrefetchFallback PROPERTIES LABELS "cuda;hardware" TIMEOUT 180)
         # #226 D3: real runner/planner ownership, simulated status returns only.
         add_executable(motioncorr_streaming_plan_fault
             src/apps/run_motioncorr.cpp tests/cuda_fault_inject_shim.cpp

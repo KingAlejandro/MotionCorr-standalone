@@ -113,6 +113,12 @@ public:
     size_t cufftWorkBytes() const;
     bool release() noexcept;
     bool isValid() const;
+    /** True when the live reservation already matches this exact geometry/key. */
+    bool matches(int capacity, int n_frames, int pnx, int pny, RFLOAT scaled_B,
+                 RFLOAT ccf_downsample, int device_id) const;
+    /** Swap underlying workspace ownership (rebinds failure sink to target). */
+    void swap(BatchedPatchAlignmentWorkspace &other) noexcept;
+    void setFailureState(CudaFailureState *failure) noexcept;
     /** Device bytes reserve() allocates per patch, excluding the cuFFT work area. */
     static size_t bytesPerPatch(int n_frames, int pnx, int pny, RFLOAT scaled_B,
                                 RFLOAT ccf_downsample);

@@ -323,6 +323,70 @@ int runContract(const char *width) {
     return 0;
 }
 
+// Discriminating check for the 2-stream pinned double-buffered native upload path
+// (activated for frames >= 1 MiB and n_frames >= 2). Verifies byte-identical sum
+// and resident frames vs the float path, and that d_Fframes is cleanly released
+// back to ReadyForFFT before computeGlobalForwardFFT().
+int runPipelinedU16Check() {
+    const int pnx = 1024, pny = 600, pframes = 5;
+    const size_t npix = (size_t)pnx * pny;
+    std::vector<Image<unsigned short> > u16(pframes);
+    std::vector<Image<float> > f32(pframes);
+    MultidimArray<float> gain(pny, pnx);
+    for (size_t p = 0; p < npix; ++p) {
+        gain.data[p] = (p == 103) ? -1.5f : (0.85f + 0.001f * (float)(p % 251));
+    }
+    for (int f = 0; f < pframes; ++f) {
+        u16[f]().reshape(pny, pnx);
+        f32[f]().reshape(pny, pnx);
+        for (size_t p = 0; p < npix; ++p) {
+            const unsigned short v = (p == 103) ? 0 : (unsigned short)((p * 7919u + (size_t)f * 104729u) & 0xFFFFu);
+            u16[f]().data[p] = v;
+            f32[f]().data[p] = (float)v;
+        }
+    }
+    std::ostringstream log_ref, log_pipe;
+    MultidimArray<float> sum_ref, sum_pipe;
+    std::vector<Image<float> > frames_ref, frames_pipe;
+    {
+        CudaMovieSession s(pnx, pny, pframes, 0, log_ref);
+        if (!s.initialize() || !s.applyGainDefectsAndSum(f32, &gain, sum_ref, true) ||
+            !s.downloadRealFrames(frames_ref)) {
+            std::cerr << "FAIL pipelined uint16 reference arm\n" << log_ref.str();
+            return 1;
+        }
+    }
+    {
+        CudaMovieSession s(pnx, pny, pframes, 0, log_pipe);
+        if (!s.initialize() ||
+            cudaMemset(s.getDeviceRealFrames(), 0xA5, npix * pframes * sizeof(float)) != cudaSuccess ||
+            cudaMemset(s.getDeviceUnalignedSum(), 0xA5, npix * sizeof(float)) != cudaSuccess ||
+            !s.applyGainDefectsAndSumU16(u16, &gain, sum_pipe, true) ||
+            !s.lastNativeIngestUsedPipeline() ||
+            !s.downloadRealFrames(frames_pipe) ||
+            !s.releasePreprocessingBuffers() ||
+            !s.computeGlobalForwardFFT()) {
+            std::cerr << "FAIL pipelined uint16 arm (pipelined="
+                      << (s.lastNativeIngestUsedPipeline() ? "true" : "false") << ")\n"
+                      << log_pipe.str();
+            return 1;
+        }
+    }
+    if (std::memcmp(sum_ref.data, sum_pipe.data, npix * sizeof(float)) != 0) {
+        std::cerr << "FAIL pipelined uint16: unaligned sum differs\n";
+        return 1;
+    }
+    for (int f = 0; f < pframes; ++f) {
+        if (std::memcmp(frames_ref[f]().data, frames_pipe[f]().data, npix * sizeof(float)) != 0) {
+            std::cerr << "FAIL pipelined uint16: frame " << f << " differs\n";
+            return 1;
+        }
+    }
+    std::cout << "PASS pipelined uint16 (" << pnx << "x" << pny << "x" << pframes
+              << "): sum, resident frames bit-identical, forward FFT clean\n";
+    return 0;
+}
+
 int main() {
     if (cudaSetDevice(0) != cudaSuccess || cudaFree(nullptr) != cudaSuccess) {
         std::cerr << "CUDA device 0 is required for this control\n";
@@ -332,5 +396,6 @@ int main() {
     const int u8 = runContract<unsigned char>("uint8");
     const int s16 = runContract<short>("int16");
     const int s8 = runContract<signed char>("int8");
-    return u16 || u8 || s16 || s8 ? 1 : 0;
+    const int pipe = runPipelinedU16Check();
+    return u16 || u8 || s16 || s8 || pipe ? 1 : 0;
 }

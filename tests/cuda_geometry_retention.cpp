@@ -118,9 +118,9 @@ bool runPipeline(CudaMovieSession &session, const std::vector<Image<float> > &in
 struct MovieLedger { size_t init_mallocs = 0, init_plans = 0; const void *iframes = nullptr; };
 
 bool runMovie(int nx, int ny, const std::vector<Image<float> > &input, Products &out,
-              MovieLedger &ledger) {
+              MovieLedger &ledger, int bin_nx = 0, int bin_ny = 0) {
     std::ostringstream log;
-    CudaMovieSession session(nx, ny, (int)input.size(), 0, log);
+    CudaMovieSession session(nx, ny, (int)input.size(), 0, log, bin_nx, bin_ny);
     const size_t m0 = mallocs, p0 = plan_creates;
     if (!session.initialize()) return false;
     ledger.init_mallocs = mallocs - m0;
@@ -261,6 +261,56 @@ void testInterleavedSessions() {
     check(pool().geometry.iframes == a_frames, "session B displaced the returned entry");
 }
 
+void testBinnedReuseAndEviction() {
+    std::cout << "Testing binned geometry retention and key eviction..." << std::endl;
+    const int nx = 96, ny = 64, bin_nx = 48, bin_ny = 32;
+    const auto input = makeFrames(nx, ny, 4);
+    unsetenv("MOTIONCORR_FRAME_POOL_POISON");
+
+    setenv("MOTIONCORR_RETAIN_GEOMETRY", "0", 1);
+    Products fresh;
+    MovieLedger l0;
+    check(runMovie(nx, ny, input, fresh, l0, bin_nx, bin_ny), "fresh binned movie failed");
+    check(!pool().geometry.held(), "MOTIONCORR_RETAIN_GEOMETRY=0 retained binned geometry");
+    unsetenv("MOTIONCORR_RETAIN_GEOMETRY");
+
+    Products first, second, poisoned;
+    MovieLedger l1, l2, l3;
+    check(runMovie(nx, ny, input, first, l1, bin_nx, bin_ny), "first binned retained movie failed");
+    check(l1.init_plans == 2, "first binned movie did not create both plans");
+    check(pool().geometry.matches(0, nx, ny, 4, bin_nx, bin_ny), "binned session did not return its geometry");
+    check(!pool().geometry.matches(0, nx, ny, 4, 0, 0), "binned geometry falsely matched unbinned key");
+
+    check(runMovie(nx, ny, input, second, l2, bin_nx, bin_ny), "second binned retained movie failed");
+    check(l2.init_mallocs == 1, "binned key hit still allocated movie buffers");
+    check(l2.init_plans == 0, "binned key hit still created cuFFT plans");
+    check(l2.iframes == l1.iframes, "binned key hit did not reuse retained frame buffer");
+
+    setenv("MOTIONCORR_FRAME_POOL_POISON", "1", 1);
+    check(runMovie(nx, ny, input, poisoned, l3, bin_nx, bin_ny), "poisoned binned retained movie failed");
+    unsetenv("MOTIONCORR_FRAME_POOL_POISON");
+    check(l3.init_plans == 0, "poisoned binned movie did not take the entry");
+
+    check(sameProducts(fresh, first), "first binned retained movie changed products");
+    check(sameProducts(fresh, second), "second binned retained movie changed products");
+    check(sameProducts(fresh, poisoned), "poisoned binned retained movie changed products");
+
+    // Changing only (bin_nx, bin_ny) must evict the binned entry BEFORE allocating.
+    const void *old_iframes = pool().geometry.iframes;
+    watched = old_iframes;
+    watched_freed_at = -1;
+    const long mallocs_before = (long)mallocs;
+    Products unbinned;
+    MovieLedger lu;
+    check(runMovie(nx, ny, input, unbinned, lu, 0, 0), "unbinned movie after binned failed");
+    watched = nullptr;
+    check(lu.init_plans == 2 && lu.init_mallocs == 5,
+          "unbinned movie wrongly reused a binned geometry entry");
+    check(watched_freed_at == mallocs_before,
+          "binned geometry entry was not evicted before allocating unbinned replacement");
+    check(pool().geometry.matches(0, nx, ny, 4, 0, 0), "unbinned replacement geometry not retained");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -278,6 +328,7 @@ int main(int argc, char **argv) {
         testGeometryChange();
         testFailedSessionDoesNotReturn();
         testInterleavedSessions();
+        testBinnedReuseAndEviction();
         check(pool().dropAll(), "final pool drop failed");
         check(buffers.empty() && stale_frees == 0, "allocation ledger did not close");
     } catch (RelionError &e) {

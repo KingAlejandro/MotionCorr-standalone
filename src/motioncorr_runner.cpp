@@ -41,6 +41,7 @@ static std::atomic<unsigned long long> s_global_gain_generation{1};
 
 #include "src/motioncorr_runner.h"
 #include "src/ccf_peak.h"
+#include "src/warp_floor.h"
 #include "src/cpu_dose_symmetry_mode.h"
 #include "src/native_movie_staging.h"
 #include "src/defect_neighbours.h"
@@ -236,6 +237,10 @@ void MotioncorrRunner::read(int argc, char **argv, int rank)
 	if (ccf_downsample > 1) REPORT_ERROR("--ccf_downsample cannot exceed 1.");
 	if (skip_defect && !do_own) REPORT_ERROR("--skip_decet is valid only for --use_own");
 	if (group <= 0) REPORT_ERROR("--group_frames must be positive.");
+	// The alignment window is exp(-2 B d^2) with a cut-off sqrt(-log(1e-8) / (2 B)): B <= 0
+	// divides by zero or takes the square root of a negative number.
+	if (do_own && !(std::isfinite(bfactor) && bfactor > 0))
+		REPORT_ERROR("--bfactor must be positive and finite.");
 	if (eer_grouping <= 0) REPORT_ERROR("--eer_grouping must be positive.");
 	if (n_threads <= 0) REPORT_ERROR("--j must be positive.");
 	if (max_io_threads == 0 || max_io_threads < -1)
@@ -2127,14 +2132,15 @@ bool MotioncorrRunner::gainIdentityResolvedFor(int nx, int ny) const
 }
 
 #ifdef _CUDA_ENABLED
-// MOTIONCORR_PATCH_BATCH: unset = batched patch alignment with up to 4 patches
-// per chunk (fewer if device memory is short); 0 = per-patch alignment only;
-// N > 0 = at most N patches per chunk. Larger chunks made the stage only ~1 ms
-// faster on the tutorial data and cost more in release and dose weighting
-// (docs/batched_patch_alignment.md).
+// MOTIONCORR_PATCH_BATCH: unset = batched patch alignment with up to 8 patches
+// per chunk (fewer if device memory is short, per choosePatchBatchChunk and
+// reserve() halving); 0 = per-patch alignment only; N > 0 = at most N patches
+// per chunk. With windowed CCF slots and cross-patch batched kernels, 8 gives
+// the lowest combined alignment+teardown latency on A100 (~82 MiB workspace)
+// while strictly respecting #226 VRAM admission on smaller GPUs.
 static int patchBatchCap() {
 	const char *env = getenv("MOTIONCORR_PATCH_BATCH");
-	if (!env) return 4;
+	if (!env) return 8;
 	char *end = nullptr;
 	const long value = strtol(env, &end, 10);
 	if (end == env || *end != '\0' || value < 0 || value > 4096)
@@ -2367,9 +2373,23 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 				(void)cudaGetLastError();
 		}
 	} failed_movie_cuda_error_guard{movie_session, std::uncaught_exceptions()};
-	if (use_gpu && !early_binning) {
+	// GPU early binning: the resident session ingests, corrects and sums the movie at
+	// its own size, then Fourier-crops every frame's spectrum to the binned size on
+	// the device (CudaMovieSession::computeGlobalForwardFFT). The binned size is the
+	// one the early-binning block below computes. Odd or degenerate binned sizes are
+	// left to that block, which reports them after preprocessing as it always has.
+	int session_bin_nx = 0, session_bin_ny = 0;
+	if (use_gpu && early_binning && bin_factor > 1) {
+		const int bx = (int)(nx / bin_factor), by = (int)(ny / bin_factor);
+		if (bx >= 2 && by >= 2 && bx % 2 == 0 && by % 2 == 0) {
+			session_bin_nx = bx;
+			session_bin_ny = by;
+		}
+	}
+	if (use_gpu && (!early_binning || session_bin_nx > 0)) {
 		StageScope session_scope("session setup");
-		movie_session = std::make_unique<CudaMovieSession>(nx, ny, n_frames, gpu_id, logfile);
+		movie_session = std::make_unique<CudaMovieSession>(nx, ny, n_frames, gpu_id, logfile,
+		                                                    session_bin_nx, session_bin_ny);
 		// The device gain copy may outlive this session; the generation is what
 		// makes reusing it safe across movies. It is only an identity because
 		// gainReferenceFor() ran earlier in this function, for this movie's
@@ -3297,10 +3317,15 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	// Preserve the pre-existing gain/sum fallback before testing local-stage
 	// headroom: the neighbouring low-memory global routes must not change (#226 D2).
 	if (movie_session && patch_x > 2 && patch_y > 2) {
-		const int pw = (nx / patch_x) / 2 * 2;
-		const int ph = (ny / patch_y) / 2 * 2;
+		// Local alignment runs at the binned size on a binned session; the
+		// early-binning block below has not yet changed nx, ny or prescaling.
+		const int admit_nx = session_bin_nx > 0 ? session_bin_nx : nx;
+		const int admit_ny = session_bin_ny > 0 ? session_bin_ny : ny;
+		const RFLOAT admit_prescaling = session_bin_nx > 0 ? bin_factor : prescaling;
+		const int pw = (admit_nx / patch_x) / 2 * 2;
+		const int ph = (admit_ny / patch_y) / 2 * 2;
 		if (!movie_session->admitLocalAlignment(pw, ph, n_groups,
-		                                      bfactor / (prescaling * prescaling), ccf_downsample)) {
+		                                      bfactor / (admit_prescaling * admit_prescaling), ccf_downsample)) {
 			refuse_fallback_if_fatal(movie_session->getFailureState(), "local alignment admission");
 			if (!movie_session->downloadRealFrames(Iframes))
 				REPORT_ERROR("Failed to preserve corrected frames after local alignment admission decline");
@@ -3350,8 +3375,8 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 		             "device ingest and the movie could not be copied back, so no valid "
 		             "representation remains. Failing this movie rather than transforming "
 		             "empty frames.");
-	// The early-binning path crops a full-size Fourier transform, so keep that
-	// path on the CPU until the CUDA implementation supports the same operation.
+	// A binned session crops each frame's spectrum on the device. Without a session
+	// the early-binning path crops a full-size Fourier transform on the CPU.
 	if (movie_session) {
 		logfile << "Computing full-frame Fourier transforms (CUDA in-VRAM)..." << std::endl;
 		cuda_global_fft_done = movie_session->computeGlobalForwardFFT();
@@ -3580,7 +3605,17 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic, int effective
 	RCTIC(TIMING_GLOBAL_IFFT);
 	bool cuda_global_ifft_done = false;
 #ifdef _CUDA_ENABLED
-	if (movie_session) {
+	if (!need_real_space_before_dw) {
+		// Same elision as the CPU loop below. The resident real-space frames stay
+		// marked invalid (borrowRealFramesForGlobalAlignment), so a reader that
+		// should have kept the transform is refused rather than fed scratch.
+		// Without a session, the non-resident case falls through to the CPU loop,
+		// which only reshapes.
+		if (movie_session) {
+			logfile << "Skipping the global inverse FFT: no real-space consumer before dose weighting." << std::endl;
+			cuda_global_ifft_done = true;
+		}
+	} else if (movie_session) {
 		logfile << "Reconstructing globally aligned frames (CUDA in-VRAM)..." << std::endl;
 		cuda_global_ifft_done = movie_session->computeGlobalInverseFFT();
 	} else if (use_gpu) {
@@ -4322,7 +4357,7 @@ skip_fitting:
 			REPORT_ERROR("Sorry, dose weighting is supported only for 300, 200 or 100 kV");
 		}
 
-        logfile << "Pre-exposure: = " << pre_exposure << std::endl;
+        logfile << "Pre-exposure: = " << mic.pre_exposure << std::endl;
 
 		std::vector <RFLOAT> doses(n_frames);
 		for (int iframe = 0; iframe < n_frames; iframe++) {
@@ -4505,6 +4540,7 @@ void MotioncorrRunner::sumUnweightedFrames(Image<float> &sum, Image<float> *even
         }
         Image<float> *split = (iframe % 2 == 0) ? even : odd;
         if (split) {
+            #pragma omp parallel for num_threads(n_threads)
             FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY((*split)()) {
                 DIRECT_MULTIDIM_ELEM((*split)(), n) += DIRECT_MULTIDIM_ELEM(aligned[0](), n);
             }
@@ -4554,8 +4590,8 @@ void MotioncorrRunner::realSpaceInterpolation_withoutsum(std::vector<Image<float
 					model->getShiftAt(z, x, y, x_fitted, y_fitted);
 					x_fitted = ix - x_fitted; y_fitted = iy - y_fitted;
 
-					int x0 = FLOOR(x_fitted);
-					int y0 = FLOOR(y_fitted);
+					int x0 = mc_warp::floorToInt(x_fitted);
+					int y0 = mc_warp::floorToInt(y_fitted);
 					const int x1 = x0 + 1;
 					const int y1 = y0 + 1;
 
@@ -4645,8 +4681,8 @@ void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial_withoutsum(st
 #endif
 				x_fitted = ix - x_fitted; y_fitted = iy - y_fitted;
 
-				int x0 = FLOOR(x_fitted);
-				int y0 = FLOOR(y_fitted);
+				int x0 = mc_warp::floorToInt(x_fitted);
+				int y0 = mc_warp::floorToInt(y_fitted);
 				const int x1 = x0 + 1;
 				const int y1 = y0 + 1;
 
@@ -4732,8 +4768,8 @@ void MotioncorrRunner::realSpaceInterpolation(Image <float> &Isum, std::vector<I
 					model->getShiftAt(z, x, y, x_fitted, y_fitted);
 					x_fitted = ix - x_fitted; y_fitted = iy - y_fitted;
 
-					int x0 = FLOOR(x_fitted);
-					int y0 = FLOOR(y_fitted);
+					int x0 = mc_warp::floorToInt(x_fitted);
+					int y0 = mc_warp::floorToInt(y_fitted);
 					const int x1 = x0 + 1;
 					const int y1 = y0 + 1;
 
@@ -4816,8 +4852,8 @@ void MotioncorrRunner::realSpaceInterpolation_ThirdOrderPolynomial(Image <float>
 #endif
 				x_fitted = ix - x_fitted; y_fitted = iy - y_fitted;
 
-				int x0 = FLOOR(x_fitted);
-				int y0 = FLOOR(y_fitted);
+				int x0 = mc_warp::floorToInt(x_fitted);
+				int y0 = mc_warp::floorToInt(y_fitted);
 				const int x1 = x0 + 1;
 				const int y1 = y0 + 1;
 

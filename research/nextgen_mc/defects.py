@@ -42,47 +42,95 @@ class DefectStats:
     skipped_max_fraction: bool = False
 
 
+def _select_all_zero_boundary_ring(
+    raw_az: np.ndarray,
+    gain_bad: np.ndarray,
+    sum_img: np.ndarray,
+    poisson_guard_total_mean: float = 16.0,
+) -> np.ndarray:
+    """Select exact-zero dead clusters using each 8-connected component's boundary ring.
+
+    For each 8-connected component C of `raw_az`:
+      - Collect the boundary ring dC: all pixels NOT in `raw_az` and NOT in `gain_bad`
+        that are 8-adjacent to at least one pixel in C (hence valid and non-zero).
+      - Compute q25 = 25th percentile of `sum_img[dC]` and n_core = count of pixels in C
+        whose full interior 7x7 (49 px) window lies entirely inside `raw_az`.
+      - Keep C iff (q25 >= poisson_guard_total_mean) OR (n_core > 0 and q25 >= 4.0).
+
+    Because valid dim patches (e.g. lambda=0.05/frame next to lambda=20/frame) have
+    zeros interleaved with low-count (1-2) pixels, their boundary ring q25 is tiny
+    and they are left alone, whereas a real dead cluster in bright illumination has
+    all boundary neighbors near the bright rate and is masked.
+    """
+    from scipy.ndimage import label, uniform_filter
+
+    ny, nx = raw_az.shape
+    if not np.any(raw_az):
+        return np.zeros((ny, nx), dtype=bool)
+
+    struct8 = np.ones((3, 3), dtype=bool)
+    labels, n_comp = label(raw_az, structure=struct8)
+    if n_comp == 0:
+        return np.zeros((ny, nx), dtype=bool)
+
+    # Full interior 7x7 all-zero core map (for lower-dose large dead clusters).
+    zero_cnt_7 = uniform_filter(raw_az.astype(np.float64), size=7, mode="constant", cval=0.0) * 49.0
+    core_map = raw_az & (zero_cnt_7 >= 48.5)
+
+    valid_bg = (~raw_az) & (~gain_bad)
+    # Fast sparse coordinate lookup per component.
+    ys, xs = np.nonzero(raw_az)
+    comp_ids = labels[ys, xs]
+    order = np.argsort(comp_ids, kind="stable")
+    ys_s, xs_s, c_s = ys[order], xs[order], comp_ids[order]
+    splits = np.flatnonzero(np.diff(c_s)) + 1
+    starts = np.concatenate(([0], splits))
+    ends = np.concatenate((splits, [c_s.size]))
+
+    kept = np.zeros((ny, nx), dtype=bool)
+    offsets = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    min_core_q25 = 4.0
+    guard = float(poisson_guard_total_mean)
+
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        cy = ys_s[s:e]
+        cx = xs_s[s:e]
+        # Collect unique 8-connected boundary ring pixels in valid_bg.
+        ring_keys = []
+        for dy, dx in offsets:
+            ry = cy + dy
+            rx = cx + dx
+            inb = (ry >= 0) & (ry < ny) & (rx >= 0) & (rx < nx)
+            if not np.any(inb):
+                continue
+            ry = ry[inb]
+            rx = rx[inb]
+            ok = valid_bg[ry, rx]
+            if np.any(ok):
+                ring_keys.append(ry[ok].astype(np.int64) * nx + rx[ok].astype(np.int64))
+        if not ring_keys:
+            continue
+        ukeys = np.unique(np.concatenate(ring_keys))
+        ry_u = ukeys // nx
+        rx_u = ukeys % nx
+        ring_vals = sum_img[ry_u, rx_u]
+        q25 = float(np.percentile(ring_vals, 25.0))
+        has_core = bool(np.any(core_map[cy, cx]))
+        if (q25 >= guard) or (has_core and q25 >= min_core_q25):
+            kept[cy, cx] = True
+    return kept
+
+
 def _select_all_zero_local(
     raw_az: np.ndarray,
     gain_bad: np.ndarray,
     sum_img: np.ndarray,
     poisson_guard_total_mean: float = 16.0,
 ) -> np.ndarray:
-    """Select exact-zero dead pixels via local 15x15 mean (Seed A) and 7x7 zero core (Seed B).
-
-    Matches the GPU kernels in `cuda/resident_session.cuh` identically.
-    """
-    ny, nx = raw_az.shape
-    if not np.any(raw_az):
-        return np.zeros((ny, nx), dtype=bool)
-
-    # Seed A: local 15x15 (r=7) mean of total counts over non-gain_bad pixels (INCLUDING zeros).
-    not_gb = (~gain_bad).astype(np.float64)
-    val_sum = np.where(gain_bad, 0.0, sum_img)
-    win_area = float(15 * 15)
-    # Use constant-0 boundary padding matching GPU kernel bounds loop.
-    local_num = uniform_filter(val_sum, size=15, mode="constant", cval=0.0) * win_area
-    local_den = uniform_filter(not_gb, size=15, mode="constant", cval=0.0) * win_area
-    local_mean = np.divide(local_num, local_den, out=np.zeros_like(local_num), where=local_den > 0.0)
-    seed_a = raw_az & (local_mean >= float(poisson_guard_total_mean))
-
-    # Seed B: full interior 7x7 (r=3, 49 px) window is 100% raw_az.
-    az_f = raw_az.astype(np.float64)
-    zero_cnt_7 = uniform_filter(az_f, size=7, mode="constant", cval=0.0) * 49.0
-    seed_b = raw_az & (zero_cnt_7 >= 48.5)
-
-    if not np.any(seed_b):
-        return seed_a
-
-    # 8-connected growth from Seed B into raw_az (captures jagged cluster borders).
-    struct8 = np.ones((3, 3), dtype=bool)
-    grown = seed_b.copy()
-    for _ in range(128):
-        nxt = binary_dilation(grown, structure=struct8) & raw_az
-        if np.array_equal(nxt, grown):
-            break
-        grown = nxt
-    return seed_a | grown
+    """Backward-compatible alias to the boundary-ring selector."""
+    return _select_all_zero_boundary_ring(
+        raw_az, gain_bad, sum_img, poisson_guard_total_mean=poisson_guard_total_mean
+    )
 
 
 def detect_defect_mask(

@@ -643,6 +643,148 @@ class TestV2Engine(unittest.TestCase):
         else:
             self.assertTrue(np.all(m0[10:50, 10:26]))
 
+    def test_dim_patch_in_bright_bg_not_masked(self) -> None:
+        """Re-review #1: 20x20 valid patch at lambda=0.05 inside lambda=20 bg must not be masked."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        ny, nx, n_frames = 128, 128, 10
+        rng = np.random.Generator(np.random.PCG64(6006))
+        rate = np.full((ny, nx), 20.0, dtype=np.float64)
+        rate[54:74, 54:74] = 0.05
+        frames = rng.poisson(rate[None, :, :], size=(n_frames, ny, nx)).astype(np.float32)
+
+        cpu_mask, cpu_stats = detect_defect_mask(frames, gain=None, max_fraction=0.05)
+        self.assertEqual(cpu_stats.n_all_zero, 0, f"CPU flagged {cpu_stats.n_all_zero} dim-patch zeros")
+        # Interior pixels of the dim patch must never be masked (boundary step corners
+        # can trigger the 3x3 hot/cold step detector against the 400x brighter background).
+        self.assertEqual(int(cpu_mask[55:73, 55:73].sum()), 0)
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=True, max_fraction=0.05)
+            gpu_stats = sess.get_defect_stats()
+            gpu_mask = sess.get_defect_mask()
+        finally:
+            sess.destroy()
+
+        self.assertEqual(gpu_stats["n_all_zero"], 0, f"GPU flagged {gpu_stats['n_all_zero']} dim-patch zeros")
+        if gpu_mask is not None:
+            self.assertEqual(int(gpu_mask[55:73, 55:73].sum()), 0)
+            np.testing.assert_array_equal(gpu_mask, cpu_mask)
+        else:
+            self.assertEqual(int(cpu_mask.sum()), 0)
+
+    def test_dead_cluster_in_bright_bg_is_masked(self) -> None:
+        """Re-review #1 contrast: same 20x20 geometry as a real dead cluster inside lambda=20 must be masked."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        ny, nx, n_frames = 128, 128, 10
+        rng = np.random.Generator(np.random.PCG64(6007))
+        frames = rng.poisson(20.0, size=(n_frames, ny, nx)).astype(np.float32)
+        frames[:, 54:74, 54:74] = 0.0
+
+        cpu_mask, cpu_stats = detect_defect_mask(frames, gain=None, max_fraction=0.05)
+        self.assertEqual(cpu_stats.n_all_zero, 400)
+        self.assertTrue(np.all(cpu_mask[54:74, 54:74]))
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=True, max_fraction=0.05)
+            gpu_stats = sess.get_defect_stats()
+            gpu_mask = sess.get_defect_mask()
+            out = sess.get_frames_f32()
+        finally:
+            sess.destroy()
+
+        self.assertEqual(gpu_stats["n_all_zero"], 400)
+        self.assertTrue(np.all(gpu_mask[54:74, 54:74]))
+        np.testing.assert_array_equal(gpu_mask, cpu_mask)
+        self.assertGreater(float(np.mean(out[:, 60:68, 60:68])), 15.0)
+
+    def test_large_nan_block_no_nonfinite_survives_gpu(self) -> None:
+        """Re-review #2: central 300x300 NaN block (> 2*128 peel rings) must leave zero non-finite pixels."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        ny, nx, n_frames = 320, 320, 2
+        frames = np.full((n_frames, ny, nx), 12.0, dtype=np.float32)
+        frames[:, 10:310, 10:310] = np.nan
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=True, max_fraction=0.01)
+            out = sess.get_frames_f32()
+        finally:
+            sess.destroy()
+
+        n_nonfin = int(np.sum(~np.isfinite(out)))
+        self.assertEqual(n_nonfin, 0, f"{n_nonfin} non-finite pixels survived GPU defect repair")
+        # Valid border pixels stay exact; interior fallback filled with valid mean (12.0).
+        np.testing.assert_allclose(out[:, :10, :], 12.0)
+        np.testing.assert_allclose(out[:, 150:170, 150:170], 12.0, atol=1e-4)
+
+    def test_hessian_exact_for_tiny_weight_variation(self) -> None:
+        """Re-review #3: tiny weight variations (1e-13..1e-11) must not be dropped by a tolerance."""
+        from research.nextgen_mc.stage2_solver import build_fisher_hessian
+
+        n_frames, n_tiles = 6, 4
+        basis = build_displacement_basis(n_frames=n_frames, nx=128, ny=128, dose_per_frame=1.0)
+        rng = np.random.Generator(np.random.PCG64(7007))
+        Phi_s = rng.standard_normal((n_tiles, basis.n_spatial))
+        kx = np.array([0.05, 0.10, 0.15])
+        ky = np.array([-0.05, 0.0, 0.05])
+        dose_amp = np.ones((n_frames, len(ky), len(kx)), dtype=np.float32)
+        S_cross = np.full((len(ky), len(kx)), 2.0)
+        W_eff = np.full((len(ky), len(kx)), 1.5)
+
+        rho_wt = np.ones((n_tiles, n_frames), dtype=np.float64)
+        # Tiny perturbation of 5e-13 on one frame of tile 1 (below old 1e-12 tolerance).
+        rho_wt[1, 2] = 1.0 - 5e-13
+
+        H_fast = build_fisher_hessian(basis, Phi_s, kx, ky, dose_amp, S_cross, W_eff, rho_wt)
+        # Compute exact direct sum over tiles in fp64.
+        kx2d, ky2d = kx[None, :], ky[:, None]
+        bw = 8.0 * np.pi**2 * W_eff * S_cross
+        a2 = (dose_amp.astype(np.float64) ** 2).reshape(n_frames, -1)
+        Ks = [
+            (a2 * (bw * kx2d * kx2d).ravel()[None, :]) @ a2.T,
+            (a2 * (bw * kx2d * ky2d).ravel()[None, :]) @ a2.T,
+            (a2 * (bw * ky2d * ky2d).ravel()[None, :]) @ a2.T,
+        ]
+        na, ng = basis.n_axis, basis.n_global_axis
+        Q, Psi = basis.Q_global, basis.Psi
+        H_blks = [np.zeros((na, na), dtype=np.float64) for _ in range(3)]
+        for w in range(n_tiles):
+            Aw = np.empty((n_frames, na), dtype=np.float64)
+            Aw[:, :ng] = Q
+            Aw[:, ng:] = (Phi_s[w][None, :, None] * Psi[:, None, :]).reshape(n_frames, -1)
+            rw = rho_wt[w]
+            rAw = rw[:, None] * Aw
+            for K_mat, H_acc in zip(Ks, H_blks):
+                d_w = rw * (K_mat @ rw)
+                H_acc += (Aw.T * d_w[None, :]) @ Aw - rAw.T @ (K_mat @ rAw)
+        H_ref = np.block([[H_blks[0], H_blks[1]], [H_blks[1].T, H_blks[2]]])
+        H_ref = 0.5 * (H_ref + H_ref.T)
+
+        diff = float(np.max(np.abs(H_fast - H_ref)))
+        rel = diff / max(1.0, float(np.max(np.abs(H_ref))))
+        # With exact equality, H_fast must match direct sum to machine precision (~1e-14).
+        # Compare difference in delta specifically (H(rho) - H(1))!
+        H_one = build_fisher_hessian(basis, Phi_s, kx, ky, dose_amp, S_cross, W_eff, np.ones_like(rho_wt))
+        delta_fast = float(np.max(np.abs(H_fast - H_one)))
+        delta_ref = float(np.max(np.abs(H_ref - H_one)))
+        self.assertGreater(delta_ref, 0.0)
+        self.assertGreater(delta_fast, 0.0, "Tiny 5e-13 weight perturbation was dropped!")
+        self.assertLess(rel, 1e-13)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -546,6 +546,86 @@ __global__ void k_defect_mean_and_premask(
     if (local_vn) atomicAdd(&counters[3], local_vn);
 }
 
+// Gather (sum_img, neighbor_valid) for boundary ring classification: wait —
+// For exact CPU == GPU parity on all-zero connected components, gather each
+// raw_az pixel's valid 8-neighbor values, OR use a tiny fallback fill kernel:
+__global__ void k_defect_fill_remaining(
+    float* __restrict__ frames,
+    const uint8_t* __restrict__ bad_mask, // 1 = still unfilled after peel
+    const int* __restrict__ bad_coords,
+    const float* __restrict__ frame_fallback, // (n_frames,)
+    int n_bad, int n_frames, int H, int W
+) {
+    int b = blockIdx.x;
+    if (b >= n_bad) return;
+    int y = bad_coords[2 * b];
+    int x = bad_coords[2 * b + 1];
+    size_t p = (size_t)y * W + x;
+    if (bad_mask[p] == 0u) return;
+    size_t frame_pix = (size_t)H * W;
+    for (int t = threadIdx.x; t < n_frames; t += blockDim.x) {
+        frames[(size_t)t * frame_pix + p] = frame_fallback[t];
+    }
+}
+
+__global__ void k_defect_gather_ring(
+    const double* __restrict__ mean_img,
+    const uint8_t* __restrict__ gain_bad_mask,
+    const int* __restrict__ ring_yx,
+    int n_ring, int W, int n_frames,
+    double* __restrict__ sum_out,
+    uint8_t* __restrict__ gb_out
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_ring) return;
+    int y = ring_yx[2 * i];
+    int x = ring_yx[2 * i + 1];
+    size_t p = (size_t)y * W + x;
+    sum_out[i] = mean_img[p] * (double)n_frames;
+    gb_out[i] = gain_bad_mask[p];
+}
+
+__global__ void k_defect_scatter_mask(
+    const int* __restrict__ coords_yx,
+    int n_pts, int W,
+    uint8_t* __restrict__ mask_out
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pts) return;
+    int y = coords_yx[2 * i];
+    int x = coords_yx[2 * i + 1];
+    mask_out[(size_t)y * W + x] = 1u;
+}
+
+// Compute per-frame mean of finite pixels excluding bad_mask.
+__global__ void k_defect_valid_frame_means(
+    const float* __restrict__ frames,
+    const uint8_t* __restrict__ bad_mask, // 1 = unfilled/bad
+    double* __restrict__ sum_out,         // (n_frames,)
+    unsigned long long* __restrict__ cnt_out, // (n_frames,)
+    int n_frames, size_t frame_pix
+) {
+    int t = blockIdx.y;
+    if (t >= n_frames) return;
+    const float* fr = frames + (size_t)t * frame_pix;
+    double s = 0.0;
+    unsigned long long c = 0;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x; p < frame_pix; p += stride) {
+        if (bad_mask[p] == 0u) {
+            float v = fr[p];
+            if (isfinite(v)) {
+                s += (double)v;
+                c++;
+            }
+        }
+    }
+    __shared__ double sh[32];
+    double ssum = block_reduce_sum(s, sh);
+    if (threadIdx.x == 0 && ssum != 0.0) atomicAdd(&sum_out[t], ssum);
+    if (c) atomicAdd(&cnt_out[t], c);
+}
+
 // Compute Seed A (local 15x15 non-gain_bad mean of total counts >= guard) and
 // Seed B (full interior 7x7 window is 100% raw_az), matching defects.py identically.
 __global__ void k_defect_select_az_seeds(

@@ -159,7 +159,7 @@ def build_fisher_hessian(
     bw = np.median(rho_wt, axis=1)
     bw2 = bw * bw
     bw2_sum = float(np.sum(bw2))
-    outlier_tiles = np.nonzero(np.any(np.abs(rho_wt - bw[:, None]) > 1e-12, axis=1))[0]
+    outlier_tiles = np.nonzero(np.any(rho_wt != bw[:, None], axis=1))[0]
 
     def _block_from_K(K_mat: np.ndarray) -> np.ndarray:
         F1 = np.diag(K_mat.sum(axis=1)) - K_mat  # (N, N) exact PSD

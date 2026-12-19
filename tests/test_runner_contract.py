@@ -72,7 +72,12 @@ def exposure(binary, work):
     single = work / 'single.star'
     single.write_text(text.replace('a.mrc 1 0\n', '').replace('c.mrc 1 11\n', ''))
     options = ['--dose_weighting', '--preexposure', '3.5']
-    invoke(binary, work, star, 'full', options)
+    full = invoke(binary, work, star, 'full', options)
+    # The log reports the exposure the dose weighting actually used (CLI value plus
+    # the per-micrograph value), not the bare command-line value.
+    for name, dose in [('a', '3.5'), ('b', '8.5'), ('c', '14.5')]:
+        log = (work / f'full/{name}.log').read_text()
+        assert f'Pre-exposure: = {dose}\n' in log, (name, dose, log)
     invoke(binary, work, single, 'resumed', options)
     completed = (work / 'resumed/b.mrc').read_bytes()
     invoke(binary, work, star, 'resumed', options + ['--only_do_unfinished'])
@@ -107,6 +112,27 @@ def invalid(binary, work):
         assert result.returncode != 0, flag
         assert flag + ' must be positive' in result.stderr, result.stderr
         assert not (work / 'invalid/a.star').exists()
+    # --bfactor sets the alignment window exp(-2 B d^2) and its sqrt(-log(1e-8) / (2 B))
+    # cut-off, so zero, negative and non-finite values divide by zero or take sqrt(<0).
+    for value in ['0', '-5', 'nan', 'inf']:
+        result = invoke(binary, work, star, 'invalid', ['--bfactor', value], success=False)
+        assert result.returncode != 0, f'--bfactor {value} was accepted'
+        assert '--bfactor must be positive' in result.stderr, (value, result.stderr)
+        assert not (work / 'invalid/a.star').exists(), value
+    # Flagship CLI validation for --motion_engine / --v2_fit_mode / --local_interp / --blur_weighting.
+    bad_flags = [
+        (['--v2_fit_mode', 'ols'], '--v2_fit_mode requires --motion_engine v2'),
+        (['--blur_weighting', '--dose_weighting'], '--blur_weighting requires'),
+        (['--blur_weighting', '--motion_engine', 'v2'], '--blur_weighting requires'),
+        (['--local_interp', 'bogus'], '--local_interp must be'),
+        (['--motion_engine', 'v3'], '--motion_engine must be'),
+        (['--motion_engine', 'v2', '--v2_fit_mode', 'bogus'], '--v2_fit_mode must be'),
+    ]
+    for extra, needle in bad_flags:
+        result = invoke(binary, work, star, 'invalid', extra, success=False)
+        assert result.returncode != 0, (extra, result.stdout, result.stderr)
+        assert needle in result.stderr, (extra, needle, result.stderr)
+        assert not (work / 'invalid/a.star').exists(), extra
 
 
 def resume(binary, work):

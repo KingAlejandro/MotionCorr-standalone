@@ -16,6 +16,7 @@
 #include "src/acc/cuda/cuda_failure_state.h"
 #include "src/acc/cuda/cuda_alignpatch.h"
 #include "src/acc/cuda/cuda_scoped_resources.h"
+#include "src/acc/cuda/cuda_realspace_dw.h"
 
 /**
  * CudaMovieSession: Manages persistent GPU VRAM allocations across the entire movie lifecycle (Issue #50).
@@ -61,18 +62,27 @@ class CudaMovieSession {
 public:
     CudaMovieSession(const CudaMovieSession&) = delete;
     CudaMovieSession& operator=(const CudaMovieSession&) = delete;
-    CudaMovieSession(int nx, int ny, int n_frames, int device_id, std::ostream &log);
+    // nx/ny are the movie's own (raw) dimensions: the ingest, gain, sum and defect
+    // stages always run at that size. bin_nx/bin_ny (both nonzero) select GPU
+    // early binning: computeGlobalForwardFFT() then Fourier-crops every frame's
+    // spectrum straight into a bin_nx x bin_ny spectrum, and from that call on the
+    // session's geometry (nx, ny, nfx, every later stage) is the binned one.
+    // Zero leaves the session unbinned.
+    CudaMovieSession(int nx, int ny, int n_frames, int device_id, std::ostream &log,
+                     int bin_nx = 0, int bin_ny = 0);
     ~CudaMovieSession();
 
     // Allocate persistent buffers and single-frame cuFFT plans
     bool initialize();
     // After preprocessing, admit the local stage including its cuFFT work areas.
     bool admitLocalAlignment(int patch_w, int patch_h, int n_groups,
-                             RFLOAT scaled_B, RFLOAT ccf_downsample);
+                             RFLOAT scaled_B, RFLOAT ccf_downsample,
+                             bool v2_mode = false);
     // Conditional headroom for the full-spectrum retry and its fresh workspace;
     // the completed resident attempt's workspace remains live during this call.
     bool admitPatchRetry(int patch_w, int patch_h, int n_groups,
-                         RFLOAT scaled_B, RFLOAT ccf_downsample);
+                         RFLOAT scaled_B, RFLOAT ccf_downsample,
+                         bool v2_mode = false);
 
     // Release all persistent GPU allocations and plans
     void release();
@@ -242,7 +252,11 @@ public:
     // Preprocessing methods cannot be used again until release()/initialize().
     bool releasePreprocessingBuffers();
 
-    // In-VRAM framewise forward FFT: d_Iframes (R2C) -> d_Fframes with 1/(nx*ny) scaling
+    // In-VRAM framewise forward FFT: d_Iframes (R2C) -> d_Fframes with 1/(nx*ny) scaling.
+    // A binned session crops each frame's spectrum to bin_nx x bin_ny (the same
+    // indices as cropInFourierSpace(), with the unbinned 1/(nx*ny) scaling) and
+    // only then switches nx/ny/nfx to the binned size. On failure the geometry
+    // and the raw real-space movie are untouched.
     bool computeGlobalForwardFFT();
 
     // In-VRAM framewise inverse FFT: d_Fframes (C2R) -> d_Iframes
@@ -303,7 +317,8 @@ public:
         const std::vector<PatchBox> &boxes,
         int n_groups, const int *group_start, const int *group_size,
         RFLOAT scaled_B, int max_iter, RFLOAT ccf_downsample, int cap,
-        std::vector<PatchBatchOutcome> &outcomes);
+        std::vector<PatchBatchOutcome> &outcomes,
+        bool v2_mode = false);
 
     // In-VRAM Dose-weighted reconstruction: applies DW and polynomial interpolation into Isum
     // consume_real_frames: nothing reads d_Iframes after this call (the caller
@@ -315,7 +330,8 @@ public:
         const std::vector<RFLOAT> &doses,
         const RFLOAT apix,
         const ThirdOrderPolynomialModel *model,
-        bool consume_real_frames = false
+        bool consume_real_frames = false,
+        const ReconstructionOptions *options = nullptr
     );
 
     // In-VRAM Unweighted real-space reconstruction: applies polynomial interpolation into Isum
@@ -323,7 +339,30 @@ public:
         Image<float> &Isum,
         Image<float> *Isum_even,
         Image<float> *Isum_odd,
-        const ThirdOrderPolynomialModel *model
+        const ThirdOrderPolynomialModel *model,
+        const ReconstructionOptions *options = nullptr
+    );
+
+    // MotionCorr v2 resident reconstructions (per-axis border clamping + optional cubic warp / blur weighting).
+    bool reconstructDoseWeightedV2(
+        Image<float> &Isum,
+        const std::vector<RFLOAT> &doses,
+        const RFLOAT apix,
+        const ThirdOrderPolynomialModel *model,
+        bool use_blur_weighting,
+        const std::vector<double> *vel_x,
+        const std::vector<double> *vel_y,
+        bool blur_signed,
+        bool consume_real_frames = false,
+        const ReconstructionOptions *options = nullptr
+    );
+
+    bool reconstructUnweightedV2(
+        Image<float> &Isum,
+        Image<float> *Isum_even,
+        Image<float> *Isum_odd,
+        const ThirdOrderPolynomialModel *model,
+        const ReconstructionOptions *options = nullptr
     );
 
     // Download Fourier frames to host (used e.g. when grouping_for_ps > 0 or CPU fallback)
@@ -348,6 +387,11 @@ public:
     float* getDeviceRealFrames() { return d_Iframes; }
     cufftComplex* getDeviceFourierFrames() { return d_Fframes; }
     float* getDeviceUnalignedSum() { return d_Isum; }
+    bool isBinned() const { return bin_nx > 0; }
+    bool binnedGeometryActive() const { return binned_geometry_active; }
+    // Bytes of d_Fframes as allocated, which a binned session sizes for the binned
+    // spectrum rather than for the raw one.
+    size_t getFourierFramesBytes() const { return fframes_bytes; }
     int getNx() const { return nx; }
     int getNy() const { return ny; }
     int getNfx() const { return nfx; }
@@ -385,6 +429,15 @@ private:
     int device_id;
     int nfx;
     std::ostream &logfile;
+    // GPU early binning (see the constructor). Zero when unbinned.
+    int bin_nx = 0;
+    int bin_ny = 0;
+    int raw_nx = 0;
+    int raw_ny = 0;
+    bool binned_geometry_active = false;
+    // d_Fframes allocation size. Unbinned: n_frames * ny * nfx complex, as ever.
+    size_t fframes_bytes = 0;
+    bool computeGlobalForwardFFTBinned();
 
     float *d_Iframes = nullptr;
     cufftComplex *d_Fframes = nullptr;

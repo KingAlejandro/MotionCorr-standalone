@@ -13,6 +13,16 @@
 #include "src/acc/cuda/cuda_failure_state.h"
 
 /**
+ * Opt-in reconstruction variants. A null pointer, or a default-constructed
+ * value, selects the original bilinear warp.
+ * cubic: Keys (a = -0.5) cubic local warp with double-precision source
+ * coordinates (local polynomial model only; global-only motion has no warp).
+ */
+struct ReconstructionOptions {
+    bool cubic = false;
+};
+
+/**
  * CUDA implementation of analytical dose weighting, cuFFT inverse transform,
  * and real-space polynomial bilinear interpolation with streaming accumulation.
  *
@@ -28,7 +38,8 @@ bool cudaDoseWeightAndInterpolate(
     const ThirdOrderPolynomialModel *model, // nullptr if global motion only
     const int device_id,
     std::ostream &logfile,
-    CudaFailureState *failure = nullptr // receives every consumed CUDA/cuFFT status, cleanup included
+    CudaFailureState *failure = nullptr, // receives every consumed CUDA/cuFFT status, cleanup included
+    const ReconstructionOptions *options = nullptr
 );
 
 /**
@@ -92,7 +103,8 @@ bool cudaDoseWeightAndInterpolateDevice(
     std::ostream &logfile,
     CudaFailureState *failure = nullptr, // receives every consumed status, cleanup included
     cufftHandle borrowed_c2r = 0, // matching session-owned batch-one C2R; never destroyed here
-    const DoseWeightScratch *scratch = nullptr // session mode when non-null; null keeps the original ownership
+    const DoseWeightScratch *scratch = nullptr, // session mode when non-null; null keeps the original ownership
+    const ReconstructionOptions *options = nullptr
 );
 
 /**
@@ -109,7 +121,8 @@ bool cudaRealSpaceInterpolation(
     const ThirdOrderPolynomialModel *model, // nullptr if global motion only
     const int device_id,
     std::ostream &logfile,
-    CudaFailureState *failure = nullptr // receives every consumed CUDA/cuFFT status, cleanup included
+    CudaFailureState *failure = nullptr, // receives every consumed CUDA/cuFFT status, cleanup included
+    const ReconstructionOptions *options = nullptr
 );
 
 /**
@@ -125,7 +138,73 @@ bool cudaRealSpaceInterpolationDevice(
     const ThirdOrderPolynomialModel *model, // nullptr if global motion only
     const int device_id,
     std::ostream &logfile,
-    CudaFailureState *failure = nullptr // receives every consumed CUDA/cuFFT status, cleanup included
+    CudaFailureState *failure = nullptr, // receives every consumed CUDA/cuFFT status, cleanup included
+    const ReconstructionOptions *options = nullptr
+);
+
+// ============================================================================
+// MotionCorr v2 CUDA reconstruction entry points (isolated from v1 above).
+// - Per-axis border clamping in double source-cell coordinates.
+// - Optional blur-aware anisotropic frame weighting (Grant-Grigorieff * sinc).
+// ============================================================================
+bool cudaDoseWeightAndInterpolateDeviceV2(
+    const cufftComplex *d_Fframes,
+    Image<float> &Isum,
+    const int nx, const int ny, const int n_frames,
+    const std::vector<RFLOAT> &doses,
+    const RFLOAT apix,
+    const ThirdOrderPolynomialModel *model,
+    const int device_id,
+    std::ostream &logfile,
+    bool use_blur_weighting,
+    const std::vector<double> *vel_x,
+    const std::vector<double> *vel_y,
+    bool blur_signed,
+    CudaFailureState *failure = nullptr,
+    cufftHandle borrowed_c2r = 0,
+    const DoseWeightScratch *scratch = nullptr,
+    const ReconstructionOptions *options = nullptr
+);
+
+bool cudaDoseWeightAndInterpolateV2(
+    const std::vector<MultidimArray<fComplex> > &Fframes,
+    Image<float> &Isum,
+    const std::vector<RFLOAT> &doses,
+    const RFLOAT apix,
+    const ThirdOrderPolynomialModel *model,
+    const int device_id,
+    std::ostream &logfile,
+    bool use_blur_weighting,
+    const std::vector<double> *vel_x,
+    const std::vector<double> *vel_y,
+    bool blur_signed,
+    CudaFailureState *failure = nullptr,
+    const ReconstructionOptions *options = nullptr
+);
+
+bool cudaRealSpaceInterpolationDeviceV2(
+    const float *d_Iframes,
+    Image<float> &Isum,
+    Image<float> *Isum_even,
+    Image<float> *Isum_odd,
+    const int nx, const int ny, const int n_frames,
+    const ThirdOrderPolynomialModel *model,
+    const int device_id,
+    std::ostream &logfile,
+    CudaFailureState *failure = nullptr,
+    const ReconstructionOptions *options = nullptr
+);
+
+bool cudaRealSpaceInterpolationV2(
+    Image<float> &Isum,
+    Image<float> *Isum_even,
+    Image<float> *Isum_odd,
+    const std::vector<Image<float> > &Iframes,
+    const ThirdOrderPolynomialModel *model,
+    const int device_id,
+    std::ostream &logfile,
+    CudaFailureState *failure = nullptr,
+    const ReconstructionOptions *options = nullptr
 );
 
 #endif // _CUDA_ENABLED

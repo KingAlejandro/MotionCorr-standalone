@@ -252,6 +252,11 @@ if(BUILD_TESTING)
         add_executable(cpu_dose_bench tests/test_cpu_dose_symmetry.cpp)
         target_link_libraries(cpu_dose_bench PRIVATE motioncorr_core)
     endif()
+    # CPU real-space warp guards: non-finite source coordinates and the general-model
+    # last-row condition. Host only.
+    add_executable(cpu_warp_guards tests/test_cpu_warp_guards.cpp)
+    target_link_libraries(cpu_warp_guards PRIVATE motioncorr_core)
+    add_test(NAME CpuWarpGuards COMMAND cpu_warp_guards)
     add_executable(cpu_unweighted_stream tests/test_cpu_unweighted_stream.cpp)
     target_link_libraries(cpu_unweighted_stream PRIVATE motioncorr_core)
     if(UNIX AND NOT APPLE)
@@ -276,6 +281,15 @@ if(BUILD_TESTING)
     add_executable(realspace_border_validation tests/test_realspace_border_validation.cpp)
     add_test(NAME RealspaceBorderValidation COMMAND realspace_border_validation)
     set_tests_properties(RealspaceBorderValidation PROPERTIES LABELS "host" TIMEOUT 30)
+    # --local_interp cubic (device-free).
+    add_executable(local_interp_cubic tests/test_local_interp_cubic.cpp)
+    target_link_libraries(local_interp_cubic PRIVATE motioncorr_core)
+    add_test(NAME LocalInterpCubic COMMAND local_interp_cubic)
+    # MotionCorr v2 algorithmic helpers (device-free).
+    add_executable(test_motion_engine_v2 tests/test_motion_engine_v2.cpp)
+    target_include_directories(test_motion_engine_v2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(test_motion_engine_v2 PRIVATE cxx_std_17)
+    add_test(NAME MotionEngineV2Unit COMMAND test_motion_engine_v2)
     # #226 D2: retry lifetime arithmetic, checked without CUDA or a GPU.
     add_executable(patch_retry_admission tests/test_patch_retry_admission.cpp)
     target_include_directories(patch_retry_admission PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -496,6 +510,9 @@ if(BUILD_TESTING)
         add_test(NAME CudaAlignmentStability COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_alignment_stability.py $<TARGET_FILE:motioncorr> --gpu 0)
         set_tests_properties(CudaAlignmentStability PROPERTIES LABELS "cuda;hardware" TIMEOUT 120)
+        add_test(NAME CudaEarlyBinningRunner COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_early_binning_runner.py --binary $<TARGET_FILE:motioncorr> --gpu 0)
+        set_tests_properties(CudaEarlyBinningRunner PROPERTIES LABELS "cuda;hardware" TIMEOUT 600)
     endif()
         add_test(NAME SyntheticRegression
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_synthetic_regression.py
@@ -727,6 +744,15 @@ if(BUILD_TESTING AND CUDA)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_runner_contract.py
                 --binary $<TARGET_FILE:motioncorr> --case interpolate_shifts --gpu 0)
         set_tests_properties(RunnerInterpolateShiftsCuda PROPERTIES LABELS "cuda;hardware")
+        # CUDA global inverse FFT elision (oracle F of test_global_ifft_elision.py).
+        add_test(NAME GlobalIfftElisionCuda
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_global_ifft_elision.py
+                --binary $<TARGET_FILE:motioncorr> --gpu 0)
+        set_tests_properties(GlobalIfftElisionCuda PROPERTIES LABELS "cuda;hardware" TIMEOUT 600)
+        add_test(NAME V2EndToEndCuda
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v2_end_to_end.py
+                --binary $<TARGET_FILE:motioncorr> --gpu 0)
+        set_tests_properties(V2EndToEndCuda PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
         add_test(NAME StageProfileDeviceTiming
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage_profile.py
                 --binary $<TARGET_FILE:motioncorr> --gpu 0)
@@ -868,6 +894,23 @@ if(BUILD_TESTING AND CUDA)
             "mc_cuda::projectHermitianColumns(d_comp, nx, ny)" "${_zero_wrapper}" ${HERMITIAN_WRAPS})
         mc_cuda_mutant(CudaHermitianOracleMutant tests/cuda_hermitian_inverse.cpp cuda_realspace_dw oracle_dose_zero_boundary
             "mc_cuda::projectHermitianColumns((cufftComplex*)d_Fframe, nx, ny)" "${_zero_dose}" ${HERMITIAN_WRAPS})
+        # GPU early binning: the binned spectrum must equal the host crop of the
+        # unbinned device spectrum bit for bit and the CPU early-binning spectrum
+        # to float-FFT tolerance. Each mutant breaks one part of the crop.
+        add_executable(cuda_early_binning tests/cuda_early_binning.cpp)
+        target_link_libraries(cuda_early_binning PRIVATE motioncorr_core)
+        add_test(NAME CudaEarlyBinning COMMAND cuda_early_binning)
+        set_tests_properties(CudaEarlyBinning PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session no_row_wrap
+            "const int src_y = y < out_ny / 2 ? y : in_ny - out_ny + y;" "const int src_y = y;")
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session row_off_by_one
+            "const int src_y = y < out_ny / 2 ? y : in_ny - out_ny + y;" "const int src_y = y < out_ny / 2 ? y : in_ny - out_ny + y - 1;")
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session column_shift
+            "d_in[(size_t)src_y * in_nfx + x]" "d_in[(size_t)src_y * in_nfx + (x ? x - 1 : 0)]")
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session imag_unscaled
+            "r.y = v.y * scale;" "r.y = v.y;")
+        mc_cuda_mutant(CudaEarlyBinningMutant tests/cuda_early_binning.cpp cuda_movie_session binned_size_scale
+            "const float binned_inv_size = 1.0f / ((float)nx * ny);" "const float binned_inv_size = 1.0f / ((float)bin_nx * bin_ny);")
         add_executable(cuda_hermitian_ccf tests/cuda_patch_batch.cpp)
         target_compile_definitions(cuda_hermitian_ccf PRIVATE MC_CHECK_HERMITIAN)
         target_link_libraries(cuda_hermitian_ccf PRIVATE motioncorr_core)
@@ -935,14 +978,38 @@ if(BUILD_TESTING AND CUDA)
         target_link_libraries(cuda_realspace_border_branch PRIVATE motioncorr_core)
         add_test(NAME CudaRealspaceBorderBranch COMMAND cuda_realspace_border_branch)
         set_tests_properties(CudaRealspaceBorderBranch PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
-        # Mutants restore the float floor in one axis; the other axis and the
-        # control cases must still match.
+        # Mutants restore one narrowing conversion at a time (the float floor per axis, float
+        # frame coefficients, float normalised coordinates, float polynomial evaluation); the
+        # control cases must still match and some other case must not.
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw x_float
-            "int x0 = (int)floor((double)ix - (double)x_fitted);"
-            "int x0 = (int)floorf(x_target);")
+            "x0 = mc_warp::floorToInt((double)ix - x_fitted_d);"
+            "x0 = (int)floorf((float)ix - (float)x_fitted_d);")
         mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw y_float
-            "int y0 = (int)floor((double)iy - (double)y_fitted);"
-            "int y0 = (int)floorf(y_target);")
+            "y0 = mc_warp::floorToInt((double)iy - y_fitted_d);"
+            "y0 = (int)floorf((float)iy - (float)y_fitted_d);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coeff_float_x
+            "model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3;"
+            "(double)(float)(model.coeffX(c) * z + model.coeffX(c + 1) * z2 + model.coeffX(c + 2) * z3);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coeff_float_y
+            "model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3;"
+            "(double)(float)(model.coeffY(c) * z + model.coeffY(c + 1) * z2 + model.coeffY(c + 2) * z3);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coord_float_x
+            "const double xd = (double)ix / (double)nx - 0.5;"
+            "const double xd = (double)((float)ix / (float)nx - 0.5f);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw coord_float_y
+            "const double yd = (double)iy / (double)ny - 0.5;"
+            "const double yd = (double)((float)iy / (float)ny - 0.5f);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw poly_float_x
+            "const double x_fitted_d = x_C0 + (x_C1 + x_C2 * xd) * xd + (x_C3 + x_C4 * yd + x_C5 * xd) * yd;"
+            "const double x_fitted_d = (double)((float)x_C0 + ((float)x_C1 + (float)x_C2 * (float)xd) * (float)xd + ((float)x_C3 + (float)x_C4 * (float)yd + (float)x_C5 * (float)xd) * (float)yd);")
+        mc_cuda_mutant(CudaRealspaceBorderBranchMutant tests/cuda_realspace_border_branch.cpp cuda_realspace_dw poly_float_y
+            "const double y_fitted_d = y_C0 + (y_C1 + y_C2 * xd) * xd + (y_C3 + y_C4 * yd + y_C5 * xd) * yd;"
+            "const double y_fitted_d = (double)((float)y_C0 + ((float)y_C1 + (float)y_C2 * (float)xd) * (float)xd + ((float)y_C3 + (float)y_C4 * (float)yd + (float)y_C5 * (float)xd) * (float)yd);")
+        # --local_interp cubic: CPU/CUDA parity for v1 and v2 plus NaN/inf guards.
+        add_executable(cuda_cubic_warp tests/cuda_cubic_warp.cpp)
+        target_link_libraries(cuda_cubic_warp PRIVATE motioncorr_core)
+        add_test(NAME CudaCubicWarp COMMAND cuda_cubic_warp)
+        set_tests_properties(CudaCubicWarp PROPERTIES LABELS "cuda;hardware" TIMEOUT 300)
         # Worker-lifetime device gain retention: the produced sum is the oracle,
         # so a wrongly reused or wrongly retired buffer changes pixels.
         add_executable(cuda_local_admission tests/cuda_local_admission.cpp)
@@ -1209,13 +1276,13 @@ if(BUILD_TESTING AND CUDA)
         set(_runner "${CMAKE_CURRENT_SOURCE_DIR}/src/motioncorr_runner.cpp")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_runner}")
         file(READ "${_runner}" _runner_source)
-        set(_from "poly_model, !pre_dw_sum_needed);")
+        set(_from "poly_model, !pre_dw_sum_needed, &dw_opts);")
         string(FIND "${_runner_source}" "${_from}" _first)
         string(FIND "${_runner_source}" "${_from}" _last REVERSE)
         if(_first EQUAL -1 OR NOT _first EQUAL _last)
             message(FATAL_ERROR "dw alias mutant: target line missing or not unique in motioncorr_runner.cpp")
         endif()
-        string(REPLACE "${_from}" "poly_model, true);" _runner_source "${_runner_source}")
+        string(REPLACE "${_from}" "poly_model, true, &dw_opts);" _runner_source "${_runner_source}")
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/mutants/motioncorr_runner_dw_alias.cpp" "${_runner_source}")
         # The mutant object defines every symbol of the archive's runner object, so
         # the linker never pulls the original from motioncorr_core.

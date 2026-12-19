@@ -343,6 +343,28 @@ __global__ void scaleComplexKernel(cufftComplex *d_data, const size_t count, con
     }
 }
 
+// Fourier-space crop of one frame's R2C spectrum, with the forward transform's
+// 1/(nx*ny) scaling fused in. The index map is cropInFourierSpace()'s
+// (src/fftw.h): the low half of the output rows come from the top of the input,
+// the rest from its bottom; columns are a plain prefix. A copy, not a resample,
+// so the only arithmetic is the one float multiply scaleComplexKernel applies.
+__global__ void cropScaleFourierKernel(const cufftComplex *d_in, cufftComplex *d_out,
+                                       const int in_nfx, const int in_ny,
+                                       const int out_nfx, const int out_ny,
+                                       const float scale) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t count = (size_t)out_ny * out_nfx;
+    if (idx >= count) return;
+    const int y = (int)(idx / out_nfx);
+    const int x = (int)(idx % out_nfx);
+    const int src_y = y < out_ny / 2 ? y : in_ny - out_ny + y;
+    const cufftComplex v = d_in[(size_t)src_y * in_nfx + x];
+    cufftComplex r;
+    r.x = v.x * scale;
+    r.y = v.y * scale;
+    d_out[idx] = r;
+}
+
 __global__ void cropAndGroupPatchResidentKernel(
     const float *d_Iframes,
     float *d_Ipatches,
@@ -379,11 +401,13 @@ __global__ void cropAndGroupPatchResidentKernel(
 
 } // anonymous namespace
 
-CudaMovieSession::CudaMovieSession(int nx, int ny, int n_frames, int device_id, std::ostream &log)
+CudaMovieSession::CudaMovieSession(int nx, int ny, int n_frames, int device_id, std::ostream &log,
+                                   int bin_nx, int bin_ny)
     : patch_alignment_workspace(&failure_state),
       batched_patch_alignment_workspace(&failure_state),
       nx(nx), ny(ny), n_frames(n_frames), device_id(device_id),
-      nfx(nx / 2 + 1), logfile(log) {}
+      nfx(nx / 2 + 1), logfile(log),
+      bin_nx(bin_nx), bin_ny(bin_ny), raw_nx(nx), raw_ny(ny) {}
 
 CudaMovieSession::~CudaMovieSession() {
     release();
@@ -457,6 +481,24 @@ bool CudaMovieSession::initialize() {
                 << nx << "x" << ny << "x" << n_frames << std::endl;
         return false;
     }
+    // A binned session's crop is cropInFourierSpace(): the target must be a
+    // genuine reduction and even, as the CPU path requires.
+    const bool binned = bin_nx > 0 || bin_ny > 0;
+    if (binned && (bin_nx < 2 || bin_ny < 2 || bin_nx % 2 || bin_ny % 2 ||
+                   bin_nx > nx || bin_ny > ny)) {
+        logfile << "ERROR: Invalid binned dimensions " << bin_nx << "x" << bin_ny
+                << " for a " << nx << "x" << ny << " movie" << std::endl;
+        return false;
+    }
+    const int bin_nfx = bin_nx / 2 + 1;
+    // The spectrum buffer holds the binned spectrum. The nvCOMP ingest borrows it as
+    // scratch, so it keeps a floor of three raw frames; the ingest takes the largest
+    // chunk that fits, so a smaller arena only means smaller chunks.
+    size_t fframes_alloc_bytes = total_comp_bytes;
+    if (binned) {
+        const size_t binned_bytes = (size_t)n_frames * bin_ny * bin_nfx * sizeof(cufftComplex);
+        fframes_alloc_bytes = std::max(binned_bytes, std::min(total_comp_bytes, 3 * sz_real));
+    }
 
     mc_cuda::CudaWorkerPlanPool &gain_pool = mc_cuda::getWorkerPlanPool();
     const cudaError_t retired_error = gain_pool.retiredErrorFor(device_id);
@@ -487,8 +529,10 @@ bool CudaMovieSession::initialize() {
     // invalidated entry is discarded before allocating, for the same admission
     // reason as the gain above.
     mc_cuda::CudaWorkerPlanPool::GeometryEntry &geometry = gain_pool.geometry;
+    // A binned session never takes or returns a retained geometry: the key does not
+    // include the binning, and its buffers and plans are not the unbinned ones.
     const bool took_geometry =
-        mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled() &&
+        !binned && mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled() &&
         geometry.matches(device_id, nx, ny, n_frames);
     if (took_geometry) {
         d_Iframes = geometry.iframes;
@@ -519,7 +563,7 @@ bool CudaMovieSession::initialize() {
         StageScope alloc_scope("alloc movie buffers");
         if (!took_geometry) {
             cuda_result = cudaMalloc((void**)&d_Iframes, total_real_bytes);
-            if (cuda_result == cudaSuccess) cuda_result = cudaMalloc((void**)&d_Fframes, total_comp_bytes);
+            if (cuda_result == cudaSuccess) cuda_result = cudaMalloc((void**)&d_Fframes, fframes_alloc_bytes);
         }
         if (cuda_result == cudaSuccess) cuda_result = cudaMalloc((void**)&d_Isum, sz_real);
     }
@@ -535,22 +579,27 @@ bool CudaMovieSession::initialize() {
     // and each frame is synchronized before the next execution.
     // A single-frame batch keeps the inverse preservation tile to one frame.
     // The A100 batch-two sample exceeded the whole-process VRAM target.
-    int n[2] = {ny, nx};
+    // The forward transform runs at the movie's own size. Everything after it,
+    // including the inverse, runs at the binned size on a binned session.
     auto make_plan = [&](cufftHandle &plan, bool &has_plan, size_t &work_bytes,
                          cufftType type) -> bool {
+        const int px = (binned && type == CUFFT_C2R) ? bin_nx : nx;
+        const int py = (binned && type == CUFFT_C2R) ? bin_ny : ny;
+        const int pnfx = px / 2 + 1;
+        int n[2] = {py, px};
         cufftResult result = cufftCreate(&plan);
         if (result == CUFFT_SUCCESS) has_plan = true;
         if (result == CUFFT_SUCCESS) result = cufftSetAutoAllocation(plan, 0);
         if (result == CUFFT_SUCCESS) {
-            const int input_distance = type == CUFFT_R2C ? nx * ny : ny * nfx;
-            const int output_distance = type == CUFFT_R2C ? ny * nfx : nx * ny;
+            const int input_distance = type == CUFFT_R2C ? px * py : py * pnfx;
+            const int output_distance = type == CUFFT_R2C ? py * pnfx : px * py;
             result = cufftMakePlanMany(plan, 2, n, NULL, 1, input_distance,
                                        NULL, 1, output_distance, type, 1, &work_bytes);
         }
         if (result != CUFFT_SUCCESS) {
             recordCufftFailure(result, "initialize plan", __LINE__);
             recordFailure(cudaPeekAtLastError(), "initialize plan", __LINE__);
-            logfile << "ERROR: cuFFT plan failed for " << nx << "x" << ny
+            logfile << "ERROR: cuFFT plan failed for " << px << "x" << py
                     << " batch=1 type=" << type
                     << " code=" << result << std::endl;
             return false;
@@ -616,6 +665,12 @@ bool CudaMovieSession::initialize() {
             << " R2C work=" << fft_r2c_work_bytes << " C2R work=" << fft_c2r_work_bytes
             << " shared work=" << fft_work_bytes
             << " inverse tile=" << sz_comp << " bytes" << std::endl;
+    if (binned) {
+        logfile << "Movie early binning on the device: " << nx << "x" << ny << " -> "
+                << bin_nx << "x" << bin_ny << ", spectrum buffer " << fframes_alloc_bytes
+                << " bytes (" << total_comp_bytes << " unbinned)." << std::endl;
+    }
+    fframes_bytes = fframes_alloc_bytes;
 
     fourier_guard.reset();
     is_initialized = true;
@@ -653,7 +708,7 @@ void CudaMovieSession::release() {
     {
         mc_cuda::CudaWorkerPlanPool &pool = mc_cuda::getWorkerPlanPool();
         mc_cuda::CudaWorkerPlanPool::GeometryEntry &geometry = pool.geometry;
-        if (is_initialized && !failure_state.hasFailed() &&
+        if (is_initialized && !failure_state.hasFailed() && bin_nx == 0 &&
             mc_cuda::CudaWorkerPlanPool::geometryRetentionEnabled() &&
             !pool.retiredFor(device_id) && !geometry.held() &&
             has_plan_r2c && has_plan_c2r && d_fft_work && d_inverse_tile &&
@@ -711,6 +766,15 @@ void CudaMovieSession::release() {
     uploaded_group_start.clear();
     uploaded_group_size.clear();
     is_initialized = false;
+    // A binned session reports the binned geometry once its forward FFT has run;
+    // a later initialize() starts from the movie's own size again.
+    if (bin_nx > 0) {
+        nx = raw_nx;
+        ny = raw_ny;
+        nfx = raw_nx / 2 + 1;
+        binned_geometry_active = false;
+    }
+    fframes_bytes = 0;
     (void)mc_cuda::getWorkerPlanPool().releaseLease(this);
 }
 
@@ -1293,7 +1357,7 @@ bool CudaMovieSession::gatherFrameSamples(
     } scratch_scope = { this };
 
     mc_cuda::DeviceScratchArena arena(
-        d_Fframes, (size_t)n_frames * (size_t)ny * (size_t)nfx * sizeof(cufftComplex));
+        d_Fframes, fframes_bytes);
     int *d_f = (int *)arena.alloc(n * sizeof(int), sizeof(int));
     int *d_y = (int *)arena.alloc(n * sizeof(int), sizeof(int));
     int *d_x = (int *)arena.alloc(n * sizeof(int), sizeof(int));
@@ -1595,11 +1659,9 @@ bool CudaMovieSession::ingestCompressedTiffStrips(
         ~ScratchScope() { session->endIngestScratch(); }
     } scratch_scope = { this };
 
-    size_t arena_bytes = 0;
-    if (!mc_checked::mulSize((size_t)n_frames, (size_t)ny, arena_bytes) ||
-        !mc_checked::mulSize(arena_bytes, (size_t)nfx, arena_bytes) ||
-        !mc_checked::mulSize(arena_bytes, sizeof(cufftComplex), arena_bytes))
-        return decline_overflow("pre-FFT scratch arena size");
+    // The size d_Fframes was allocated with: n_frames * ny * nfx complex when
+    // unbinned, and smaller on a binned session (see initialize()).
+    const size_t arena_bytes = fframes_bytes;
     mc_cuda::DeviceScratchArena arena(d_Fframes, arena_bytes);
 
     // Pinned host memory is a per-worker resource, not a per-session one, and under
@@ -2076,6 +2138,7 @@ bool CudaMovieSession::ingestCompressedTiffStrips(
 #endif
 
 bool CudaMovieSession::computeGlobalForwardFFT() {
+    if (bin_nx > 0) return computeGlobalForwardFFTBinned();
     if (failure_state.isPoisoned() || !is_initialized || !has_plan_r2c) return false;
     if (refuseInvalidRealFrames("the forward FFT")) return false;
     // Takes d_Fframes for the spectrum. Refused while ingest scratch views into the
@@ -2125,6 +2188,74 @@ bool CudaMovieSession::computeGlobalForwardFFT() {
     }
     HANDLE_ERROR(cudaDeviceSynchronize());
 
+    return true;
+}
+
+// GPU early binning. Each frame is transformed at the movie's own size into the
+// one-frame inverse tile (exactly a raw-size spectrum), then cropped and scaled
+// straight into its slot of the binned spectrum in d_Fframes. A frame's slot
+// starts at or before where an unbinned spectrum slot would, and nothing else
+// lives in d_Fframes once the ingest scratch is dead, so no second spectrum
+// buffer exists: the raw spectrum is never stored for more than one frame.
+//
+// The geometry switches only after every frame succeeded. A failure therefore
+// leaves nx/ny and d_Iframes as the raw movie, which is what the caller's
+// preserve-and-fall-back path downloads.
+bool CudaMovieSession::computeGlobalForwardFFTBinned() {
+    if (failure_state.isPoisoned() || !is_initialized || !has_plan_r2c || !d_inverse_tile) return false;
+    if (binned_geometry_active) {
+        logfile << "ERROR: the binned forward FFT already ran for this session." << std::endl;
+        return false;
+    }
+    if (refuseInvalidRealFrames("the binned forward FFT")) return false;
+    if (!fourier_guard.beginFourierWrite()) {
+        logfile << "ERROR: forward FFT refused: the Fourier buffer still holds live "
+                   "ingest scratch." << std::endl;
+        return false;
+    }
+    HANDLE_ERROR(cudaSetDevice(device_id));
+
+    const int bin_nfx = bin_nx / 2 + 1;
+    const size_t real_stride = (size_t)nx * ny;
+    const size_t binned_stride = (size_t)bin_ny * bin_nfx;
+    if ((size_t)n_frames * binned_stride * sizeof(cufftComplex) > fframes_bytes) {
+        logfile << "ERROR: the binned spectrum does not fit the Fourier buffer." << std::endl;
+        recordFailure(cudaErrorInvalidValue, "binned forward FFT size", __LINE__);
+        return false;
+    }
+    auto drain_after_failure = [&]() { recordFailure(cudaDeviceSynchronize(), "binned forward FFT drain", __LINE__); };
+    // Same expression scaleComplexKernel receives in the unbinned transform.
+    const float binned_inv_size = 1.0f / ((float)nx * ny);
+    const int block = 256;
+    const int grid = (int)((binned_stride + block - 1) / block);
+    for (int iframe = 0; iframe < n_frames; iframe++) {
+        const cufftResult res = cufftExecR2C(plan_r2c, (cufftReal*)(d_Iframes + (size_t)iframe * real_stride),
+                                             d_inverse_tile);
+        if (res != CUFFT_SUCCESS) {
+            logfile << "cuFFT Error in " << __FILE__ << ":" << __LINE__ << " : " << res << std::endl;
+            recordCufftFailure(res, __func__, __LINE__);
+            drain_after_failure();
+            return false;
+        }
+        cropScaleFourierKernel<<<grid, block>>>(d_inverse_tile, d_Fframes + (size_t)iframe * binned_stride,
+                                                nfx, ny, bin_nfx, bin_ny, binned_inv_size);
+        const cudaError_t launch = cudaGetLastError();
+        if (launch != cudaSuccess) {
+            logfile << "CUDA Error in " << __FILE__ << ":" << __LINE__ << " : " << cudaGetErrorString(launch) << std::endl;
+            recordFailure(launch, __func__, __LINE__);
+            drain_after_failure();
+            return false;
+        }
+    }
+    HANDLE_ERROR(cudaDeviceSynchronize());
+
+    nx = bin_nx;
+    ny = bin_ny;
+    nfx = bin_nfx;
+    binned_geometry_active = true;
+    // d_Iframes still holds the raw movie, which no stage at the binned size can
+    // read. The binned inverse FFT rewrites it.
+    real_frames_invalid_reason = "binned forward FFT replaced the raw movie; the binned inverse FFT has not rewritten it";
     return true;
 }
 
@@ -2223,7 +2354,8 @@ bool CudaMovieSession::releasePatchAlignmentWorkspace() {
 }
 
 bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_groups,
-                                         RFLOAT scaled_B, RFLOAT ccf_downsample) {
+                                         RFLOAT scaled_B, RFLOAT ccf_downsample,
+                                         bool v2_mode) {
     if (!is_initialized || failure_state.isPoisoned()) return false;
     HANDLE_ERROR(cudaSetDevice(device_id));
     // Ask cuFFT for the work sizes of the actual plans, with automatic device
@@ -2244,7 +2376,10 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
         return true;
     };
     int wx = 0, wy = 0;
-    patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    if (v2_mode)
+        v2PatchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    else
+        patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
     size_t prep_work = 0, align_work = 0;
     if (!plan_bytes(patch_w, patch_h, CUFFT_R2C, prep_work) ||
         !plan_bytes(wx, wy, CUFFT_C2R, align_work)) return false;
@@ -2256,7 +2391,7 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
     const size_t window = (size_t)wy * (wx / 2 + 1);
     const size_t alignment = (2 * n_groups + 1) * window * sizeof(cufftComplex) +
         window * sizeof(float) + (size_t)n_groups * wx * wy * sizeof(float) +
-        4 * n_groups * sizeof(float) + align_work;
+        (v2_mode ? 5 : 4) * n_groups * sizeof(float) + align_work;
     size_t free_bytes = 0, total_bytes = 0;
     HANDLE_ERROR(cudaMemGetInfo(&free_bytes, &total_bytes));
     const size_t required = patch_preparation_bytes + alignment;
@@ -2269,7 +2404,8 @@ bool CudaMovieSession::admitLocalAlignment(int patch_w, int patch_h, int n_group
 }
 
 bool CudaMovieSession::admitPatchRetry(int patch_w, int patch_h, int n_groups,
-                                     RFLOAT scaled_B, RFLOAT ccf_downsample) {
+                                     RFLOAT scaled_B, RFLOAT ccf_downsample,
+                                     bool v2_mode) {
     if (!is_initialized || failure_state.isPoisoned()) return false;
     HANDLE_ERROR(cudaSetDevice(device_id));
     // Only a non-converged patch needs this peak. The retry holds its full
@@ -2288,7 +2424,10 @@ bool CudaMovieSession::admitPatchRetry(int patch_w, int patch_h, int n_groups,
         patch_w % 2 || patch_h % 2 || patch_w > INT_MAX / patch_h)
         return refuse_size();
     int wx = 0, wy = 0;
-    patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    if (v2_mode)
+        v2PatchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
+    else
+        patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, wx, wy);
     if (!mc_cuda::patchRetryRequiredBytes(patch_w, patch_h, n_groups, wx, wy, 0, required))
         return refuse_size();
     // Match the retry's batch-n_groups, out-of-place C2R plan. Do not allocate
@@ -2484,7 +2623,8 @@ void CudaMovieSession::alignPatchesBatched(
     const std::vector<PatchBox> &boxes,
     int n_groups, const int *group_start, const int *group_size,
     RFLOAT scaled_B, int max_iter, RFLOAT ccf_downsample, int cap,
-    std::vector<PatchBatchOutcome> &outcomes)
+    std::vector<PatchBatchOutcome> &outcomes,
+    bool v2_mode)
 {
     const int n_patches = (int)boxes.size();
     outcomes.assign(n_patches, PatchBatchOutcome());
@@ -2514,15 +2654,15 @@ void CudaMovieSession::alignPatchesBatched(
     }
     BatchedPatchAlignmentWorkspace &workspace = batched_patch_alignment_workspace;
     const size_t per_patch = BatchedPatchAlignmentWorkspace::bytesPerPatch(
-        n_groups, patch_w, patch_h, scaled_B, ccf_downsample);
+        n_groups, patch_w, patch_h, scaled_B, ccf_downsample, v2_mode);
     int chunk = choosePatchBatchChunk(n_patches, per_patch, free_bytes, total_bytes, cap);
     // The estimate omits allocator granularity and the cuFFT work area, so a
     // declined reservation is retried smaller before giving up.
     while (chunk > 0 && !workspace.reserve(chunk, n_groups, patch_w, patch_h, scaled_B,
-                                           ccf_downsample, device_id))
+                                           ccf_downsample, device_id, v2_mode))
         chunk /= 2;
     const int n_chunks = chunk > 0 ? (n_patches + chunk - 1) / chunk : 0;
-    logfile << "Batched patch alignment: " << n_patches << " patches, chunk size " << chunk
+    logfile << "Batched patch alignment" << (v2_mode ? " (v2)" : "") << ": " << n_patches << " patches, chunk size " << chunk
             << " (cap " << cap << ", " << n_chunks << " chunk(s)); free device memory "
             << (free_bytes >> 20) << " of " << (total_bytes >> 20) << " MiB";
     if (chunk == 0) {
@@ -2535,7 +2675,10 @@ void CudaMovieSession::alignPatchesBatched(
 
     // Slots hold only each patch's CCF window (cudaAlignPatchBatchDevice).
     int window_nx = 0, window_ny = 0;
-    patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
+    if (v2_mode)
+        v2PatchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
+    else
+        patchSpectrumWindow(patch_w, patch_h, scaled_B, ccf_downsample, window_nx, window_ny);
     std::vector<std::vector<RFLOAT> > xs(chunk), ys(chunk);
     std::vector<PatchBatchLog> logs(chunk);
     size_t min_free = free_bytes;
@@ -2565,9 +2708,15 @@ void CudaMovieSession::alignPatchesBatched(
             return;
         }
         for (int j = 0; j < count; j++) xs[j].assign(n_groups, (RFLOAT)0), ys[j].assign(n_groups, (RFLOAT)0);
-        cudaAlignPatchBatchDevice(workspace, count, n_groups, patch_w, patch_h, scaled_B,
-                                  xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
-                                  logs.data());
+        if (v2_mode) {
+            cudaAlignPatchBatchDeviceV2(workspace, count, n_groups, patch_w, patch_h, scaled_B,
+                                        xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
+                                        logs.data());
+        } else {
+            cudaAlignPatchBatchDevice(workspace, count, n_groups, patch_w, patch_h, scaled_B,
+                                      xs.data(), ys.data(), max_iter, ccf_downsample, device_id,
+                                      logs.data());
+        }
         size_t chunk_free = 0, chunk_total = 0;
         if (cudaMemGetInfo(&chunk_free, &chunk_total) == cudaSuccess)
             min_free = std::min(min_free, chunk_free);
@@ -2590,7 +2739,8 @@ bool CudaMovieSession::reconstructDoseWeighted(
     const std::vector<RFLOAT> &doses,
     const RFLOAT apix,
     const ThirdOrderPolynomialModel *model,
-    bool consume_real_frames
+    bool consume_real_frames,
+    const ReconstructionOptions *options
 ) {
     if (failure_state.isPoisoned() || !is_initialized || !has_plan_c2r || !d_fft_work ||
         !d_inverse_tile) return false;
@@ -2608,18 +2758,58 @@ bool CudaMovieSession::reconstructDoseWeighted(
         logfile << "Dose-weighting scratch borrowed from the consumed real-space movie" << std::endl;
     }
     return cudaDoseWeightAndInterpolateDevice(d_Fframes, Isum, nx, ny, n_frames, doses, apix, model,
-                                              device_id, logfile, &failure_state, plan_c2r, &scratch);
+                                              device_id, logfile, &failure_state, plan_c2r, &scratch, options);
 }
 
 bool CudaMovieSession::reconstructUnweighted(
     Image<float> &Isum,
     Image<float> *Isum_even,
     Image<float> *Isum_odd,
-    const ThirdOrderPolynomialModel *model
+    const ThirdOrderPolynomialModel *model,
+    const ReconstructionOptions *options
 ) {
     if (failure_state.isPoisoned() || !is_initialized) return false;
     if (refuseInvalidRealFrames("the unweighted reconstruction")) return false;
-    return cudaRealSpaceInterpolationDevice(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state);
+    return cudaRealSpaceInterpolationDevice(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state, options);
+}
+
+bool CudaMovieSession::reconstructDoseWeightedV2(
+    Image<float> &Isum,
+    const std::vector<RFLOAT> &doses,
+    const RFLOAT apix,
+    const ThirdOrderPolynomialModel *model,
+    bool use_blur_weighting,
+    const std::vector<double> *vel_x,
+    const std::vector<double> *vel_y,
+    bool blur_signed,
+    bool consume_real_frames,
+    const ReconstructionOptions *options
+) {
+    if (failure_state.isPoisoned() || !is_initialized || !has_plan_c2r || !d_fft_work ||
+        !d_inverse_tile) return false;
+    DoseWeightScratch scratch_v2;
+    scratch_v2.fourier = d_inverse_tile;
+    if (consume_real_frames && d_Iframes &&
+        mc_cuda::doseScratchLayout(nx, ny, n_frames).total_bytes <= (size_t)n_frames * nx * ny * sizeof(float)) {
+        scratch_v2.block = reinterpret_cast<char*>(d_Iframes);
+        real_frames_invalid_reason = "dose weighting v2 consumed it as scratch";
+        logfile << "Dose-weighting v2 scratch borrowed from the consumed real-space movie" << std::endl;
+    }
+    return cudaDoseWeightAndInterpolateDeviceV2(d_Fframes, Isum, nx, ny, n_frames, doses, apix, model,
+                                                device_id, logfile, use_blur_weighting, vel_x, vel_y,
+                                                blur_signed, &failure_state, plan_c2r, &scratch_v2, options);
+}
+
+bool CudaMovieSession::reconstructUnweightedV2(
+    Image<float> &Isum,
+    Image<float> *Isum_even,
+    Image<float> *Isum_odd,
+    const ThirdOrderPolynomialModel *model,
+    const ReconstructionOptions *options
+) {
+    if (failure_state.isPoisoned() || !is_initialized) return false;
+    if (refuseInvalidRealFrames("the unweighted v2 reconstruction")) return false;
+    return cudaRealSpaceInterpolationDeviceV2(d_Iframes, Isum, Isum_even, Isum_odd, nx, ny, n_frames, model, device_id, logfile, &failure_state, options);
 }
 
 bool CudaMovieSession::downloadFourierFrames(std::vector<MultidimArray<fComplex> > &Fframes) {

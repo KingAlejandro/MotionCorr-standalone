@@ -426,6 +426,32 @@ class TestNextGenMC(unittest.TestCase):
             s0_res = run_stage0_global(None, pixel_size=0.885, do_fine_refine=True, cuda_backend=sess)
         self.assertLess(float(np.max(np.abs(s0_cpu.shifts - s0_res.shifts))), 1e-3)
 
+    def test_odd_height_fixed_pattern_cuda_matches_numpy(self) -> None:
+        """Odd heights: the CUDA fixed-pattern separation must use NumPy's frequency signs.
+
+        Row (ny-1)/2 of an odd-height transform is a positive frequency; treating it as
+        negative corrupts the map (RMSE ~2.5e-3 at 129 rows vs ~1e-7 for the even control).
+        """
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.stage1_weights import estimate_fixed_pattern
+
+        backend = get_cuda_backend(device_id=0)
+        if backend is None:
+            self.skipTest("libnextgen_mc_cuda.so not built on this host")
+        nx, nf = 128, 8
+        for ny in (129, 128):
+            scene = _make_bandlimited_scene(ny, nx, seed=1290)
+            shifts = np.stack([np.linspace(0.0, 5.3, nf), np.linspace(0.0, -3.7, nf)], axis=-1)
+            yy, xx = np.mgrid[0:ny, 0:nx]
+            pattern = 0.3 * np.sin(2 * np.pi * (17 * yy / ny + 5 * xx / nx)) + 0.2 * np.cos(2 * np.pi * 64 * yy / ny)
+            frames = np.stack(
+                [_shift_fourier(scene, shifts[t, 0], shifts[t, 1]) + pattern for t in range(nf)], axis=0
+            ).astype(np.float32)
+            b_cpu, _ = estimate_fixed_pattern(frames, shifts)
+            b_gpu, _ = backend.estimate_fixed_pattern(frames, shifts)
+            rmse = float(np.sqrt(np.mean((np.asarray(b_cpu, np.float64) - np.asarray(b_gpu, np.float64)) ** 2)))
+            self.assertLess(rmse, 1e-5, f"ny={ny}: CPU vs CUDA fixed-pattern RMSE {rmse:.3e}")
+
     def test_stage0_cuda_matches_numpy(self) -> None:
         """Full GPU Stage 0 (pairwise + fine LOO Fourier refine) must match NumPy Stage 0."""
         from research.nextgen_mc.cuda.wrapper import get_cuda_backend

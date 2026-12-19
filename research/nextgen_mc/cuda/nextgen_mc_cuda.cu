@@ -159,7 +159,7 @@ __global__ void k_apply_preshift(
     int y = rem / nfx;
     int x = rem - y * nfx;
 
-    int sy = (y < ny / 2) ? y : (y - ny);
+    int sy = (y < (ny + 1) / 2) ? y : (y - ny);  // NumPy fftfreq sign for odd and even ny
     double ky = ((double)sy / (double)ny) / ds;
     double kx = ((double)x / (double)(2 * (nfx - 1))) / ds; // exact for even nx
     double ux = shifts[2 * t];
@@ -310,7 +310,7 @@ __global__ void k_fp_accum_batch(
     if (k >= plane) return;
     int y = (int)(k / nfx);
     int x = (int)(k - (size_t)y * nfx);
-    int sy = (y < ny / 2) ? y : (y - ny);
+    int sy = (y < (ny + 1) / 2) ? y : (y - ny);  // NumPy fftfreq sign for odd and even ny
     double ky = (double)sy / (double)ny;
     double kx = (double)x / (double)nx;
 

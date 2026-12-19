@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve, cholesky, eigh, solve_triangular
 
 from .basis import DisplacementBasis
 from .stage1_weights import Stage1Data
@@ -132,11 +133,16 @@ def build_fisher_hessian(
     k_xy = (base_w * kx2d * ky2d).ravel()
     k_yy = (base_w * ky2d * ky2d).ravel()
 
-    # a2: (N, n_k)
-    a2 = (dose_amp.astype(np.float64) ** 2).reshape(n_frames, -1)
-    K_xx = (a2 * k_xx[None, :]) @ a2.T  # (N, N)
-    K_xy = (a2 * k_xy[None, :]) @ a2.T
-    K_yy = (a2 * k_yy[None, :]) @ a2.T
+    # a2: (N, n_k) — fast path when dose_amp is identically 1.0 (default align)
+    if float(dose_amp.min()) == 1.0 and float(dose_amp.max()) == 1.0:
+        K_xx = np.full((n_frames, n_frames), float(np.sum(k_xx)), dtype=np.float64)
+        K_xy = np.full((n_frames, n_frames), float(np.sum(k_xy)), dtype=np.float64)
+        K_yy = np.full((n_frames, n_frames), float(np.sum(k_yy)), dtype=np.float64)
+    else:
+        a2 = (dose_amp.astype(np.float64) ** 2).reshape(n_frames, -1)
+        K_xx = (a2 * k_xx[None, :]) @ a2.T  # (N, N)
+        K_xy = (a2 * k_xy[None, :]) @ a2.T
+        K_yy = (a2 * k_yy[None, :]) @ a2.T
 
     # Single-axis basis design matrices A[w, t, i] of shape (W, N, na)
     # Build efficiently: global part is identical for all w; local part is Phi_s[w, m] * Psi[t, r]
@@ -144,48 +150,40 @@ def build_fisher_hessian(
     Q = basis.Q_global  # (N, ng)
     Psi = basis.Psi  # (N, Rt)
 
-    # Check if rho_wt is uniform (fast path!)
-    uniform_rho = bool(np.allclose(rho_wt, 1.0, atol=1e-7))
-    if uniform_rho:
-        def _block_from_K(K_mat: np.ndarray) -> np.ndarray:
-            F = np.diag(K_mat.sum(axis=1)) - K_mat  # (N, N) exact PSD
-            # Spatial Gram over tiles:
-            # Global-Global: W * Q^T F Q
-            H_gg = float(n_tiles) * (Q.T @ F @ Q)
-            # Global-Local: (sum_w Phi_s[w])_m * (Q^T F Psi)_g,r
-            s_sum = Phi_s.sum(axis=0)  # (Ms,)
-            QFP = Q.T @ F @ Psi  # (ng, Rt)
-            H_gl = np.einsum("m,gr->gmr", s_sum, QFP).reshape(ng, -1)
-            # Local-Local: (Phi_s^T Phi_s)_{m,n} * (Psi^T F Psi)_{r,q}
-            S_gram = Phi_s.T @ Phi_s  # (Ms, Ms)
-            PFP = Psi.T @ F @ Psi  # (Rt, Rt)
-            H_ll = np.kron(S_gram, PFP)
-            H_blk = np.empty((na, na), dtype=np.float64)
-            H_blk[:ng, :ng] = H_gg
-            H_blk[:ng, ng:] = H_gl
-            H_blk[ng:, :ng] = H_gl.T
-            H_blk[ng:, ng:] = H_ll
-            return H_blk
+    # Fast factored assembly: uniform-rho Kronecker base + exact delta only on outlier tiles
+    def _block_from_K(K_mat: np.ndarray) -> np.ndarray:
+        F1 = np.diag(K_mat.sum(axis=1)) - K_mat  # (N, N) exact PSD
+        H_gg = float(n_tiles) * (Q.T @ F1 @ Q)
+        s_sum = Phi_s.sum(axis=0)  # (Ms,)
+        QFP1 = Q.T @ F1 @ Psi  # (ng, Rt)
+        H_gl = np.einsum("m,gr->gmr", s_sum, QFP1).reshape(ng, -1)
+        S_gram = Phi_s.T @ Phi_s  # (Ms, Ms)
+        PFP1 = Psi.T @ F1 @ Psi  # (Rt, Rt)
+        H_ll = np.kron(S_gram, PFP1)
 
-        H_xx = _block_from_K(K_xx)
-        H_xy = _block_from_K(K_xy)
-        H_yy = _block_from_K(K_yy)
-    else:
-        # Per-tile Huber weights rho_wt (W, N)
-        H_xx = np.zeros((na, na), dtype=np.float64)
-        H_xy = np.zeros((na, na), dtype=np.float64)
-        H_yy = np.zeros((na, na), dtype=np.float64)
-        for w in range(n_tiles):
-            rw = rho_wt[w]
-            phi_w = Phi_s[w]  # (Ms,)
-            # Build A_w (N, na)
-            Aw = np.empty((n_frames, na), dtype=np.float64)
-            Aw[:, :ng] = Q
-            Aw[:, ng:] = np.einsum("m,tr->tmr", phi_w, Psi).reshape(n_frames, -1)
-            rAw = rw[:, None] * Aw  # (N, na)
-            for K_mat, H_acc in ((K_xx, H_xx), (K_xy, H_xy), (K_yy, H_yy)):
+        outlier_tiles = np.nonzero(np.any(np.abs(rho_wt - 1.0) > 1e-7, axis=1))[0]
+        if outlier_tiles.size > 0:
+            for w in outlier_tiles.tolist():
+                rw = rho_wt[w]
+                phi_w = Phi_s[w]
                 d_w = rw * (K_mat @ rw)
-                H_acc += (Aw.T * d_w[None, :]) @ Aw - rAw.T @ (K_mat @ rAw)
+                dF = np.diag(d_w) - (rw[:, None] * K_mat * rw[None, :]) - F1
+                H_gg += Q.T @ dF @ Q
+                QFP_d = Q.T @ dF @ Psi
+                H_gl += np.einsum("m,gr->gmr", phi_w, QFP_d).reshape(ng, -1)
+                PFP_d = Psi.T @ dF @ Psi
+                H_ll += np.kron(np.outer(phi_w, phi_w), PFP_d)
+
+        H_blk = np.empty((na, na), dtype=np.float64)
+        H_blk[:ng, :ng] = H_gg
+        H_blk[:ng, ng:] = H_gl
+        H_blk[ng:, :ng] = H_gl.T
+        H_blk[ng:, ng:] = H_ll
+        return H_blk
+
+    H_xx = _block_from_K(K_xx)
+    H_xy = _block_from_K(K_xy)
+    H_yy = _block_from_K(K_yy)
 
     H = np.empty((2 * na, 2 * na), dtype=np.float64)
     H[:na, :na] = H_xx
@@ -228,17 +226,14 @@ def _compute_huber_weights(scores_wt: np.ndarray, z_thresh: float = 3.5) -> np.n
     if n_tiles < 9:
         return np.ones_like(scores_wt, dtype=np.float64)
 
+    med = np.median(scores_wt, axis=0)  # (N,)
+    mad = np.median(np.abs(scores_wt - med[None, :]), axis=0)  # (N,)
+    sigma = 1.4826 * mad
+    valid = sigma > 1e-12
     rho = np.ones_like(scores_wt, dtype=np.float64)
-    for t in range(n_frames):
-        s = scores_wt[:, t]
-        med = float(np.median(s))
-        mad = float(np.median(np.abs(s - med)))
-        sigma = 1.4826 * mad
-        if sigma <= 1e-12:
-            continue
-        # Only penalize tiles with abnormally LOW alignment score (negative z)
-        z_neg = np.maximum(0.0, (med - s) / sigma)
-        rho[:, t] = np.where(
+    if np.any(valid):
+        z_neg = np.maximum(0.0, (med[None, valid] - scores_wt[:, valid]) / sigma[None, valid])
+        rho[:, valid] = np.where(
             z_neg <= z_thresh,
             1.0,
             np.maximum(0.15, z_thresh / np.maximum(z_neg, 1e-12)),
@@ -261,12 +256,37 @@ def compute_b_mot_map(
     xs = np.linspace(0.0, basis.nx - 1.0, grid_n)
     ys = np.linspace(0.0, basis.ny - 1.0, grid_n)
     xx, yy = np.meshgrid(xs, ys, indexing="xy")
-    cov = basis.point_displacement_covariance(
-        Sigma_theta, xx.ravel(), yy.ravel(), gauge="centroid"
-    )  # (N, G*G, 2, 2)
-    w = basis.gauge_weights[:, None]  # (N, 1)
-    tr_t = cov[:, :, 0, 0] + cov[:, :, 1, 1]  # (N, G*G)
-    mean_tr_px2 = np.sum(w * tr_t, axis=0)  # (G*G,)
+    Phi_s = basis.eval_spatial(xx.ravel(), yy.ravel())  # (G*G, Ms)
+    na = basis.n_axis
+    ng = basis.n_global_axis
+    Ms = basis.n_spatial
+    Rt = basis.n_temporal
+    w = basis.gauge_weights  # (N,)
+    Q = basis.Q_global
+    P = basis.Psi
+
+    # Exact linear trace sum over axes (xx + yy) and dose-weighted frames w_t:
+    S_tr = Sigma_theta[:na, :na] + Sigma_theta[na:, na:]
+    S_gg = S_tr[:ng, :ng]
+    S_gl = S_tr[:ng, ng:]
+    S_lg = S_tr[ng:, :ng]
+    S_ll = S_tr[ng:, ng:].reshape(Ms, Rt, Ms, Rt)
+
+    # Global scalar: sum_t w_t (q_t^T S_gg q_t)
+    c_gg = float(np.sum(w * np.sum((Q @ S_gg) * Q, axis=1)))
+    # Cross linear in Phi_s: sum_t w_t * (q_t^T S_gl + (S_lg q_t)^T) (Phi_s (x) p_t)
+    Q_Sgl = (Q @ S_gl).reshape(basis.n_frames, Ms, Rt)
+    Slg_Q = (S_lg @ Q.T).reshape(Ms, Rt, basis.n_frames)
+    v_cross = np.sum(w[:, None] * (np.sum(Q_Sgl * P[:, None, :], axis=2) + np.sum(Slg_Q * P.T[None, :, :], axis=1).T), axis=0)
+    c_cross = Phi_s @ v_cross
+    # Local quadratic: Phi_s @ (sum_t w_t M_ll[t]) @ Phi_s^T
+    # Note: sum_t w_t P[t, r] P[t, q] = (P^T diag(w) P)_{r, q} == I_{Rt} (orthonormal!),
+    # compute explicitly via G_t = (P * w[:, None]).T @ P for full generality.
+    G_t = (P * w[:, None]).T @ P  # (Rt, Rt)
+    M_avg = np.einsum("mrnq,rq->mn", S_ll, G_t)  # (Ms, Ms)
+    c_ll = np.sum((Phi_s @ M_avg) * Phi_s, axis=1)
+
+    mean_tr_px2 = c_gg + c_cross + c_ll
     b_mot = (4.0 * (np.pi**2) * (float(pixel_size) ** 2) * mean_tr_px2).reshape(
         grid_n, grid_n
     )
@@ -310,8 +330,8 @@ def run_stage2_solver(
         )
 
     def eval_data(theta_cur: np.ndarray, rho_cur: np.ndarray):
-        u_wt = basis.eval_field(
-            theta_cur, geom.centers_x, geom.centers_y, gauge="centroid"
+        u_wt = basis.eval_field_with_phi(
+            theta_cur, Phi_s, gauge="centroid"
         ).transpose(1, 0, 2)  # (W, N, 2)
         if gpu_ctx is not None:
             obj, grad_u, scores = cuda_backend.eval_stage2(gpu_ctx, u_wt, rho_cur)
@@ -328,17 +348,30 @@ def run_stage2_solver(
         grad_theta = _project_grad_to_theta(basis, Phi_s, grad_u)
         return obj, grad_theta, scores
 
-    # Precompute unit local prior precision block (for MacKay Empirical Bayes)
+    # Precompute unit local & global prior precision blocks (for MacKay Empirical Bayes)
     na = basis.n_axis
     ng = basis.n_global_axis
+    Lambda_glob = basis.build_prior_precision(
+        lambda_global_accel=lambda_global_accel,
+        alpha_local=0.0,
+        local_ridge=local_ridge,
+        local_bend=local_bend,
+    )
     Lambda_unit_full = basis.build_prior_precision(
         lambda_global_accel=0.0,
         alpha_local=1.0,
         local_ridge=local_ridge,
         local_bend=local_bend,
     )
+    glob_idx = np.r_[np.arange(0, ng), np.arange(na, na + ng)]
     loc_idx = np.r_[np.arange(ng, na), np.arange(na + ng, 2 * na)]
     L0_loc = Lambda_unit_full[np.ix_(loc_idx, loc_idx)]
+    R_loc = None
+    if len(loc_idx) > 0:
+        try:
+            R_loc = cholesky(L0_loc, lower=False)
+        except np.linalg.LinAlgError:
+            R_loc = None
 
     total_iters = 0
     final_obj = 0.0
@@ -366,12 +399,7 @@ def run_stage2_solver(
         scores_wt = np.zeros((n_tiles, n_frames), dtype=np.float64)
 
         for outer in range(n_outer):
-            Lambda = basis.build_prior_precision(
-                lambda_global_accel=lambda_global_accel,
-                alpha_local=alpha_local,
-                local_ridge=local_ridge,
-                local_bend=local_bend,
-            )
+            Lambda = Lambda_glob + alpha_local * Lambda_unit_full
             if outer > 0 and use_huber_irls:
                 rho_wt = _compute_huber_weights(scores_wt)
                 H_fi = build_fisher_hessian(
@@ -389,6 +417,10 @@ def run_stage2_solver(
             # Slight diagonal floor for numerical stability on zero-signal edge cases
             diag_floor = max(1e-8, 1e-10 * float(np.trace(H_total)) / max(1, basis.n_params))
             H_solve = H_total + diag_floor * np.eye(basis.n_params)
+            try:
+                cho_H_solve = cho_factor(H_solve, lower=True, check_finite=False)
+            except np.linalg.LinAlgError:
+                cho_H_solve = None
 
             obj_data, g_data, scores_wt = eval_data(theta, rho_wt)
             obj = obj_data - 0.5 * float(theta @ (Lambda @ theta))
@@ -399,16 +431,17 @@ def run_stage2_solver(
                 grad_norm = float(np.linalg.norm(grad))
                 if grad_norm < 1e-9:
                     break
-                H_cur = H_solve if damping == 0.0 else (H_solve + damping * np.eye(basis.n_params))
-                try:
-                    step = np.linalg.solve(H_cur, grad)
-                except np.linalg.LinAlgError:
-                    step = np.linalg.lstsq(H_cur, grad, rcond=None)[0]
+                if damping == 0.0 and cho_H_solve is not None:
+                    step = cho_solve(cho_H_solve, grad, check_finite=False)
+                else:
+                    H_cur = H_solve if damping == 0.0 else (H_solve + damping * np.eye(basis.n_params))
+                    try:
+                        step = np.linalg.solve(H_cur, grad)
+                    except np.linalg.LinAlgError:
+                        step = np.linalg.lstsq(H_cur, grad, rcond=None)[0]
 
                 # Guard against huge single-step jumps outside the Fourier phase basin
-                u_step = basis.eval_field(
-                    step, geom.centers_x, geom.centers_y, gauge="centroid"
-                )
+                u_step = basis.eval_field_with_phi(step, Phi_s, gauge="centroid")
                 max_u_step = float(np.max(np.hypot(u_step[..., 0], u_step[..., 1])))
                 if max_u_step > 2.5:
                     step *= 2.5 / max_u_step
@@ -447,53 +480,85 @@ def run_stage2_solver(
 
             # Converged MacKay Empirical Bayes fixed-point update for alpha_local
             if use_empirical_bayes and outer < n_outer - 1 and len(loc_idx) > 0:
-                # Linearize exact likelihood around current theta: g_lin = H_fi @ theta + g_data_cur
-                # where grad = g_data_cur - Lambda @ theta => g_data_cur = grad + Lambda @ theta
                 g_data_cur = grad + (Lambda @ theta)
                 rhs_lin = H_fi @ theta + g_data_cur
                 alpha_eb = alpha_local
-                for _ in range(8):
-                    L_eb = basis.build_prior_precision(
-                        lambda_global_accel=lambda_global_accel,
-                        alpha_local=alpha_eb,
-                        local_ridge=local_ridge,
-                        local_bend=local_bend,
-                    )
-                    H_eb = H_fi + L_eb + diag_floor * np.eye(basis.n_params)
-                    Sigma_eb = np.linalg.inv(H_eb)
-                    theta_eb = Sigma_eb @ rhs_lin
-                    Sigma_loc = Sigma_eb[np.ix_(loc_idx, loc_idx)]
-                    theta_loc = theta_eb[loc_idx]
-                    gamma_eff = float(
-                        len(loc_idx) - alpha_eb * np.trace(L0_loc @ Sigma_loc)
-                    )
-                    quad = float(theta_loc @ (L0_loc @ theta_loc))
-                    if gamma_eff > 1e-3:
-                        alpha_next = float(
-                            np.clip(
-                                gamma_eff / max(quad, 1e-12),
-                                alpha_local_bounds[0],
-                                alpha_local_bounds[1],
-                            )
+                used_fast_eb = False
+                if R_loc is not None:
+                    try:
+                        A_mat = H_fi + Lambda_glob + diag_floor * np.eye(basis.n_params)
+                        A_gg = A_mat[np.ix_(glob_idx, glob_idx)]
+                        A_gl = A_mat[np.ix_(glob_idx, loc_idx)]
+                        A_ll = A_mat[np.ix_(loc_idx, loc_idx)]
+                        cho_gg = cho_factor(A_gg, lower=True, check_finite=False)
+                        S_loc = A_ll - A_gl.T @ cho_solve(cho_gg, A_gl, check_finite=False)
+                        S_loc = 0.5 * (S_loc + S_loc.T)
+                        r_loc = rhs_lin[loc_idx] - A_gl.T @ cho_solve(cho_gg, rhs_lin[glob_idx], check_finite=False)
+                        W_m = solve_triangular(R_loc, S_loc, trans="T", lower=False, check_finite=False)
+                        M_loc = solve_triangular(R_loc, W_m.T, trans="T", lower=False, check_finite=False)
+                        M_loc = 0.5 * (M_loc + M_loc.T)
+                        d_eig, U_eig = eigh(M_loc, check_finite=False)
+                        r_tilde = solve_triangular(R_loc, r_loc, trans="T", lower=False, check_finite=False)
+                        z2 = (U_eig.T @ r_tilde) ** 2
+                        for _ in range(8):
+                            inv_da = 1.0 / np.maximum(d_eig + alpha_eb, 1e-30)
+                            gamma_eff = float(len(loc_idx) - alpha_eb * np.sum(inv_da))
+                            quad = float(np.sum(z2 * (inv_da * inv_da)))
+                            if gamma_eff > 1e-3:
+                                alpha_next = float(
+                                    np.clip(
+                                        gamma_eff / max(quad, 1e-12),
+                                        alpha_local_bounds[0],
+                                        alpha_local_bounds[1],
+                                    )
+                                )
+                            else:
+                                alpha_next = float(alpha_local_bounds[1])
+                            if abs(np.log(alpha_next / max(alpha_eb, 1e-12))) < 0.05:
+                                alpha_eb = alpha_next
+                                break
+                            alpha_eb = alpha_next
+                        used_fast_eb = True
+                    except np.linalg.LinAlgError:
+                        used_fast_eb = False
+                if not used_fast_eb:
+                    for _ in range(8):
+                        L_eb = Lambda_glob + alpha_eb * Lambda_unit_full
+                        H_eb = H_fi + L_eb + diag_floor * np.eye(basis.n_params)
+                        Sigma_eb = np.linalg.inv(H_eb)
+                        theta_eb = Sigma_eb @ rhs_lin
+                        Sigma_loc = Sigma_eb[np.ix_(loc_idx, loc_idx)]
+                        theta_loc = theta_eb[loc_idx]
+                        gamma_eff = float(
+                            len(loc_idx) - alpha_eb * np.sum(L0_loc * Sigma_loc)
                         )
-                    else:
-                        alpha_next = float(alpha_local_bounds[1])
-                    if abs(np.log(alpha_next / max(alpha_eb, 1e-12))) < 0.05:
+                        quad = float(theta_loc @ (L0_loc @ theta_loc))
+                        if gamma_eff > 1e-3:
+                            alpha_next = float(
+                                np.clip(
+                                    gamma_eff / max(quad, 1e-12),
+                                    alpha_local_bounds[0],
+                                    alpha_local_bounds[1],
+                                )
+                            )
+                        else:
+                            alpha_next = float(alpha_local_bounds[1])
+                        if abs(np.log(alpha_next / max(alpha_eb, 1e-12))) < 0.05:
+                            alpha_eb = alpha_next
+                            break
                         alpha_eb = alpha_next
-                        break
-                    alpha_eb = alpha_next
                 alpha_local = alpha_eb
 
         # Final posterior Laplace covariance at converged MAP
-        Lambda = basis.build_prior_precision(
-            lambda_global_accel=lambda_global_accel,
-            alpha_local=alpha_local,
-            local_ridge=local_ridge,
-            local_bend=local_bend,
-        )
+        Lambda = Lambda_glob + alpha_local * Lambda_unit_full
         H_final = H_fi + Lambda
         diag_floor = max(1e-8, 1e-10 * float(np.trace(H_final)) / max(1, basis.n_params))
-        Sigma_theta = np.linalg.inv(H_final + diag_floor * np.eye(basis.n_params))
+        H_fin_reg = H_final + diag_floor * np.eye(basis.n_params)
+        try:
+            cho_fin = cho_factor(H_fin_reg, lower=True, check_finite=False)
+            Sigma_theta = cho_solve(cho_fin, np.eye(basis.n_params), check_finite=False)
+        except np.linalg.LinAlgError:
+            Sigma_theta = np.linalg.inv(H_fin_reg)
         Sigma_theta = 0.5 * (Sigma_theta + Sigma_theta.T)
 
         b_mot_grid, b_mot_mean, b_mot_max = compute_b_mot_map(

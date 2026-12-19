@@ -118,6 +118,164 @@ class MotionCorrResult:
         }
 
 
+_BASIS_CACHE: Dict[tuple, DisplacementBasis] = {}
+
+
+def _get_cached_basis(
+    n_frames: int,
+    nx: int,
+    ny: int,
+    dose_per_frame: float,
+    cfg: MotionCorrConfig,
+) -> DisplacementBasis:
+    key = (
+        int(n_frames), int(nx), int(ny),
+        round(float(dose_per_frame), 9),
+        cfg.spatial_kind, cfg.temporal_kind, int(cfg.bspline_grid),
+        tuple(float(x) for x in cfg.tau_scales), bool(cfg.dose_weighted_gauge),
+    )
+    basis = _BASIS_CACHE.get(key)
+    if basis is None:
+        basis = build_displacement_basis(
+            n_frames=n_frames,
+            nx=nx,
+            ny=ny,
+            dose_per_frame=dose_per_frame,
+            spatial_kind=cfg.spatial_kind,
+            temporal_kind=cfg.temporal_kind,
+            bspline_grid=cfg.bspline_grid,
+            tau_scales=cfg.tau_scales,
+            dose_weighted_gauge=cfg.dose_weighted_gauge,
+        )
+        if len(_BASIS_CACHE) >= 32:
+            _BASIS_CACHE.clear()
+        _BASIS_CACHE[key] = basis
+    return basis
+
+
+def run_motion_correction_on_session(
+    session,
+    pixel_size: float,
+    voltage: float,
+    dose_per_frame: float,
+    pre_exposure: float = 0.0,
+    config: Optional[MotionCorrConfig] = None,
+    upload_sec: float = 0.0,
+    frames: Optional[np.ndarray] = None,
+    on_before_stage2=None,
+    on_before_stage3=None,
+) -> MotionCorrResult:
+    """Run Stages 0..3 directly on a pre-loaded GPU-resident MovieSession."""
+    cfg = config or MotionCorrConfig()
+    t_total_start = time.perf_counter()
+    timings: Dict[str, float] = {}
+    if upload_sec > 0.0:
+        timings["gpu_upload"] = float(upload_sec)
+
+    n_frames, ny, nx = session.n_frames, session.ny, session.nx
+
+    t0 = time.perf_counter()
+    basis = _get_cached_basis(n_frames, nx, ny, dose_per_frame, cfg)
+    timings["basis"] = time.perf_counter() - t0
+
+    # Stage 0: Coarse-to-fine robust global capture
+    t0 = time.perf_counter()
+    stage0 = run_stage0_global(
+        frames=frames,
+        pixel_size=pixel_size,
+        gauge_weights=basis.gauge_weights,
+        do_fine_refine=True,
+        cuda_backend=session,
+    )
+    timings["stage0_global"] = time.perf_counter() - t0
+
+    # Stage 1: Fixed-pattern removal + cropped tile spectra + empirical Fisher weights
+    t0 = time.perf_counter()
+    stage1 = run_stage1(
+        frames=frames,
+        global_shifts=stage0.shifts,
+        pixel_size=pixel_size,
+        voltage=voltage,
+        dose_per_frame=dose_per_frame,
+        pre_exposure=pre_exposure,
+        use_dose_envelope=cfg.use_dose_envelope_in_align,
+        remove_fixed_pattern=cfg.remove_fixed_pattern,
+        tile_size=cfg.tile_size,
+        k_max=cfg.k_max,
+        cuda_backend=session,
+    )
+    timings["stage1_weights"] = time.perf_counter() - t0
+
+    # Stage 2: Direct coupled Fourier-domain likelihood solve + Laplace uncertainty
+    if on_before_stage2 is not None:
+        on_before_stage2()
+    t0 = time.perf_counter()
+    if cfg.global_only:
+        alpha_bounds = (1e8, 1e8)
+        alpha_init = 1e8
+        use_eb = False
+    else:
+        alpha_bounds = cfg.alpha_local_bounds
+        alpha_init = cfg.alpha_local_init
+        use_eb = cfg.use_empirical_bayes
+
+    stage2 = run_stage2_solver(
+        stage1=stage1,
+        basis=basis,
+        init_global_shifts=stage0.shifts,
+        pixel_size=pixel_size,
+        max_iters=cfg.max_iters,
+        tol_step_px=cfg.tol_step_px,
+        lambda_global_accel=cfg.lambda_global_accel,
+        alpha_local_init=alpha_init,
+        alpha_local_bounds=alpha_bounds,
+        local_ridge=cfg.local_ridge,
+        local_bend=cfg.local_bend,
+        use_empirical_bayes=use_eb,
+        use_huber_irls=cfg.use_huber_irls,
+        eb_outer_rounds=cfg.eb_outer_rounds,
+        cuda_backend=session,
+    )
+    timings["stage2_solver"] = time.perf_counter() - t0
+
+    # Stage 3: Single-pass tiled Fourier-exact warp + blur-aware anisotropic BLUE/Wiener
+    stage3 = None
+    if cfg.run_reconstruction:
+        if on_before_stage3 is not None:
+            on_before_stage3()
+        t0 = time.perf_counter()
+        stage3 = run_stage3_reconstruct(
+            frames=frames,
+            basis=basis,
+            theta=stage2.theta,
+            Sigma_theta=stage2.Sigma_theta,
+            pixel_size=pixel_size,
+            voltage=voltage,
+            dose_per_frame=dose_per_frame,
+            pre_exposure=pre_exposure,
+            do_dose_weighting=cfg.do_dose_weighting,
+            use_velocity_blur=cfg.use_velocity_blur,
+            use_uncertainty_envelope=cfg.use_uncertainty_envelope,
+            gauge=cfg.output_gauge,
+            fft_size=cfg.recon_fft_size,
+            pad=cfg.recon_pad,
+            cuda_backend=session,
+        )
+        timings["stage3_reconstruct"] = time.perf_counter() - t0
+
+    timings["total_compute"] = (time.perf_counter() - t_total_start) + float(upload_sec)
+    return MotionCorrResult(
+        config=cfg,
+        basis=basis,
+        stage0=stage0,
+        stage1=stage1,
+        stage2=stage2,
+        stage3=stage3,
+        timings_sec=timings,
+        backend="cuda",
+    )
+
+
 def run_motion_correction(
     movie: MovieData,
     config: Optional[MotionCorrConfig] = None,
@@ -139,114 +297,112 @@ def run_motion_correction(
 
     n_frames, ny, nx = movie.frames.shape
 
-    # Build spatio-temporal basis
-    t0 = time.perf_counter()
-    basis = build_displacement_basis(
-        n_frames=n_frames,
-        nx=nx,
-        ny=ny,
-        dose_per_frame=movie.dose_per_frame,
-        spatial_kind=cfg.spatial_kind,
-        temporal_kind=cfg.temporal_kind,
-        bspline_grid=cfg.bspline_grid,
-        tau_scales=cfg.tau_scales,
-        dose_weighted_gauge=cfg.dose_weighted_gauge,
-    )
-    timings["basis"] = time.perf_counter() - t0
-
     # Open GPU-resident session (uploads frames ONCE across Stages 0..3!)
-    session = None
-    active_backend = cuda_backend
     if cuda_backend is not None and hasattr(cuda_backend, "open_session"):
         t0 = time.perf_counter()
         session = cuda_backend.open_session(movie.frames)
-        active_backend = session
-        timings["gpu_upload"] = time.perf_counter() - t0
-
-    try:
-        # Stage 0: Coarse-to-fine robust global capture
-        t0 = time.perf_counter()
-        stage0 = run_stage0_global(
-            frames=movie.frames,
-            pixel_size=movie.pixel_size,
-            gauge_weights=basis.gauge_weights,
-            do_fine_refine=True,
-            cuda_backend=active_backend,
-        )
-        timings["stage0_global"] = time.perf_counter() - t0
-
-        # Stage 1: Fixed-pattern removal + cropped tile spectra + empirical Fisher weights
-        t0 = time.perf_counter()
-        stage1 = run_stage1(
-            frames=movie.frames,
-            global_shifts=stage0.shifts,
-            pixel_size=movie.pixel_size,
-            voltage=movie.voltage,
-            dose_per_frame=movie.dose_per_frame,
-            pre_exposure=movie.pre_exposure,
-            use_dose_envelope=cfg.use_dose_envelope_in_align,
-            remove_fixed_pattern=cfg.remove_fixed_pattern,
-            tile_size=cfg.tile_size,
-            k_max=cfg.k_max,
-            cuda_backend=active_backend,
-        )
-        timings["stage1_weights"] = time.perf_counter() - t0
-
-        # Stage 2: Direct coupled Fourier-domain likelihood solve + Laplace uncertainty
-        t0 = time.perf_counter()
-        if cfg.global_only:
-            alpha_bounds = (1e8, 1e8)
-            alpha_init = 1e8
-            use_eb = False
-        else:
-            alpha_bounds = cfg.alpha_local_bounds
-            alpha_init = cfg.alpha_local_init
-            use_eb = cfg.use_empirical_bayes
-
-        stage2 = run_stage2_solver(
-            stage1=stage1,
-            basis=basis,
-            init_global_shifts=stage0.shifts,
-            pixel_size=movie.pixel_size,
-            max_iters=cfg.max_iters,
-            tol_step_px=cfg.tol_step_px,
-            lambda_global_accel=cfg.lambda_global_accel,
-            alpha_local_init=alpha_init,
-            alpha_local_bounds=alpha_bounds,
-            local_ridge=cfg.local_ridge,
-            local_bend=cfg.local_bend,
-            use_empirical_bayes=use_eb,
-            use_huber_irls=cfg.use_huber_irls,
-            eb_outer_rounds=cfg.eb_outer_rounds,
-            cuda_backend=active_backend,
-        )
-        timings["stage2_solver"] = time.perf_counter() - t0
-
-        # Stage 3: Single-pass tiled Fourier-exact warp + blur-aware anisotropic BLUE/Wiener
-        stage3 = None
-        if cfg.run_reconstruction:
-            t0 = time.perf_counter()
-            stage3 = run_stage3_reconstruct(
-                frames=movie.frames,
-                basis=basis,
-                theta=stage2.theta,
-                Sigma_theta=stage2.Sigma_theta,
+        t_upload = time.perf_counter() - t0
+        try:
+            return run_motion_correction_on_session(
+                session=session,
                 pixel_size=movie.pixel_size,
                 voltage=movie.voltage,
                 dose_per_frame=movie.dose_per_frame,
                 pre_exposure=movie.pre_exposure,
-                do_dose_weighting=cfg.do_dose_weighting,
-                use_velocity_blur=cfg.use_velocity_blur,
-                use_uncertainty_envelope=cfg.use_uncertainty_envelope,
-                gauge=cfg.output_gauge,
-                fft_size=cfg.recon_fft_size,
-                pad=cfg.recon_pad,
-                cuda_backend=active_backend,
+                config=cfg,
+                upload_sec=t_upload,
+                frames=movie.frames,
             )
-            timings["stage3_reconstruct"] = time.perf_counter() - t0
-    finally:
-        if session is not None:
+        finally:
             session.close()
+
+    # Build spatio-temporal basis
+    t0 = time.perf_counter()
+    basis = _get_cached_basis(n_frames, nx, ny, movie.dose_per_frame, cfg)
+    timings["basis"] = time.perf_counter() - t0
+
+    active_backend = cuda_backend
+
+    # Stage 0: Coarse-to-fine robust global capture
+    t0 = time.perf_counter()
+    stage0 = run_stage0_global(
+        frames=movie.frames,
+        pixel_size=movie.pixel_size,
+        gauge_weights=basis.gauge_weights,
+        do_fine_refine=True,
+        cuda_backend=active_backend,
+    )
+    timings["stage0_global"] = time.perf_counter() - t0
+
+    # Stage 1: Fixed-pattern removal + cropped tile spectra + empirical Fisher weights
+    t0 = time.perf_counter()
+    stage1 = run_stage1(
+        frames=movie.frames,
+        global_shifts=stage0.shifts,
+        pixel_size=movie.pixel_size,
+        voltage=movie.voltage,
+        dose_per_frame=movie.dose_per_frame,
+        pre_exposure=movie.pre_exposure,
+        use_dose_envelope=cfg.use_dose_envelope_in_align,
+        remove_fixed_pattern=cfg.remove_fixed_pattern,
+        tile_size=cfg.tile_size,
+        k_max=cfg.k_max,
+        cuda_backend=active_backend,
+    )
+    timings["stage1_weights"] = time.perf_counter() - t0
+
+    # Stage 2: Direct coupled Fourier-domain likelihood solve + Laplace uncertainty
+    t0 = time.perf_counter()
+    if cfg.global_only:
+        alpha_bounds = (1e8, 1e8)
+        alpha_init = 1e8
+        use_eb = False
+    else:
+        alpha_bounds = cfg.alpha_local_bounds
+        alpha_init = cfg.alpha_local_init
+        use_eb = cfg.use_empirical_bayes
+
+    stage2 = run_stage2_solver(
+        stage1=stage1,
+        basis=basis,
+        init_global_shifts=stage0.shifts,
+        pixel_size=movie.pixel_size,
+        max_iters=cfg.max_iters,
+        tol_step_px=cfg.tol_step_px,
+        lambda_global_accel=cfg.lambda_global_accel,
+        alpha_local_init=alpha_init,
+        alpha_local_bounds=alpha_bounds,
+        local_ridge=cfg.local_ridge,
+        local_bend=cfg.local_bend,
+        use_empirical_bayes=use_eb,
+        use_huber_irls=cfg.use_huber_irls,
+        eb_outer_rounds=cfg.eb_outer_rounds,
+        cuda_backend=active_backend,
+    )
+    timings["stage2_solver"] = time.perf_counter() - t0
+
+    # Stage 3: Single-pass tiled Fourier-exact warp + blur-aware anisotropic BLUE/Wiener
+    stage3 = None
+    if cfg.run_reconstruction:
+        t0 = time.perf_counter()
+        stage3 = run_stage3_reconstruct(
+            frames=movie.frames,
+            basis=basis,
+            theta=stage2.theta,
+            Sigma_theta=stage2.Sigma_theta,
+            pixel_size=movie.pixel_size,
+            voltage=movie.voltage,
+            dose_per_frame=movie.dose_per_frame,
+            pre_exposure=movie.pre_exposure,
+            do_dose_weighting=cfg.do_dose_weighting,
+            use_velocity_blur=cfg.use_velocity_blur,
+            use_uncertainty_envelope=cfg.use_uncertainty_envelope,
+            gauge=cfg.output_gauge,
+            fft_size=cfg.recon_fft_size,
+            pad=cfg.recon_pad,
+            cuda_backend=active_backend,
+        )
+        timings["stage3_reconstruct"] = time.perf_counter() - t0
 
     timings["total_compute"] = time.perf_counter() - t_total_start
 

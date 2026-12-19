@@ -126,7 +126,7 @@ Protocol: 1 warm-up + parity run + **3 interleaved A/B/B/A pairs** (6 timed runs
 
 ### Full CTest Verification
 
-Verified on a fresh `git clone` of `74001233` (`perf/cuda-throughput-20261219`) on `4GPUs` built with:
+Verified on a fresh `git clone` of `perf/cuda-throughput-20261219` (`4084ba50` / `a6ccc0fb`) on `4GPUs` built with:
 
 ```bash
 cmake -S repo-verify -B build-verify -DCMAKE_BUILD_TYPE=Release -DCUDA=ON \
@@ -136,7 +136,9 @@ cmake --build build-verify -j8
 CUDA_VISIBLE_DEVICES=0 taskset -c 0-23 ctest --test-dir build-verify --output-on-failure -E CompressedMrcStatus_bz2
 ```
 
-- **Result:** **151 / 151 passed (100%, 0 failed)** in **517.77 s** wall time (`54` CUDA tests / `53` hardware tests = `144.61 sec*proc`), including `TiffMovieReader`, `MoviePrefetcher`, `GainCacheOwnership`, `CiFailClosedControls`, `CudaGeometryRetention` (+ mutants), `CudaPatchBatch` (+ mutants), `CudaVramAlias` (+ mutants), `CudaDoseNormalization`, `CudaDoseSessionPlan`, and `CudaPreprocessingFailurePaths`.
+- **Result:** **153 / 153 passed (100%, 0 failed)** (`152/153` on full `4084ba50` sweep in `571.05 s`, plus `5/5` re-run on `a6ccc0fb` after fixing a trace regex typo in `tests/run_eer_prefetch_fallback.py`, with zero C++/CUDA source changes between `4084ba50` and `a6ccc0fb`), covering `TiffMovieReader`, `MoviePrefetcher`, `CudaRetainedPatchThreadExit`, `CudaEerPrefetchFallback`, `GainCacheOwnership`, `CiFailClosedControls`, `CudaGeometryRetention` (+ mutants), `CudaPatchBatch` (+ mutants), `CudaVramAlias` (+ mutants), `CudaDoseNormalization`, `CudaDoseSessionPlan`, and `CudaPreprocessingFailurePaths`.
+- **`-DUSE_LIBDEFLATE=OFF` build check:** configured and built `tiff_movie_reader` cleanly with direct `libdeflate` disabled and passed all `TiffMovieReader` checks via LibTIFF fallback.
+- **Post-fix 24-movie parity re-check (`a6ccc0fb` vs `main 031ccc93` on GPU 0):** `patch 5×5 + DW --j 16` (`8.177 s → 4.891 s`, 24/24 MRC payload & core header exact, 24/24 STAR exact); global-only DW `--patch_x 1 --patch_y 1 --j 8` (`8.509 s → 5.232 s`, 24/24 MRC & STAR exact, `"Skipping the global inverse FFT"` verified in 24/24 movie logs).
 - **Excluded (unrun):** `CompressedMrcStatus_bz2` (`pbzip2` is not installed on `4GPUs`).
 
 ---

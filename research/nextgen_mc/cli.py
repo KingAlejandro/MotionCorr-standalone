@@ -21,7 +21,6 @@ import numpy as np
 from .io import load_movie, parse_movies_star, read_mrc, transform_gain, unique_output_stems, write_mrc_2d
 from .pipeline import (
     MotionCorrConfig,
-    MotionCorrResult,
     run_motion_correction,
     run_motion_correction_on_session,
 )
@@ -92,7 +91,7 @@ def _write_movie_outputs(
 
 
 def _write_relion_metadata(
-    outdir: Path, stem: str, movie_path: Path, res: MotionCorrResult,
+    outdir: Path, stem: str, movie_path: Path, basis, theta: np.ndarray,
     pixel_size: float, voltage: float, dose_per_frame: float,
     pre_exposure: float, gain_path: Optional[Path], gauge: str,
     save_noDW: bool, rec: Dict[str, object],
@@ -102,8 +101,8 @@ def _write_relion_metadata(
 
     motion_star_path = outdir / f"{stem}.star"
     fit = write_relion_motion_star(
-        out_path=motion_star_path, movie_path=movie_path.resolve(), basis=res.basis,
-        theta=res.stage2.theta, pixel_size=pixel_size, voltage=voltage,
+        out_path=motion_star_path, movie_path=movie_path.resolve(), basis=basis,
+        theta=theta, pixel_size=pixel_size, voltage=voltage,
         dose_per_frame=dose_per_frame, pre_exposure=pre_exposure,
         gain_path=gain_path.resolve() if gain_path is not None else None, gauge=gauge,
     )
@@ -171,7 +170,7 @@ def run_movie_batch_cuda(
     writer_pool = ThreadPoolExecutor(max_workers=2)
     pending_writes: deque[Future] = deque()
     records: List[Dict[str, object]] = []
-    star_entries = []
+    star_models = []
     use_prefetch = bool(enable_prefetch and n_movies > 1)
     prefetch_in_flight = False
     async_h2d_in_flight = False
@@ -333,11 +332,9 @@ def run_movie_batch_cuda(
 
             stem = out_stems[idx]
             if write_relion_star:
-                star_entries.append(_write_relion_metadata(
-                    outdir, stem, mpath, res, movie_apix, voltage,
-                    dose_per_frame, pre_exposure, gain_path, cfg.output_gauge,
-                    save_noDW, rec,
-                ))
+                # Keep only the small motion model, never resident output-ring views.
+                # Fit STAR polynomials after the batch so emission leaves GPU overlap alone.
+                star_models.append((stem, mpath, res.basis, res.stage2.theta.copy(), movie_apix, rec))
             if res.stage3 is not None:
                 stats_copy = dict(session._last_stage3_stats)
                 fut = writer_pool.submit(
@@ -373,8 +370,16 @@ def run_movie_batch_cuda(
         while pending_writes:
             pending_writes.popleft().result()
 
-        if star_entries:
+        if star_models:
             from .relion_io import write_corrected_micrographs_star
+            star_entries = []
+            for stem, mpath, basis, theta, movie_apix, rec in star_models:
+                star_entries.append(_write_relion_metadata(
+                    outdir, stem, mpath, basis, theta, movie_apix, voltage,
+                    dose_per_frame, pre_exposure, gain_path, cfg.output_gauge,
+                    save_noDW, rec,
+                ))
+                (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
             write_corrected_micrographs_star(
                 outdir / "corrected_micrographs.star", star_entries,
                 pixel_size=movie_apix, voltage=voltage,
@@ -503,7 +508,7 @@ def main() -> None:
         rec["gain_used"] = str(eff_gain) if eff_gain is not None else None
         if args.write_relion_star:
             star_entries.append(_write_relion_metadata(
-                args.outdir, stem, mpath, res, movie.pixel_size, movie.voltage,
+                args.outdir, stem, mpath, res.basis, res.stage2.theta, movie.pixel_size, movie.voltage,
                 movie.dose_per_frame, movie.pre_exposure, eff_gain, args.gauge,
                 args.save_noDW, rec,
             ))

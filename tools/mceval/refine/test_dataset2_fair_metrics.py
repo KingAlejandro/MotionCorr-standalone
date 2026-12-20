@@ -10,6 +10,8 @@ class FairMetricsTests(unittest.TestCase):
             arm=path.parts[path.parts.index('proj')+1]
             snr={'v1':1.,'v1_grouped':2.,'v2_capture_fix':2.2}[arm]
             parent=path.parent.name
+            if parent.startswith('PostProcess_seed') and arm=='v2_capture_fix':
+                snr+={'101':-.02,'202':0.,'303':.02}[parent.removeprefix('PostProcess_seed')]
             if parent.startswith('pp_lomo_') and arm=='v2_capture_fix':
                 snr*=1+{'a':-.01,'b':0.,'c':.01}[parent.removeprefix('pp_lomo_')]
             return {'general':{'_rlnFinalResolution':'2.3','_rlnBfactorUsedForSharpening':'-50'},
@@ -19,6 +21,7 @@ class FairMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(result['rho_by_seed']['mean'],1.1)
         self.assertAlmostEqual(result['rho_lomo']['value'],1.1)
         self.assertGreater(result['rho_lomo']['jackknife_se'],0)
+        self.assertAlmostEqual(result['rho_seed_ci95'][0],1.1-4.3027*.01/np.sqrt(3))
         default=compare(Path('/unused'),'v2_capture_fix','v1',[101,202,303],['a','b','c'],reader=reader)
         self.assertAlmostEqual(default['rho_by_seed']['mean'],2.2)
 

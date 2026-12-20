@@ -1,0 +1,7 @@
+{
+  "reason": "Count allocated LOMO maps once; retain55GB hard workspace and15GB projected global free reserve",
+  "process_groups": {
+    "3889384": "/home/alex/miniforge3/envs/cil/bin/python3 -m tools.mceval.refine.dataset2_prefetch_fixed --arm v1_grouped --window 4",
+    "3895753": "/home/alex/miniforge3/envs/cil/bin/python3 -m tools.mceval.refine.dataset2_grouped --mode produce"
+  }
+}

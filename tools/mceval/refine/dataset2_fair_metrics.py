@@ -1,6 +1,6 @@
 """Paired quality contrast against the grouped baseline; controls stay separate."""
 from pathlib import Path
-from .metrics import parse_postprocess_star,compute_rho,extract_endpoints,paired_seed_stats,jackknife_stats
+from .metrics import parse_postprocess_star,compute_rho,extract_endpoints,paired_seed_stats,jackknife_stats,t_critical_975
 
 
 def compare(scratch,candidate,reference,seeds,movie_ids,reader=parse_postprocess_star,band=(8,2.5)):
@@ -23,7 +23,10 @@ def compare(scratch,candidate,reference,seeds,movie_ids,reader=parse_postprocess
         af=pp(candidate,f'LOMO_seed101/pp_lomo_{movie}');bf=pp(reference,f'LOMO_seed101/pp_lomo_{movie}')
         folds.append(rho(af,bf));afe,bfe=extract_endpoints(af),extract_endpoints(bf)
         for key in afe:endpoint_folds.setdefault(key,[]).append(afe[key]-bfe[key])
+    seed_stats=paired_seed_stats(values)
+    half_width=t_critical_975(seed_stats['n']-1)*seed_stats['se']
     return dict(candidate=candidate,reference_arm=reference,band_A=list(band),per_seed=per_seed,
-                rho_by_seed=paired_seed_stats(values),delta_by_seed={k:paired_seed_stats(v) for k,v in deltas.items()},
+                rho_by_seed=seed_stats,rho_seed_ci95=[seed_stats['mean']-half_width,seed_stats['mean']+half_width],
+                delta_by_seed={k:paired_seed_stats(v) for k,v in deltas.items()},
                 rho_lomo=jackknife_stats(full,folds,null_value=1),
                 delta_lomo={k:jackknife_stats(ae[k]-be[k],v,null_value=0) for k,v in endpoint_folds.items()})

@@ -30,7 +30,7 @@ The new independent #319 Poisson known-motion regression (76 frames,
 deformation) changes Stage 0 RMS error from **74.34 px to 0.402 px**, using groups
 of four; maximum error falls from 152.98 to 0.773 px. A weak zero-motion regression
 also fails before the fix. The existing 78 px drift test passes. Benchmark runner tests (including real HTTP range/atomic-publication controls):
-**25 PASS**; expanded native engine suite: **44 PASS, no
+**30 PASS**; expanded native engine suite: **44 PASS, no
 skips**. The full K3 geometry/dose synthetic probe (2046 × 2880 × 76,
 texture RMS 0.01, the same independent generator) reduces Stage 0 RMS error
 **420.87 → 0.851 px**, maximum 790.68 → 1.773 px, using groups of eight. The
@@ -214,9 +214,16 @@ is recalibrated against a different image arm. `dataset2_fair_metrics` reuses th
 unchanged SSNR/paired-seed/jackknife helpers; a test distinguishes the grouped
 reference from the default reference and rejects fewer than three distinct seeds.
 
+The headline quality call uses the paired-seed mean and its two-sided 95%
+Student-t interval (three distinct seeds), with the original control gates
+unchanged. An interval wholly above/below 1 supports a win/loss; an interval
+including 1 is a tie within seed variation. LOMO is reported separately as
+conditional-on-poses uncertainty, and does not replace seed uncertainty.
+
 For the extra raw stream, `df` is recorded before every download batch; admission
-requires at least 15 GB free afterwards. Workspace admission reserves 10 GB for
-running map jobs within the approximately 55 GB ceiling. Raw TIFFs are deleted
+requires at least 15 GB projected free afterwards. Workspace admission reserves
+the unwritten part of an 11 GB LOMO-map peak within the approximately 55 GB
+ceiling, counting already allocated maps once. Raw TIFFs are deleted
 immediately after each grouped output pair is hashed. Completed validation copy
 payloads and superseded 50 Å-start iteration maps are SHA-recorded before removal;
 original reference outputs, failure STARs/logs, and the unfixed K3 sums remain.
@@ -252,7 +259,7 @@ when using the host wrappers instead, append the same `--env` override to
 
 The predeclared SSNR band is **8–2.5 Å**, with reference corrected FSC ≥ 0.143 and
 at least ten shells. This stays below the 1.997 Å Nyquist limit after extraction.
-Report ρ = median[SSNR(arm)/SSNR(v1)], SSNR = 2·FSC/(1−FSC), paired seed spread,
+Report ρ = median[SSNR(candidate)/SSNR(reference)], SSNR = 2·FSC/(1−FSC), paired seed spread,
 d0.143, B-factor, corrected/unmasked/phase-randomised masked FSC, and 64-fold LOMO
 on seed 101. LOMO uncertainty is conditional on the full-data refined poses.
 The historical `pp_all24` directory name denotes the full reconstruction even
@@ -294,7 +301,7 @@ SIF whose hash is given above. The supplied v1 executable path is recorded in
    grouped arm. Run `dataset2_evaluate_grouped` for its paired refinements and
    64-fold LOMO, after the default matrix finishes. `fair_results.json` holds the
    primary contrast; `results_with_grouped.json` keeps the six-arm calibration ledger.
-9. Benchmark tests: `python -m unittest tools.mceval.refine.test_refine_metrics tools.mceval.refine.test_protocol tools.mceval.refine.test_dataset2_prepare -v`.
+9. Benchmark tests: `python -m unittest tools.mceval.refine.test_refine_metrics tools.mceval.refine.test_protocol tools.mceval.refine.test_dataset2_prepare tools.mceval.refine.test_dataset2_download tools.mceval.refine.test_dataset2_fair_metrics tools.mceval.refine.test_dataset2_storage -v`.
 
 Launch each long remote job detached, for example:
 
@@ -312,7 +319,8 @@ uses GPUs 1 and 3 only, and stays within the assigned CPU sets. Keep total scrat
 below about 55 GB, with at least 15 GB free on the shared filesystem before each download batch. LOMO removes temporary half-maps and fold postprocess maps after
 retaining FSC STARs; final micrographs and the URL/SHA-256 input manifest are retained. After all
 five arms are hash-verified, `dataset2_cleanup` removes 63 downloaded TIFFs,
-keeping movie 0 as a real-data fixture. Re-run `dataset2_download` to restore
+initially keeping movie 0 as a real-data fixture. Grouped production removes each
+re-downloaded TIFF, including movie 0, immediately after output verification. Re-run `dataset2_download` to restore
 the full input subset.
 
 ## Limitations and retained failures

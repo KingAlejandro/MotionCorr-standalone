@@ -1,9 +1,40 @@
-...............[extract] v2: 1 parts (wall=1.0s)
-..[refine] v2 seed=101 gpu=1 (GPU-test): d143=3.0000 A  B=-20.00 A^2  FSC[4-2.8]=0.5000  wall=1.0s
-......curl: (33) HTTP server doesn't seem to support byte ranges. Cannot resume.
-.curl: (18) transfer closed with 4096 bytes remaining to read
-...
+Installed 4 packages in 31ms
+test_analyze_fails_closed_on_missing_requested_seed (tools.mceval.refine.test_refine_metrics.TestAnalyzeCensus.test_analyze_fails_closed_on_missing_requested_seed) ... ok
+test_mrc_payload_hash_ignores_header_timestamp (tools.mceval.refine.test_refine_metrics.TestCommonAndContract.test_mrc_payload_hash_ignores_header_timestamp) ... ok
+test_rewrite_ctf_micrograph_suffix (tools.mceval.refine.test_refine_metrics.TestCommonAndContract.test_rewrite_ctf_micrograph_suffix) ... ok
+test_strip_v1_priors_and_aberrations (tools.mceval.refine.test_refine_metrics.TestCommonAndContract.test_strip_v1_priors_and_aberrations) ... ok
+test_validate_arm_dir_detects_missing_and_corruption (tools.mceval.refine.test_refine_metrics.TestCommonAndContract.test_validate_arm_dir_detects_missing_and_corruption) ... ok
+test_compute_rho_exact_ratio_and_floor_filter (tools.mceval.refine.test_refine_metrics.TestMetrics.test_compute_rho_exact_ratio_and_floor_filter) ... ok
+test_compute_rho_returns_none_with_too_few_shells (tools.mceval.refine.test_refine_metrics.TestMetrics.test_compute_rho_returns_none_with_too_few_shells) ... ok
+test_evaluate_controls_passes_and_fails (tools.mceval.refine.test_refine_metrics.TestMetrics.test_evaluate_controls_passes_and_fails) ... ok
+test_jackknife_stats_exact_formula (tools.mceval.refine.test_refine_metrics.TestMetrics.test_jackknife_stats_exact_formula) ... ok
+test_paired_seed_stats (tools.mceval.refine.test_refine_metrics.TestMetrics.test_paired_seed_stats) ... ok
+test_parse_postprocess_star_and_bands (tools.mceval.refine.test_refine_metrics.TestMetrics.test_parse_postprocess_star_and_bands) ... ok
+test_ssnr_identity (tools.mceval.refine.test_refine_metrics.TestMetrics.test_ssnr_identity) ... ok
+test_arm_hash_census (tools.mceval.refine.test_protocol.ProtocolTests.test_arm_hash_census) ... ok
+test_custom_protocol_rejects_tutorial_only_secondary (tools.mceval.refine.test_protocol.ProtocolTests.test_custom_protocol_rejects_tutorial_only_secondary) ... ok
+test_dataset_optics_and_movie_identity (tools.mceval.refine.test_protocol.ProtocolTests.test_dataset_optics_and_movie_identity) ... ok
+test_extract_accepts_coordinates_without_pick_fom (tools.mceval.refine.test_protocol.ProtocolTests.test_extract_accepts_coordinates_without_pick_fom) ... [extract] v2: 1 parts (wall=1.0s)
+ok
+test_invalid_protocol (tools.mceval.refine.test_protocol.ProtocolTests.test_invalid_protocol) ... ok
+test_refine_uses_dataset_and_explicit_gpu (tools.mceval.refine.test_protocol.ProtocolTests.test_refine_uses_dataset_and_explicit_gpu) ... [refine] v2 seed=101 gpu=1 (GPU-test): d143=3.0000 A  B=-20.00 A^2  FSC[4-2.8]=0.5000  wall=1.0s
+ok
+test_setup_normalises_coordinate_optics_and_strips_poses (tools.mceval.refine.test_protocol.ProtocolTests.test_setup_normalises_coordinate_optics_and_strips_poses) ... ok
+test_tutorial_defaults (tools.mceval.refine.test_protocol.ProtocolTests.test_tutorial_defaults) ... ok
+test_gain_before_bin_and_tiff_row_conversion (tools.mceval.refine.test_dataset2_prepare.PreparationTests.test_gain_before_bin_and_tiff_row_conversion) ... ok
+test_geometry_rejected (tools.mceval.refine.test_dataset2_prepare.PreparationTests.test_geometry_rejected) ... ok
+test_reference_lowpass_has_declared_frequency_cutoff (tools.mceval.refine.test_dataset2_prepare.PreparationTests.test_reference_lowpass_has_declared_frequency_cutoff) ... ok
+test_server_refusing_ranges_restarts_cleanly (tools.mceval.refine.test_dataset2_download.DownloadTests.test_server_refusing_ranges_restarts_cleanly) ... curl: (33) HTTP server doesn't seem to support byte ranges. Cannot resume.
+ok
+test_truncated_transfer_resumes_without_publishing_partial (tools.mceval.refine.test_dataset2_download.DownloadTests.test_truncated_transfer_resumes_without_publishing_partial) ... curl: (18) transfer closed with 4096 bytes remaining to read
+ok
+test_missing_paired_seed_is_not_a_pass (tools.mceval.refine.test_dataset2_fair_metrics.FairMetricsTests.test_missing_paired_seed_is_not_a_pass) ... ok
+test_primary_contrast_uses_grouped_reference (tools.mceval.refine.test_dataset2_fair_metrics.FairMetricsTests.test_primary_contrast_uses_grouped_reference) ... ok
+test_allocated_maps_are_not_reserved_twice (tools.mceval.refine.test_dataset2_storage.StorageProjectionTests.test_allocated_maps_are_not_reserved_twice) ... ok
+test_completed_maps_cannot_reduce_the_measured_total (tools.mceval.refine.test_dataset2_storage.StorageProjectionTests.test_completed_maps_cannot_reduce_the_measured_total) ... ok
+test_unwritten_map_peak_is_reserved (tools.mceval.refine.test_dataset2_storage.StorageProjectionTests.test_unwritten_map_peak_is_reserved) ... ok
+
 ----------------------------------------------------------------------
-Ran 27 tests in 1.258s
+Ran 30 tests in 1.165s
 
 OK

@@ -18,18 +18,42 @@ def workspace_bytes():
     return total
 
 
+def projected_workspace_bytes(used,additional,transient,reserve):
+    """Count allocated maps once, reserving only their still-unwritten peak."""
+    return used+additional+max(0,reserve-transient)
+
+
+def lomo_map_bytes():
+    total=0;active=False
+    for folder in (ROOT/'proj').glob('*/LOMO_seed101'):
+        if not (folder/'lomo_meta.json').exists():active=True
+        files=list(folder.glob('*_half*_class001_unfil.mrc'))+list(folder.glob('pp_lomo_*/postprocess*.mrc'))
+        for path in files:
+            try:total+=path.stat().st_size
+            except FileNotFoundError:pass
+    return total,active
+
+
 def wait_for_budget(additional_bytes,headroom_gb=10):
-    """Keep 15 GB globally and 10 GB workspace headroom for running LOMO jobs."""
+    """Keep 15 GB globally and reserve the remaining bounded LOMO map peak."""
     while True:
         quiet_wait()
         df=subprocess.check_output(['df','-B1',str(ROOT)],text=True)
         free=shutil.disk_usage(ROOT).free;used=workspace_bytes()
-        cap=(55-headroom_gb)*1e9
-        ok=free-additional_bytes>=15e9 and used+additional_bytes<=cap
+        transient,active=lomo_map_bytes()
+        # One 65-reconstruction-pair census plus 12 concurrent postprocess
+        # outputs is <11GB at the fixed 256^3 protocol. Completed maps already
+        # appear in `used`, so reserve only the remaining peak, not 11GB twice.
+        future=11e9 if headroom_gb and (active or not (ROOT/'results.json').exists()) else 0
+        remaining=max(0,future-transient)
+        projected=projected_workspace_bytes(used,additional_bytes,transient,future)
+        ok=free-additional_bytes-remaining>=15e9 and projected<=55e9
         record=dict(utc=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
                     df=df,free_bytes=free,workspace_bytes=used,additional_bytes=additional_bytes,
                     global_reserve_bytes=15e9,workspace_hard_cap_bytes=55e9,
-                    workspace_admission_cap_bytes=cap,admitted=ok)
+                    allocated_lomo_map_bytes=transient,reserved_lomo_peak_bytes=future,
+                    projected_global_free_bytes=free-additional_bytes-remaining,
+                    projected_workspace_bytes=projected,admitted=ok)
         with (ROOT/'disk_checks_grouped.jsonl').open('a') as file:file.write(json.dumps(record)+'\n')
         if ok:return
         print('DISK_WAIT',record,flush=True);time.sleep(10)

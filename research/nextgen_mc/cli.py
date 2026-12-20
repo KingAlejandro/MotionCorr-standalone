@@ -18,7 +18,7 @@ for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXP
 
 import numpy as np
 
-from .io import load_movie, parse_movies_star, read_mrc, transform_gain, write_mrc_2d
+from .io import load_movie, parse_movies_star, read_mrc, transform_gain, unique_output_stems, write_mrc_2d
 from .pipeline import (
     MotionCorrConfig,
     run_motion_correction,
@@ -45,11 +45,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--spatial_basis", choices=["bspline", "poly3_radial"], default="bspline")
     ap.add_argument("--temporal_basis", choices=["relaxation", "bspline", "poly3"], default="relaxation")
     ap.add_argument("--bspline_grid", type=int, default=5)
-    ap.add_argument("--gauge", choices=["centroid", "frame0"], default="centroid")
+    ap.add_argument("--gauge", choices=["centroid", "frame0"], default="frame0")
     ap.add_argument("--no_cuda", action="store_true")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--no_fixed_pattern", action="store_true")
-    ap.add_argument("--no_velocity_blur", action="store_true")
+    ap.add_argument("--no_zero_stripe_axes", action="store_true")
+    ap.add_argument("--radial_gate", choices=["auto", "on", "off"], default="auto")
+    ap.add_argument("--use_velocity_blur", action="store_true", help="Enable Stage 3 sinc(k.v) velocity-blur factor")
+    ap.add_argument("--use_uncertainty_envelope", action="store_true", help="Enable Stage 3 Laplace Sigma_u envelope")
+    ap.add_argument("--no_velocity_blur", action="store_true", help="Deprecated no-op (off by default)")
+    ap.add_argument("--stage3_adaptive_tiles", action="store_true", help="Shrink Stage 3 tile cores when intra-tile displacement spread exceeds 0.55 px")
+    ap.add_argument("--refine_gain", action="store_true", help="Opt-in LOO empirical-Bayes gain refinement (off by default; hurt 3D SSNR on K2)")
+    ap.add_argument("--write_relion_star", action="store_true", help="Write per-movie RELION motion STAR and corrected_micrographs.star (CPU fallback / single-movie)")
     ap.add_argument("--ingest_threads", type=int, default=0, help="C++ native ingest worker threads (0=auto)")
     ap.add_argument("--no_prefetch", action="store_true", help="Disable 1-movie background ingest prefetch")
     return ap
@@ -83,26 +90,8 @@ def _write_movie_outputs(
 
 
 def _output_stems(movie_paths: List[Path]) -> List[str]:
-    """Unique output stem per input movie, in input order.
-
-    A basename shared by several movies is prefixed with its parent directory name
-    (dose1-s00/movie.mrcs -> dose1-s00_movie). Any name that still collides, including
-    with another movie's plain stem (a/movie vs a_movie), gets a numeric suffix, so
-    distinct movies can never overwrite each other's products.
-    """
-    counts: Dict[str, int] = {}
-    for mp in movie_paths:
-        counts[mp.stem] = counts.get(mp.stem, 0) + 1
-    wanted = [f"{mp.parent.name}_{mp.stem}" if counts[mp.stem] > 1 else mp.stem for mp in movie_paths]
-    taken = set()
-    out: List[str] = []
-    for w in wanted:
-        name, k = w, 2
-        while name in taken:
-            name, k = f"{w}_{k}", k + 1
-        taken.add(name)
-        out.append(name)
-    return out
+    """Alias to shared `io.unique_output_stems`."""
+    return unique_output_stems(movie_paths)
 
 
 def run_movie_batch_cuda(
@@ -279,6 +268,12 @@ def run_movie_batch_cuda(
                 and (idx + 1) < n_movies
                 and not _next_is_mrc
             )
+            defect_mask = None
+            defect_stats = None
+            if not skip_defect:
+                defect_stats = session.get_defect_stats()
+                if defect_stats["n_total"] > 0:
+                    defect_mask = session.get_defect_coords()
             res = run_motion_correction_on_session(
                 session=session,
                 pixel_size=movie_apix,
@@ -288,6 +283,7 @@ def run_movie_batch_cuda(
                 config=cfg,
                 upload_sec=t_upload,
                 frames=None,
+                defect_mask=defect_mask,
                 on_before_stage2=_kick_next_async_h2d if _next_is_mrc else None,
                 on_before_stage3=_kick_next_async_h2d if _next_is_other else None,
             )
@@ -296,6 +292,8 @@ def run_movie_batch_cuda(
             rec = res.summary_dict()
             rec["movie"] = str(mpath)
             rec["hot_pixel_count"] = int(n_hot)
+            if defect_stats is not None:
+                rec["defect_stats"] = defect_stats
             rec["io_sec"] = float(t_io)
             rec["wall_sec"] = float(time.perf_counter() - t_movie_start)
             records.append(rec)
@@ -371,14 +369,19 @@ def main() -> None:
         temporal_kind=args.temporal_basis,
         bspline_grid=args.bspline_grid,
         do_dose_weighting=args.dose_weighting,
-        use_velocity_blur=not args.no_velocity_blur,
+        use_velocity_blur=bool(args.use_velocity_blur and not args.no_velocity_blur),
+        use_uncertainty_envelope=bool(args.use_uncertainty_envelope),
         remove_fixed_pattern=not args.no_fixed_pattern,
+        zero_stripe_axes=not args.no_zero_stripe_axes,
+        radial_gate=args.radial_gate,
+        defect_mode="none" if args.skip_defect else "mask_inpaint",
         output_gauge=args.gauge,
+        stage3_adaptive_tiles=bool(args.stage3_adaptive_tiles),
         use_cuda=not args.no_cuda,
         device_id=args.gpu,
     )
 
-    if cfg.use_cuda:
+    if cfg.use_cuda and not args.write_relion_star and not args.refine_gain:
         from .cuda.wrapper import get_cuda_backend
 
         if get_cuda_backend(device_id=cfg.device_id) is not None:
@@ -400,14 +403,28 @@ def main() -> None:
             )
             return
 
-    # CPU fallback path
+    # Single-movie / RELION STAR / LOO-gain path (still uses CUDA if enabled).
+    loo_gain_map: Dict[str, Path] = {}
+    if args.refine_gain:
+        if args.gainref is None:
+            raise ValueError("--refine_gain requires --gainref")
+        from .gain_refinement import build_loo_refined_gains
+
+        loo_gain_map, _ = build_loo_refined_gains(
+            movie_paths=movie_paths,
+            gain_path=args.gainref,
+            out_dir=args.outdir / "loo_gains",
+        )
+
     records = []
+    star_entries = []
     out_stems = _output_stems(movie_paths)
     for mpath, stem in zip(movie_paths, out_stems):
         t0 = time.perf_counter()
+        eff_gain = loo_gain_map.get(str(mpath.resolve()), args.gainref)
         movie = load_movie(
             mpath,
-            gain_path=args.gainref,
+            gain_path=eff_gain,
             gain_rot=args.gain_rot,
             gain_flip=args.gain_flip,
             pixel_size=apix,
@@ -420,16 +437,58 @@ def main() -> None:
         t_io = time.perf_counter() - t0
         res = run_motion_correction(movie, cfg)
 
+        dw_path = args.outdir / (f"{stem}_DW.mrc" if not args.write_relion_star else f"{stem}.mrc")
+        nodw_path = args.outdir / (f"{stem}.mrc" if not args.write_relion_star else f"{stem}_noDW.mrc")
         if res.stage3 is not None:
             if args.dose_weighting:
-                write_mrc_2d(args.outdir / f"{stem}_DW.mrc", res.stage3.micrograph_dw, pixel_size=movie.pixel_size)
+                write_mrc_2d(dw_path, res.stage3.micrograph_dw, pixel_size=movie.pixel_size)
             if args.save_noDW or not args.dose_weighting:
-                write_mrc_2d(args.outdir / f"{stem}.mrc", res.stage3.micrograph_nodw, pixel_size=movie.pixel_size)
+                write_mrc_2d(
+                    nodw_path if args.dose_weighting else dw_path,
+                    res.stage3.micrograph_nodw,
+                    pixel_size=movie.pixel_size,
+                )
             write_mrc_2d(args.outdir / f"{stem}_coverage.mrc", res.stage3.coverage_mask, pixel_size=movie.pixel_size)
             write_mrc_2d(args.outdir / f"{stem}_Bmot.mrc", res.stage2.b_mot_grid, pixel_size=movie.pixel_size)
 
         rec = res.summary_dict()
         rec["movie"] = str(mpath)
+        rec["gain_used"] = str(eff_gain) if eff_gain is not None else None
+        if args.write_relion_star:
+            from .relion_io import (
+                compute_accum_motion_angstrom,
+                write_corrected_micrographs_star,
+                write_relion_motion_star,
+            )
+
+            motion_star_path = args.outdir / f"{stem}.star"
+            fit = write_relion_motion_star(
+                out_path=motion_star_path,
+                movie_path=mpath,
+                basis=res.basis,
+                theta=res.stage2.theta,
+                pixel_size=movie.pixel_size,
+                voltage=movie.voltage,
+                dose_per_frame=movie.dose_per_frame,
+                pre_exposure=movie.pre_exposure,
+                gain_path=eff_gain,
+                gauge=args.gauge,
+            )
+            tot_A, early_A, late_A = compute_accum_motion_angstrom(
+                fit.global_shift_x, fit.global_shift_y, movie.pixel_size, movie.dose_per_frame
+            )
+            rec["poly_fit_rms_px"] = fit.rms_residual_px
+            rec["poly_fit_rms_A"] = fit.rms_residual_A
+            rec["poly_fit_max_px"] = fit.max_residual_px
+            star_entries.append({
+                "micrograph_nodw": nodw_path.name if args.save_noDW else dw_path.name,
+                "micrograph_dw": dw_path.name,
+                "metadata_star": motion_star_path.name,
+                "accum_total_A": tot_A,
+                "accum_early_A": early_A,
+                "accum_late_A": late_A,
+            })
+
         rec["io_sec"] = t_io
         rec["wall_sec"] = time.perf_counter() - t0
         (args.outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
@@ -437,9 +496,19 @@ def main() -> None:
         print(
             f"[nextgen_mc:{res.backend}] {mpath.name}: "
             f"compute={res.timings_sec['total_compute']:.3f}s wall={rec['wall_sec']:.3f}s "
-            f"iters={res.stage2.n_iters} alpha={res.stage2.alpha_local:.2g} "
-            f"B_mot={res.stage2.b_mot_mean:.3f} A^2",
+            f"iters={res.stage2.n_iters} conv={res.stage2.converged}({res.stage2.stop_reason}) "
+            f"alpha={res.stage2.alpha_local:.2g} B_mot={res.stage2.b_mot_mean:.3f} A^2",
             flush=True,
+        )
+
+    if args.write_relion_star and star_entries:
+        from .relion_io import write_corrected_micrographs_star
+
+        write_corrected_micrographs_star(
+            out_path=args.outdir / "corrected_micrographs.star",
+            entries=star_entries,
+            pixel_size=apix,
+            voltage=voltage,
         )
 
     (args.outdir / "run_summary.json").write_text(json.dumps(records, indent=2) + "\n")

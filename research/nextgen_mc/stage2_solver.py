@@ -37,6 +37,9 @@ class Stage2Result:
     b_mot_grid: np.ndarray  # (Gy, Gx) float32 motion-uncertainty Debye-Waller B_mot(r) [A^2]
     b_mot_mean: float
     b_mot_max: float
+    converged: bool = False
+    stop_reason: str = "max_iters"
+    final_step_px: float = 0.0
 
 
 def eval_likelihood_and_grad_cpu(
@@ -150,24 +153,30 @@ def build_fisher_hessian(
     Q = basis.Q_global  # (N, ng)
     Psi = basis.Psi  # (N, Rt)
 
-    # Fast factored assembly: uniform-rho Kronecker base + exact delta only on outlier tiles
+    # Fast factored assembly: per-tile base weight bw[w] = rho_wt[w, 0] (when uniform in t)
+    # is absorbed into the Kronecker spatial Gram matrix; only tiles whose frame weights
+    # vary across time (Huber outliers) run the exact per-tile delta loop.
+    bw = np.median(rho_wt, axis=1)
+    bw2 = bw * bw
+    bw2_sum = float(np.sum(bw2))
+    outlier_tiles = np.nonzero(np.any(rho_wt != bw[:, None], axis=1))[0]
+
     def _block_from_K(K_mat: np.ndarray) -> np.ndarray:
         F1 = np.diag(K_mat.sum(axis=1)) - K_mat  # (N, N) exact PSD
-        H_gg = float(n_tiles) * (Q.T @ F1 @ Q)
-        s_sum = Phi_s.sum(axis=0)  # (Ms,)
+        H_gg = bw2_sum * (Q.T @ F1 @ Q)
+        s_sum = bw2 @ Phi_s  # (Ms,)
         QFP1 = Q.T @ F1 @ Psi  # (ng, Rt)
         H_gl = np.einsum("m,gr->gmr", s_sum, QFP1).reshape(ng, -1)
-        S_gram = Phi_s.T @ Phi_s  # (Ms, Ms)
+        S_gram = (Phi_s * bw2[:, None]).T @ Phi_s  # (Ms, Ms)
         PFP1 = Psi.T @ F1 @ Psi  # (Rt, Rt)
         H_ll = np.kron(S_gram, PFP1)
 
-        outlier_tiles = np.nonzero(np.any(np.abs(rho_wt - 1.0) > 1e-7, axis=1))[0]
         if outlier_tiles.size > 0:
             for w in outlier_tiles.tolist():
                 rw = rho_wt[w]
                 phi_w = Phi_s[w]
                 d_w = rw * (K_mat @ rw)
-                dF = np.diag(d_w) - (rw[:, None] * K_mat * rw[None, :]) - F1
+                dF = np.diag(d_w) - (rw[:, None] * K_mat * rw[None, :]) - bw2[w] * F1
                 H_gg += Q.T @ dF @ Q
                 QFP_d = Q.T @ dF @ Psi
                 H_gl += np.einsum("m,gr->gmr", phi_w, QFP_d).reshape(ng, -1)
@@ -299,8 +308,10 @@ def run_stage2_solver(
     basis: DisplacementBasis,
     init_global_shifts: np.ndarray,
     pixel_size: float = 0.885,
-    max_iters: int = 18,
+    max_iters: int = 80,
+    max_iters_per_outer: int = 32,
     tol_step_px: float = 1e-4,
+    tol_rel_obj: float = 1e-7,
     lambda_global_accel: float = 0.02,
     alpha_local_init: float = 1.0,
     alpha_local_bounds: Tuple[float, float] = (0.02, 5000.0),
@@ -319,7 +330,11 @@ def run_stage2_solver(
 
     # Pack Stage 0 global shifts as initial theta (local = 0)
     theta = basis.pack_global_only(init_global_shifts)
-    rho_wt = np.ones((n_tiles, n_frames), dtype=np.float64)
+    if stage1.tile_valid_frac is not None:
+        base_tile_w = np.asarray(stage1.tile_valid_frac, dtype=np.float64)
+    else:
+        base_tile_w = np.ones(n_tiles, dtype=np.float64)
+    rho_wt = np.repeat(base_tile_w[:, None], n_frames, axis=1)
     alpha_local = float(alpha_local_init)
 
     # Upload cropped tile spectra to GPU once if CUDA backend is active
@@ -395,13 +410,18 @@ def run_stage2_solver(
 
     try:
         n_outer = eb_outer_rounds if (use_empirical_bayes or use_huber_irls) else 1
-        iters_per_outer = max(4, max_iters // n_outer)
         scores_wt = np.zeros((n_tiles, n_frames), dtype=np.float64)
+        converged = False
+        stop_reason = "max_iters"
+        final_step_px = float("inf")
 
         for outer in range(n_outer):
             Lambda = Lambda_glob + alpha_local * Lambda_unit_full
+            rho_changed = False
             if outer > 0 and use_huber_irls:
-                rho_wt = _compute_huber_weights(scores_wt)
+                rho_prev = rho_wt
+                rho_wt = _compute_huber_weights(scores_wt) * base_tile_w[:, None]
+                rho_changed = bool(np.max(np.abs(rho_wt - rho_prev)) > 1e-3)
                 H_fi = build_fisher_hessian(
                     basis,
                     Phi_s,
@@ -427,9 +447,15 @@ def run_stage2_solver(
             grad = g_data - (Lambda @ theta)
 
             damping = 0.0
-            for it in range(iters_per_outer):
+            inner_converged = False
+            inner_reason = "max_iters"
+            iters_budget = min(int(max_iters_per_outer), max(1, int(max_iters) - total_iters))
+            for it in range(iters_budget):
                 grad_norm = float(np.linalg.norm(grad))
                 if grad_norm < 1e-9:
+                    inner_converged = True
+                    inner_reason = "grad_tol"
+                    final_step_px = 0.0
                     break
                 if damping == 0.0 and cho_H_solve is not None:
                     step = cho_solve(cho_H_solve, grad, check_finite=False)
@@ -450,6 +476,7 @@ def run_stage2_solver(
                 # Backtracking line search on exact objective J(theta)
                 accepted = False
                 ls_alpha = 1.0
+                obj_prev = obj
                 for _ in range(8):
                     theta_try = theta + ls_alpha * step
                     od_try, gd_try, sc_try = eval_data(theta_try, rho_wt)
@@ -469,17 +496,32 @@ def run_stage2_solver(
                     # Increase LM damping and retry
                     damping = max(1.0, damping * 10.0) if damping > 0 else max(1.0, 0.01 * float(np.mean(np.diag(H_solve))))
                     if damping > 1e8:
+                        inner_converged = False
+                        inner_reason = "stalled"
                         break
                     continue
 
-                if ls_alpha * max_u_step < tol_step_px:
+                step_px = ls_alpha * max_u_step
+                final_step_px = step_px
+                rel_dobj = abs(obj - obj_prev) / max(1.0, abs(obj_prev))
+                if step_px < tol_step_px:
+                    inner_converged = True
+                    inner_reason = "step_tol"
+                    break
+                if it >= 1 and rel_dobj < tol_rel_obj and step_px < 2e-2:
+                    inner_converged = True
+                    inner_reason = "rel_obj_tol"
                     break
 
             final_obj = obj
             grad_norm = float(np.linalg.norm(grad))
+            converged = inner_converged
+            stop_reason = inner_reason
 
             # Converged MacKay Empirical Bayes fixed-point update for alpha_local
+            alpha_changed = False
             if use_empirical_bayes and outer < n_outer - 1 and len(loc_idx) > 0:
+                alpha_prev = alpha_local
                 g_data_cur = grad + (Lambda @ theta)
                 rhs_lin = H_fi @ theta + g_data_cur
                 alpha_eb = alpha_local
@@ -548,6 +590,12 @@ def run_stage2_solver(
                             break
                         alpha_eb = alpha_next
                 alpha_local = alpha_eb
+                alpha_changed = abs(np.log(alpha_local / max(alpha_prev, 1e-12))) > 0.05
+
+            if total_iters >= max_iters:
+                break
+            if outer > 0 and inner_converged and not alpha_changed and not rho_changed:
+                break
 
         # Final posterior Laplace covariance at converged MAP
         Lambda = Lambda_glob + alpha_local * Lambda_unit_full
@@ -578,6 +626,9 @@ def run_stage2_solver(
             b_mot_grid=b_mot_grid,
             b_mot_mean=b_mot_mean,
             b_mot_max=b_mot_max,
+            converged=converged,
+            stop_reason=stop_reason,
+            final_step_px=float(final_step_px),
         )
     finally:
         if gpu_ctx is not None:

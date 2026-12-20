@@ -52,6 +52,7 @@ class Stage1Data:
     W_eff: np.ndarray  # (nky, nkx) float64 calibrated Fisher weight c(k)*W_lik(k)/eta_ov
     fixed_pattern_rms_rel: float  # RMS(b_hat) / std(frame)
     fixed_pattern_map: Optional[np.ndarray] = None  # (H, W) float32 if computed
+    tile_valid_frac: Optional[np.ndarray] = None  # (W,) float64 valid pixel weight in [0, 1]
 
 
 def grant_grigorieff_amp(
@@ -161,6 +162,7 @@ def estimate_fixed_pattern(
     frames: np.ndarray,
     global_shifts: np.ndarray,
     wiener_thresh: float = 2.5,
+    defect_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, float]:
     """Estimate static detector fixed-pattern residual b_hat(y, x).
 
@@ -229,6 +231,8 @@ def estimate_fixed_pattern(
     B_hat = B_raw * shrink
 
     b_map = np.fft.irfft2(B_hat, s=(ny, nx)).astype(np.float32)
+    if defect_mask is not None and np.any(defect_mask):
+        b_map[defect_mask] = 0.0
     frame_std = float(np.std(frames[0], dtype=np.float64)) + 1e-12
     rel_rms = float(np.sqrt(np.mean(b_map.astype(np.float64) ** 2))) / frame_std
     return b_map, rel_rms
@@ -276,8 +280,17 @@ def _finalize_fisher_weights(
     dose_amp: np.ndarray,
     smooth_sigma: float = 1.0,
     se_thresh: float = 1.5,
+    zero_stripe_axes: bool = True,
+    radial_gate: str = "auto",
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Smooth, threshold, high-pass, and normalize S_raw and P_mean into calibrated W_eff."""
+    """Smooth, threshold, high-pass, and normalize S_raw and P_mean into calibrated W_eff.
+
+    Args:
+        zero_stripe_axes: zero kx=0 and ky=0 detector readout-stripe axes where
+            fixed-pattern gain residuals concentrate (orthogonal to isotropic signal).
+        radial_gate: 'on', 'off', or 'auto' (enabled for n_frames <= 10 to block
+            pure-noise high-k bins from leaking past the per-bin threshold).
+    """
     if float(dose_amp.min()) == 1.0 and float(dose_amp.max()) == 1.0:
         A_k = np.full(S_raw.shape, float(n_frames), dtype=np.float64)
         A2_minus_A4 = np.full(S_raw.shape, max(1e-12, float(n_frames * (n_frames - 1))), dtype=np.float64)
@@ -331,6 +344,30 @@ def _finalize_fisher_weights(
         c_mult[:, -1] = 0.5
 
     W_eff = (W_lik * c_mult) / max(1.0, geom.overlap_multiplicity)
+
+    ix0 = int(np.argmin(np.abs(kx)))
+    iy0 = int(np.argmin(np.abs(ky)))
+    if zero_stripe_axes:
+        W_eff = W_eff.copy()
+        W_eff[:, ix0] = 0.0
+        W_eff[iy0, :] = 0.0
+
+    use_rad = (radial_gate == "on") or (radial_gate == "auto" and n_frames <= 10)
+    if use_rad:
+        km = np.hypot(kx2d, ky2d)
+        n_rbins = 24
+        bins = np.linspace(0.0, float(km.max()) + 1e-6, n_rbins + 1)
+        bi = np.clip(np.digitize(km, bins) - 1, 0, n_rbins - 1)
+        offax = np.ones_like(km, dtype=bool)
+        offax[:, ix0] = False
+        offax[iy0, :] = False
+        ok_rad = np.zeros_like(km, dtype=bool)
+        for b_i in range(n_rbins):
+            m = (bi == b_i) & offax
+            if m.any() and float(np.median(S_raw[m])) > 0.0:
+                ok_rad |= (bi == b_i)
+        W_eff = np.where(ok_rad, W_eff, 0.0)
+
     return S_clean, N_sm, ssnr, W_eff
 
 
@@ -344,6 +381,8 @@ def compute_fisher_weights(
     dose_amp: np.ndarray,
     smooth_sigma: float = 1.0,
     se_thresh: float = 1.5,
+    zero_stripe_axes: bool = True,
+    radial_gate: str = "auto",
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute unbiased cross-frame S_cross(k), N(k), SSNR(k), and calibrated W_eff(k)."""
     n_tiles, n_frames, nky, nkx = F_tiles.shape
@@ -383,6 +422,8 @@ def compute_fisher_weights(
         dose_amp=dose_amp,
         smooth_sigma=smooth_sigma,
         se_thresh=se_thresh,
+        zero_stripe_axes=zero_stripe_axes,
+        radial_gate=radial_gate,
     )
 
 
@@ -397,9 +438,14 @@ def run_stage1(
     remove_fixed_pattern: bool = True,
     tile_size: Optional[int] = None,
     k_max: float = 0.25,
+    zero_stripe_axes: bool = True,
+    radial_gate: str = "auto",
+    defect_mask: Optional[np.ndarray] = None,
     cuda_backend=None,
 ) -> Stage1Data:
     """Execute Stage 1: fixed-pattern removal, tile FFT+crop, and Fisher weights."""
+    from .defects import compute_tile_valid_fraction
+
     if frames is not None:
         n_frames, ny, nx = frames.shape
     elif cuda_backend is not None:
@@ -407,12 +453,23 @@ def run_stage1(
     else:
         raise ValueError("Either frames or a resident cuda_backend must be provided")
     geom = build_tile_geometry(ny, nx, tile_size=tile_size)
+    tile_valid_frac = compute_tile_valid_fraction(
+        defect_mask, geom.y0s, geom.x0s, geom.tile_h, geom.tile_w
+    )
 
     if remove_fixed_pattern:
         if cuda_backend is not None:
             b_map, fp_rel = cuda_backend.estimate_fixed_pattern(frames, global_shifts)
+            if isinstance(defect_mask, np.ndarray) and np.any(defect_mask) and b_map is not None and b_map.shape == defect_mask.shape:
+                b_map = b_map.copy()
+                b_map[defect_mask] = 0.0
+                if frames is not None:
+                    frame_std = float(np.std(frames[0], dtype=np.float64)) + 1e-12
+                    fp_rel = float(np.sqrt(np.mean(b_map.astype(np.float64) ** 2))) / frame_std
         else:
-            b_map, fp_rel = estimate_fixed_pattern(frames, global_shifts)
+            b_map, fp_rel = estimate_fixed_pattern(
+                frames, global_shifts, defect_mask=defect_mask
+            )
         eff_bmap = b_map if fp_rel > 1e-4 else None
     else:
         b_map, fp_rel, eff_bmap = None, 0.0, None
@@ -446,6 +503,8 @@ def run_stage1(
             geom=geom,
             pixel_size=pixel_size,
             dose_amp=dose_amp,
+            zero_stripe_axes=zero_stripe_axes,
+            radial_gate=radial_gate,
         )
     else:
         work_frames = frames - eff_bmap[None, :, :] if eff_bmap is not None else frames
@@ -462,6 +521,8 @@ def run_stage1(
             geom=geom,
             pixel_size=pixel_size,
             dose_amp=dose_amp,
+            zero_stripe_axes=zero_stripe_axes,
+            radial_gate=radial_gate,
         )
 
     return Stage1Data(
@@ -476,4 +537,5 @@ def run_stage1(
         W_eff=W_eff,
         fixed_pattern_rms_rel=fp_rel,
         fixed_pattern_map=b_map,
+        tile_valid_frac=tile_valid_frac,
     )

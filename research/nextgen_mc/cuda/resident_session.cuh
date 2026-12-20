@@ -484,6 +484,403 @@ __global__ void k_temporal_mean_f64(
     mean_img[p] = acc / (double)n_frames;
 }
 
+// One-pass temporal mean + exact-zero / gain<=0 / non-finite flags + Poisson guard stats.
+__global__ void k_defect_mean_and_premask(
+    const float* __restrict__ frames,
+    const float* __restrict__ gain, // NULL or (H, W)
+    double* __restrict__ mean_img,
+    uint8_t* __restrict__ gain_bad_mask, // 1 if gain<=0 or nonfinite
+    uint8_t* __restrict__ all_zero_mask, // 1 if all frames == 0.0 and not gain_bad
+    unsigned long long* __restrict__ counters, // [0]=n_gain_bad, [1]=n_all_zero, [2]=has_neg, [3]=n_valid_nonaz
+    double* __restrict__ valid_sum_out, // [0]=sum(mean_img[valid_nonaz])
+    int n_frames, size_t frame_pix
+) {
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    double local_sum = 0.0;
+    unsigned long long local_gb = 0, local_az = 0, local_neg = 0, local_vn = 0;
+
+    for (size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x; p < frame_pix; p += stride) {
+        bool gbad = false;
+        if (gain != nullptr) {
+            float gv = gain[p];
+            if (!isfinite(gv) || gv <= 0.0f) gbad = true;
+        }
+        double acc = 0.0;
+        bool nonfin = false;
+        bool any_nonzero = false;
+        bool any_neg = false;
+        for (int t = 0; t < n_frames; ++t) {
+            float v = frames[(size_t)t * frame_pix + p];
+            if (!isfinite(v)) {
+                nonfin = true;
+            } else {
+                if (v != 0.0f) any_nonzero = true;
+                if (v < -1e-6f) any_neg = true;
+                acc += (double)v;
+            }
+        }
+        bool is_gb = gbad || nonfin;
+        bool is_az = (!is_gb) && (!any_nonzero) && (n_frames >= 2);
+        gain_bad_mask[p] = is_gb ? 1u : 0u;
+        all_zero_mask[p] = is_az ? 1u : 0u;
+        double mv = nonfin ? 0.0 : (acc / (double)n_frames);
+        mean_img[p] = mv;
+
+        if (is_gb) {
+            local_gb++;
+        } else if (is_az) {
+            local_az++;
+        } else {
+            local_vn++;
+            local_sum += mv;
+        }
+        if (any_neg) local_neg = 1;
+    }
+
+    __shared__ double sh[32];
+    double ssum = block_reduce_sum(local_sum, sh);
+    if (threadIdx.x == 0 && ssum != 0.0) atomicAdd(&valid_sum_out[0], ssum);
+    if (local_gb) atomicAdd(&counters[0], local_gb);
+    if (local_az) atomicAdd(&counters[1], local_az);
+    if (local_neg) atomicAdd(&counters[2], 1ULL);
+    if (local_vn) atomicAdd(&counters[3], local_vn);
+}
+
+// Gather (sum_img, neighbor_valid) for boundary ring classification: wait —
+// For exact CPU == GPU parity on all-zero connected components, gather each
+// raw_az pixel's valid 8-neighbor values, OR use a tiny fallback fill kernel:
+__global__ void k_defect_fill_remaining(
+    float* __restrict__ frames,
+    const uint8_t* __restrict__ bad_mask, // 1 = still unfilled after peel
+    const int* __restrict__ bad_coords,
+    const float* __restrict__ frame_fallback, // (n_frames,)
+    int n_bad, int n_frames, int H, int W
+) {
+    int b = blockIdx.x;
+    if (b >= n_bad) return;
+    int y = bad_coords[2 * b];
+    int x = bad_coords[2 * b + 1];
+    size_t p = (size_t)y * W + x;
+    if (bad_mask[p] == 0u) return;
+    size_t frame_pix = (size_t)H * W;
+    for (int t = threadIdx.x; t < n_frames; t += blockDim.x) {
+        frames[(size_t)t * frame_pix + p] = frame_fallback[t];
+    }
+}
+
+__global__ void k_defect_gather_ring(
+    const double* __restrict__ mean_img,
+    const uint8_t* __restrict__ gain_bad_mask,
+    const int* __restrict__ ring_yx,
+    int n_ring, int W, int n_frames,
+    double* __restrict__ sum_out,
+    uint8_t* __restrict__ gb_out
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_ring) return;
+    int y = ring_yx[2 * i];
+    int x = ring_yx[2 * i + 1];
+    size_t p = (size_t)y * W + x;
+    sum_out[i] = mean_img[p] * (double)n_frames;
+    gb_out[i] = gain_bad_mask[p];
+}
+
+__global__ void k_defect_scatter_mask(
+    const int* __restrict__ coords_yx,
+    int n_pts, int W,
+    uint8_t* __restrict__ mask_out
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pts) return;
+    int y = coords_yx[2 * i];
+    int x = coords_yx[2 * i + 1];
+    mask_out[(size_t)y * W + x] = 1u;
+}
+
+// Compute per-frame mean of finite pixels excluding bad_mask.
+__global__ void k_defect_valid_frame_means(
+    const float* __restrict__ frames,
+    const uint8_t* __restrict__ bad_mask, // 1 = unfilled/bad
+    double* __restrict__ sum_out,         // (n_frames,)
+    unsigned long long* __restrict__ cnt_out, // (n_frames,)
+    int n_frames, size_t frame_pix
+) {
+    int t = blockIdx.y;
+    if (t >= n_frames) return;
+    const float* fr = frames + (size_t)t * frame_pix;
+    double s = 0.0;
+    unsigned long long c = 0;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x; p < frame_pix; p += stride) {
+        if (bad_mask[p] == 0u) {
+            float v = fr[p];
+            if (isfinite(v)) {
+                s += (double)v;
+                c++;
+            }
+        }
+    }
+    __shared__ double sh[32];
+    double ssum = block_reduce_sum(s, sh);
+    if (threadIdx.x == 0 && ssum != 0.0) atomicAdd(&sum_out[t], ssum);
+    if (c) atomicAdd(&cnt_out[t], c);
+}
+
+// Compute Seed A (local 15x15 non-gain_bad mean of total counts >= guard) and
+// Seed B (full interior 7x7 window is 100% raw_az), matching defects.py identically.
+__global__ void k_defect_select_az_seeds(
+    const double* __restrict__ mean_img,
+    const uint8_t* __restrict__ gain_bad_mask,
+    const uint8_t* __restrict__ raw_az_mask,
+    uint8_t* __restrict__ seed_a_out,
+    uint8_t* __restrict__ seed_b_out,
+    int n_frames, int H, int W,
+    double guard_total_mean,
+    unsigned long long* __restrict__ seed_b_count
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)H * W;
+    if (idx >= total) return;
+    if (raw_az_mask[idx] == 0u) {
+        seed_a_out[idx] = 0u;
+        seed_b_out[idx] = 0u;
+        return;
+    }
+    int y = (int)(idx / W);
+    int x = (int)(idx - (size_t)y * W);
+
+    // Seed A: 15x15 (r=7) unmasked (including zeros) mean over non-gain_bad pixels.
+    double sum = 0.0;
+    int den = 0;
+    int y0 = max(0, y - 7), y1 = min(H - 1, y + 7);
+    int x0 = max(0, x - 7), x1 = min(W - 1, x + 7);
+    for (int yy = y0; yy <= y1; ++yy) {
+        size_t row = (size_t)yy * W;
+        for (int xx = x0; xx <= x1; ++xx) {
+            size_t p = row + xx;
+            if (gain_bad_mask[p] == 0u) {
+                sum += mean_img[p] * (double)n_frames;
+                den++;
+            }
+        }
+    }
+    seed_a_out[idx] = (den > 0 && (sum / (double)den) >= guard_total_mean) ? 1u : 0u;
+
+    // Seed B: full interior 7x7 (r=3, 49 px) window is 100% raw_az.
+    int az_cnt = 0;
+    if (y >= 3 && y + 3 < H && x >= 3 && x + 3 < W) {
+        for (int dy = -3; dy <= 3; ++dy) {
+            size_t row = (size_t)(y + dy) * W;
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (raw_az_mask[row + (x + dx)] != 0u) az_cnt++;
+            }
+        }
+    }
+    bool sb = (az_cnt == 49);
+    seed_b_out[idx] = sb ? 1u : 0u;
+    if (sb) atomicAdd(seed_b_count, 1ULL);
+}
+
+// Sparse 8-connected growth step over ONLY raw_az coordinates (orders of magnitude faster
+// than scanning all H*W pixels per step).
+__global__ void k_defect_grow_az_sparse(
+    const int* __restrict__ az_coords,
+    int n_az,
+    const uint8_t* __restrict__ grown_in,
+    uint8_t* __restrict__ grown_out,
+    int H, int W,
+    uint32_t* __restrict__ changed_count
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_az) return;
+    int y = az_coords[2 * i];
+    int x = az_coords[2 * i + 1];
+    size_t idx = (size_t)y * W + x;
+    if (grown_in[idx] != 0u) {
+        grown_out[idx] = 1u;
+        return;
+    }
+    bool hit = false;
+    for (int dy = -1; dy <= 1 && !hit; ++dy) {
+        int yy = y + dy;
+        if (yy < 0 || yy >= H) continue;
+        size_t row = (size_t)yy * W;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 0 && dx == 0) continue;
+            int xx = x + dx;
+            if (xx < 0 || xx >= W) continue;
+            if (grown_in[row + xx] != 0u) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    grown_out[idx] = hit ? 1u : 0u;
+    if (hit) atomicAdd(changed_count, 1u);
+}
+
+// One 8-connected dilation step growing `grown` into `raw_az_mask`.
+__global__ void k_defect_grow_az_step(
+    const uint8_t* __restrict__ raw_az_mask,
+    const uint8_t* __restrict__ grown_in,
+    uint8_t* __restrict__ grown_out,
+    int H, int W,
+    uint32_t* __restrict__ changed_count
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)H * W;
+    if (idx >= total) return;
+    if (raw_az_mask[idx] == 0u) {
+        grown_out[idx] = 0u;
+        return;
+    }
+    if (grown_in[idx] != 0u) {
+        grown_out[idx] = 1u;
+        return;
+    }
+    int y = (int)(idx / W);
+    int x = (int)(idx - (size_t)y * W);
+    bool hit = false;
+    for (int dy = -1; dy <= 1 && !hit; ++dy) {
+        int yy = y + dy;
+        if (yy < 0 || yy >= H) continue;
+        size_t row = (size_t)yy * W;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 0 && dx == 0) continue;
+            int xx = x + dx;
+            if (xx < 0 || xx >= W) continue;
+            if (grown_in[row + xx] != 0u) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    grown_out[idx] = hit ? 1u : 0u;
+    if (hit) atomicAdd(changed_count, 1u);
+}
+
+__global__ void k_defect_or_count(
+    const uint8_t* __restrict__ a,
+    const uint8_t* __restrict__ b,
+    uint8_t* __restrict__ out,
+    size_t total,
+    unsigned long long* __restrict__ count_out
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    uint8_t v = (a[idx] != 0u || b[idx] != 0u) ? 1u : 0u;
+    out[idx] = v;
+    if (v) atomicAdd(count_out, 1ULL);
+}
+
+__global__ void k_defect_collect_coords(
+    const uint8_t* __restrict__ mask,
+    int* __restrict__ coords_out,
+    uint32_t* __restrict__ cursor,
+    int H, int W,
+    uint32_t max_coords
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)H * W;
+    if (idx >= total) return;
+    if (mask[idx] != 0u) {
+        uint32_t pos = atomicAdd(cursor, 1u);
+        if (pos < max_coords) {
+            int y = (int)(idx / W);
+            int x = (int)(idx - (size_t)y * W);
+            coords_out[2 * pos] = y;
+            coords_out[2 * pos + 1] = x;
+        }
+    }
+}
+
+__global__ void k_defect_count_hot_candidates(
+    const double* __restrict__ diff,
+    const uint8_t* __restrict__ pre_bad_mask,
+    size_t total,
+    double med,
+    double thresh,
+    unsigned long long* __restrict__ count_out
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    if (pre_bad_mask[idx] != 0u) return;
+    if (fabs(diff[idx] - med) > thresh) atomicAdd(count_out, 1ULL);
+}
+
+__global__ void k_defect_mark_hot_candidates(
+    const double* __restrict__ diff,
+    uint8_t* __restrict__ bad_mask,
+    size_t total,
+    double med,
+    double thresh
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    if (bad_mask[idx] != 0u) return;
+    if (fabs(diff[idx] - med) > thresh) bad_mask[idx] = 1u;
+}
+
+__global__ void k_defect_build_prebad(
+    const uint8_t* __restrict__ gain_bad_mask,
+    const uint8_t* __restrict__ all_zero_mask,
+    uint8_t* __restrict__ bad_mask,
+    int* __restrict__ bad_coords,
+    uint32_t* __restrict__ bad_count,
+    int H, int W,
+    int keep_all_zero,
+    uint32_t max_bad
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)H * W;
+    if (idx >= total) return;
+    bool bad = (gain_bad_mask[idx] != 0u) || (keep_all_zero && all_zero_mask[idx] != 0u);
+    bad_mask[idx] = bad ? 1u : 0u;
+    if (bad) {
+        uint32_t pos = atomicAdd(bad_count, 1u);
+        if (pos < max_bad) {
+            int y = (int)(idx / W);
+            int x = (int)(idx - (size_t)y * W);
+            bad_coords[2 * pos] = y;
+            bad_coords[2 * pos + 1] = x;
+        }
+    }
+}
+
+__global__ void k_hotpx_neighbor_diff_masked(
+    const double* __restrict__ mean_img,
+    const uint8_t* __restrict__ pre_bad_mask, // NULL or 1=excluded dead/gain<=0
+    double* __restrict__ diff_out,
+    int H, int W
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)H * W;
+    if (idx >= total) return;
+    if (pre_bad_mask != nullptr && pre_bad_mask[idx] != 0u) {
+        diff_out[idx] = 0.0;
+        return;
+    }
+    int y = (int)(idx / W);
+    int x = (int)(idx - (size_t)y * W);
+    double sum = 0.0;
+    int cnt = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int yy = y + dy;
+        if (yy < 0 || yy >= H) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dy == 0 && dx == 0) continue;
+            int xx = x + dx;
+            if (xx < 0 || xx >= W) continue;
+            size_t p = (size_t)yy * W + xx;
+            if (pre_bad_mask == nullptr || pre_bad_mask[p] == 0u) {
+                sum += mean_img[p];
+                cnt++;
+            }
+        }
+    }
+    diff_out[idx] = (cnt > 0) ? (mean_img[idx] - sum / (double)cnt) : 0.0;
+}
+
 __global__ void k_hotpx_neighbor_diff(
     const double* __restrict__ mean_img,
     double* __restrict__ diff_out,
@@ -541,9 +938,10 @@ __global__ void k_hotpx_mark_bad(
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t total = (size_t)H * W;
     if (idx >= total) return;
+    if (bad_mask[idx] != 0u) return; // already marked (gain<=0 or all-zero dead)
     bool bad = fabs(diff[idx] - med) > thresh;
-    bad_mask[idx] = bad ? 1u : 0u;
     if (bad) {
+        bad_mask[idx] = 1u;
         uint32_t pos = atomicAdd(bad_count, 1u);
         if (pos < max_bad) {
             int y = (int)(idx / W);
@@ -551,6 +949,100 @@ __global__ void k_hotpx_mark_bad(
             bad_coords[2 * pos] = y;
             bad_coords[2 * pos + 1] = x;
         }
+    }
+}
+
+// Sparse peel ring over defect pixels only: fills any remaining bad pixel
+// that has >=1 already-filled 8-neighbor from the mean of those neighbors.
+__global__ void k_defect_peel_step(
+    float* __restrict__ frames,
+    const uint8_t* __restrict__ bad_mask,      // 1 = still unfilled
+    uint8_t* __restrict__ next_bad_mask,       // updated to 0 when filled
+    const int* __restrict__ bad_coords,
+    int n_bad, int n_frames, int H, int W,
+    uint32_t* __restrict__ changed_count
+) {
+    int b = blockIdx.x;
+    if (b >= n_bad) return;
+    int y = bad_coords[2 * b];
+    int x = bad_coords[2 * b + 1];
+    size_t center_p = (size_t)y * W + x;
+    if (bad_mask[center_p] == 0u) return;
+
+    __shared__ int s_nbr_off[8];
+    __shared__ int s_cnt;
+    if (threadIdx.x == 0) {
+        int cnt = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            int yy = y + dy;
+            if (yy < 0 || yy >= H) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dy == 0 && dx == 0) continue;
+                int xx = x + dx;
+                if (xx < 0 || xx >= W) continue;
+                size_t p = (size_t)yy * W + xx;
+                if (bad_mask[p] == 0u) s_nbr_off[cnt++] = (int)p;
+            }
+        }
+        s_cnt = cnt;
+        if (cnt > 0) {
+            next_bad_mask[center_p] = 0u;
+            atomicAdd(changed_count, 1u);
+        }
+    }
+    __syncthreads();
+
+    int cnt = s_cnt;
+    if (cnt == 0) return;
+    size_t frame_pix = (size_t)H * W;
+    for (int t = threadIdx.x; t < n_frames; t += blockDim.x) {
+        float* fr = frames + (size_t)t * frame_pix;
+        float acc = 0.0f;
+        for (int i = 0; i < cnt; ++i) {
+            acc += fr[(size_t)s_nbr_off[i]];
+        }
+        fr[center_p] = acc / (float)cnt;
+    }
+}
+
+// Sparse 4-neighbor Jacobi harmonic relaxation over defect pixels only.
+__global__ void k_defect_jacobi_step(
+    float* __restrict__ frames,
+    const int* __restrict__ bad_coords,
+    int n_bad, int n_frames, int H, int W,
+    float* __restrict__ tmp_vals // (n_bad, n_frames)
+) {
+    int b = blockIdx.x;
+    if (b >= n_bad) return;
+    int y = bad_coords[2 * b];
+    int x = bad_coords[2 * b + 1];
+    size_t frame_pix = (size_t)H * W;
+    for (int t = threadIdx.x; t < n_frames; t += blockDim.x) {
+        const float* fr = frames + (size_t)t * frame_pix;
+        float acc = 0.0f;
+        int cnt = 0;
+        if (y > 0)     { acc += fr[(size_t)(y - 1) * W + x]; cnt++; }
+        if (y + 1 < H) { acc += fr[(size_t)(y + 1) * W + x]; cnt++; }
+        if (x > 0)     { acc += fr[(size_t)y * W + (x - 1)]; cnt++; }
+        if (x + 1 < W) { acc += fr[(size_t)y * W + (x + 1)]; cnt++; }
+        tmp_vals[(size_t)b * n_frames + t] = (cnt > 0) ? (acc / (float)cnt) : fr[(size_t)y * W + x];
+    }
+}
+
+__global__ void k_defect_jacobi_scatter(
+    float* __restrict__ frames,
+    const int* __restrict__ bad_coords,
+    int n_bad, int n_frames, int H, int W,
+    const float* __restrict__ tmp_vals
+) {
+    int b = blockIdx.x;
+    if (b >= n_bad) return;
+    int y = bad_coords[2 * b];
+    int x = bad_coords[2 * b + 1];
+    size_t frame_pix = (size_t)H * W;
+    size_t p = (size_t)y * W + x;
+    for (int t = threadIdx.x; t < n_frames; t += blockDim.x) {
+        frames[(size_t)t * frame_pix + p] = tmp_vals[(size_t)b * n_frames + t];
     }
 }
 
@@ -1536,6 +2028,19 @@ struct MovieGPUSession {
     // 4 reusable normal host output rings (malloc: zero page faults after warmup, absorbs ext4 jitter)
     ngmc_res::RawHostBuf<float>       h_s3_out_ring[4];
     int                               s3_ring_idx = 0;
+    // Per-movie defect stats: [n_gain_bad, n_all_zero, n_hot_cold, ov_az, ov_hc, n_total]
+    int                               last_defect_stats[6] = {0, 0, 0, 0, 0, 0};
+    // Persistent grow-only defect scratch buffers (zero cudaMalloc/cudaFree per movie).
+    ngmc_res::DeviceBuf<uint8_t>      d_def_gain_bad;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_all_zero;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_seed_a;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_seed_b;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_grown;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_az_final;
+    ngmc_res::DeviceBuf<uint8_t>      d_def_next_bad;
+    ngmc_res::DeviceBuf<int>          d_def_az_coords;
+    ngmc_res::DeviceBuf<float>        d_def_tmp_j;
+    ngmc_res::DeviceBuf<unsigned long long> d_def_cnts;
 };
 
 #endif // NGMC_RESIDENT_SESSION_CUH_

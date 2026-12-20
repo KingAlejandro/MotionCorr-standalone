@@ -23,6 +23,10 @@ class MovieData:
     pre_exposure: float = 0.0
     source_path: Optional[Path] = None
     hot_pixel_count: int = 0
+    dead_pixel_count: int = 0
+    gain_zero_count: int = 0
+    defect_mask: Optional[np.ndarray] = None  # bool (H, W), True = defect
+    gain_ref: Optional[np.ndarray] = None  # float32 (H, W) after rot/flip, if provided
 
 
 def read_mrc(path: Path) -> Tuple[np.ndarray, Dict[str, float]]:
@@ -244,6 +248,7 @@ def load_movie(
         if f0 > 0 or f1 < frames.shape[0]:
             frames = np.ascontiguousarray(frames[f0:f1], dtype=np.float32)
 
+    gain_2d = None
     if gain_path is not None:
         gain_arr, _ = read_mrc(Path(gain_path))
         gain = transform_gain(gain_arr, gain_rot=gain_rot, gain_flip=gain_flip)
@@ -251,11 +256,20 @@ def load_movie(
             raise ValueError(
                 f"Gain shape {gain.shape} does not match movie frame shape {frames.shape[1:]}"
             )
+        gain_2d = gain
         frames = frames * gain[None, :, :]
 
     n_hot = 0
+    n_dead = 0
+    n_gzero = 0
+    defect_mask = None
     if not skip_defect:
-        frames, n_hot = clean_hot_pixels(frames)
+        from .defects import detect_defect_mask
+
+        defect_mask, dstats = detect_defect_mask(frames, gain=gain_2d)
+        n_hot = dstats.n_hot_cold
+        n_dead = dstats.n_all_zero
+        n_gzero = dstats.n_gain_zero
 
     return MovieData(
         frames=np.ascontiguousarray(frames, dtype=np.float32),
@@ -265,7 +279,34 @@ def load_movie(
         pre_exposure=float(pre_exposure),
         source_path=movie_path,
         hot_pixel_count=n_hot,
+        dead_pixel_count=n_dead,
+        gain_zero_count=n_gzero,
+        defect_mask=defect_mask,
+        gain_ref=gain_2d,
     )
+
+
+def unique_output_stems(movie_paths: List[Path]) -> List[str]:
+    """Unique output stem per input movie, in input order.
+
+    A basename shared by several movies is prefixed with its parent directory name
+    (dose1-s00/movie.mrcs -> dose1-s00_movie). Any name that still collides, including
+    with another movie's plain stem (a/movie vs a_movie), gets a numeric suffix, so
+    distinct movies can never overwrite each other's products.
+    """
+    counts: Dict[str, int] = {}
+    for mp in movie_paths:
+        counts[mp.stem] = counts.get(mp.stem, 0) + 1
+    wanted = [f"{mp.parent.name}_{mp.stem}" if counts[mp.stem] > 1 else mp.stem for mp in movie_paths]
+    taken = set()
+    out: List[str] = []
+    for w in wanted:
+        name, k = w, 2
+        while name in taken:
+            name, k = f"{w}_{k}", k + 1
+        taken.add(name)
+        out.append(name)
+    return out
 
 
 def parse_movies_star(star_path: Path) -> Tuple[Dict[str, float], List[Path]]:

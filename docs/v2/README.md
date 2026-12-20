@@ -1,0 +1,84 @@
+# MotionCorr v2 (`research/nextgen_mc`): current status
+
+## Current result
+
+On the RELION 3.0 tutorial dataset (24 K2 movies, 200 kV, 4,452 particles), v2 gives a
+**higher-SNR 3D reconstruction than v1** through a full, independent RELION 5 refinement of each arm:
+
+| v2 vs | SSNR ratio ρ, 5 paired seeds (mean ± SD) | ρ, LOMO jackknife ± SE (z) |
+|---|---:|---:|
+| `v1` (`031ccc93`) | **1.113 ± 0.012** (5/5 seeds) | 1.122 ± 0.029 (+4.2) |
+| `v1` + cubic interpolation (`41dc2e56`) | 1.084 ± 0.005 | 1.083 ± 0.029 (+2.9) |
+| `nextgen` prototype (#317 `34160a73`) | 1.018 ± 0.003 | 1.011 ± 0.018 (+0.6) |
+
+ρ is the median ratio of half-map SSNR, `2·FSC/(1−FSC)`, over 8–3 Å shells. A ρ of 1.11 is worth
+about 11% more particles. The noise controls calibrate it: v1 with 5% / 20% added noise variance
+gives 0.942 / 0.829, against 0.952 / 0.833 expected; a v1 re-run gives 0.999. Mean d0.143 is
+3.13 Å for v2 vs 3.18 Å for v1. The gain survives phase randomisation (masked residual +0.0015),
+so it is not a mask or correlated-noise artefact.
+
+On the held-out synthetic known-motion census (36 movies, 14 motion and detector classes), v2's
+RMS motion-field error is **0.59× v1's** (0.103 vs 0.175 Å; B_mot 0.49 vs 1.58 Å²) at `d1297a73`.
+v2 is better than v1 in all 14 classes, from 0.32× (out-of-model motion) to 0.97× (5-frame movies),
+with 0/36 failures (`docs/v2/truth_20261219_final.json`).
+
+Speed on one A100, quiet host (`docs/v2/timing_20261219/summary.json`): v2 matches v1 on a
+12-movie 4096²×40 batch (1.00×), and is 1.12× slower on the 24 tutorial movies and 1.14× slower
+on 4 movies. Single movies take 1.4–1.65× longer because of fixed start-up cost (about 1.8 s for
+the first movie). Peak GPU memory is 15–23 GiB vs 3.4–6.1 GiB for v1.
+
+"v2" here is #323. Its refinement arm `v2_candidate3` was produced at `d5f99801`; the head
+`d1297a73` reproduces those 24 micrographs within the run-to-run floor (median relRMSE 2e-8,
+up to 3e-5 on 2 movies, the same as two identical runs).
+
+## What v2 changes
+
+- **Motion model:** a likelihood fit of a smooth field (5×5 cubic B-spline in space ×
+  relaxation modes in dose), frame-0 gauge, coupled leave-one-out Fourier objective with empirical
+  Bayes regularisation (#317).
+- **Reconstruction:** tiled Fourier warp with Grant–Grigorieff dose weighting (#317).
+- **Detector defects:** dead clusters, judged against their own boundary ring, and invalid-gain
+  pixels are masked, inpainted and down-weighted in the likelihood. Hot/cold pixels are replaced
+  (#323).
+- **Speed:** native TIFF/MRC ingest, a resident GPU pipeline and an overlapped multi-movie driver
+  (#320).
+
+Where the gain over v1 comes from (refinement attribution, `docs/v2/eval_refinement.md`): the
+motion field gives about 80% of #317's gain. Interpolation gives the rest; cubic B-spline equals
+the Fourier warp. Defect masking adds 1.8–2.7% more. Refining the gain reference
+leave-one-out *lost* 1.1% (5/5 seeds), so it stays off (`--refine_gain`).
+
+## How to test
+
+| What | Where | Command |
+|---|---|---|
+| Unit and parity tests (37) | `research/nextgen_mc/tests/` | build `research/nextgen_mc/cuda/build.sh` (check its exit code; GPU tests skip without the library), then `python3 -m unittest research.nextgen_mc.tests.test_nextgen_mc research.nextgen_mc.tests.test_v2_engine` |
+| Known-motion truth benchmark | `tools/mceval/truth/`, `docs/v2/eval_known_motion.md` (#319) | `python3 -m tools.mceval.truth.score_arm score --manifest tools/mceval/truth/manifest_test.json --fixtures-root <test_fixtures> --arm-dir <arm> --arm-name <name> --format field_npz --out <json>` |
+| Real RELION refinement benchmark | `tools/mceval/refine/`, `docs/v2/eval_refinement.md` (#322) | `python3 -m tools.mceval.refine.run_eval {setup,ctffind,extract,refine,lomo,analyze} ...` on an arm directory of 24 DW + 24 noDW micrographs |
+| Wall time vs v1 | `docs/v2/performance.md` (#320) | paired, order-alternating A/B on an otherwise idle host |
+
+Tune on the DEV census only. The TEST census was scored three times in this work, each time
+after review fixes, never for tuning; record any further TEST evaluation.
+
+## Limitations
+
+- **One real dataset** (K2, 200 kV, 24 movies). The refinement gain has not been checked on other
+  detectors, EER data or higher-drift samples.
+- The LOMO jackknife SE is conditional on poses refined on all 24 movies; the 5/5 paired-seed
+  agreement covers refinement-to-refinement variation.
+- **Not faster than v1** for small batches or single movies, and it needs 15–23 GiB of GPU memory.
+- `--write_relion_star` (motion STARs for Bayesian polishing) and `--refine_gain` run on the slower
+  per-movie path, not the batch driver. Polishing with v2 motion has not been exercised.
+- GPU float atomics make outputs non-bit-reproducible between runs (see above).
+- Stage 3 applies one translation per 320-px tile core, so strong local strain attenuates high frequencies (on an affine 1% expansion probe, transfer at 0.35 cyc/px drops to 0.738). The new `stage3_max_intratile_spread_px` diagnostic warns above 0.55 px (`T(0.35) ≈ 0.98`); on the 24 tutorial movies median spread is 0.227 px with 2/24 above threshold (`00031`: 1.89 px, `00043`: 1.22 px), and on the 36-movie TEST census 30/36 are ≤ 0.376 px while all 3 `exp_r3_doming` (1.24–1.69 px) and all 3 `outmodel` (1.51–1.83 px) exceed 0.55 px. Opt-in `--stage3_adaptive_tiles` shrinks those cores (+5.6% batch wall time on the tutorial). The spread is a worst case over tiles and frames: the over-threshold census classes still keep measured high-band transfer of 0.990 (`outmodel`) and 0.987 (`exp_r3_doming`), the same as low-spread classes (0.98–1.02), so the default stays off. The affine probe strains every tile in every frame; data with that kind of deformation should use the flag.
+- Movie `20170629_00031_frameImage` stops at `max_iters = 80` with a 0.012 px final step.
+- v2 is a research module in Python + CUDA under `research/`, separate from the v1 C++ program.
+
+## PRs
+
+- #317 `nextgen_mc` prototype → #320 native/GPU speed path → #323 v2 engine (stacked, in that
+  order).
+- #319 known-motion benchmark and #322 refinement benchmark, both based on `main` and independent of
+  the stack.
+- Detail: `docs/research/nextgen_mc_20261218/REPORT.md` (#317), `docs/v2/performance.md`,
+  `docs/v2/engine.md`, `docs/v2/eval_known_motion.md`, `docs/v2/eval_refinement.md`.

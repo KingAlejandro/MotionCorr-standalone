@@ -19,11 +19,6 @@ for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXP
 import numpy as np
 
 from .io import load_movie, parse_movies_star, read_mrc, transform_gain, unique_output_stems, write_mrc_2d
-from .pipeline import (
-    MotionCorrConfig,
-    run_motion_correction,
-    run_motion_correction_on_session,
-)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -136,7 +131,7 @@ def run_movie_batch_cuda(
     ingest_pool = backend.create_ingest_pool(n_threads=ingest_threads)
     ingest_pool.set_direct_mrc(True)
     session = backend.create_resident_session(use_pinned_output_ring=True)
-    writer_pool = ThreadPoolExecutor(max_workers=2)
+    writer_pool = ThreadPoolExecutor(max_workers=4)
     pending_writes: deque[Future] = deque()
     records: List[Dict[str, object]] = []
     use_prefetch = bool(enable_prefetch and n_movies > 1)
@@ -255,9 +250,11 @@ def run_movie_batch_cuda(
                 pending_writes.popleft().result()
 
             # 4. Run Stages 0..3 on resident GPU session.
-            # Overlap scheduling: uncompressed MRC has ~0 ms host decode and ~180 ms H2D, so
-            # start Movie n+1 H2D before Stage 2; compressed TIFF has ~100 ms host decode and
-            # ~18 ms uint16 H2D, so let decode finish across Stages 0..2 and start H2D before Stage 3.
+            # Overlap scheduling: uncompressed MRC has ~0 ms host decode and ~150 ms H2D, so
+            # start Movie n+1 H2D immediately before Stage 0 (alternate d_frames_bank is free
+            # across Stages 0..2, guaranteeing H2D finishes before Stage 3 D2H begins!).
+            # Compressed TIFF has ~100 ms host decode and ~18 ms uint16 H2D, so let decode
+            # finish across Stages 0..2 and start H2D before Stage 3.
             _next_is_mrc = (
                 use_prefetch
                 and (idx + 1) < n_movies
@@ -268,13 +265,16 @@ def run_movie_batch_cuda(
                 and (idx + 1) < n_movies
                 and not _next_is_mrc
             )
+            if _next_is_mrc:
+                _kick_next_async_h2d()
             defect_mask = None
             defect_stats = None
             if not skip_defect:
                 defect_stats = session.get_defect_stats()
                 if defect_stats["n_total"] > 0:
                     defect_mask = session.get_defect_coords()
-            res = run_motion_correction_on_session(
+            from .pipeline import run_motion_correction_on_session as _run_on_sess
+            res = _run_on_sess(
                 session=session,
                 pixel_size=movie_apix,
                 voltage=voltage,
@@ -284,7 +284,7 @@ def run_movie_batch_cuda(
                 upload_sec=t_upload,
                 frames=None,
                 defect_mask=defect_mask,
-                on_before_stage2=_kick_next_async_h2d if _next_is_mrc else None,
+                on_before_stage2=None,
                 on_before_stage3=_kick_next_async_h2d if _next_is_other else None,
             )
 
@@ -364,6 +364,17 @@ def main() -> None:
         apix = args.angpix if args.angpix > 0 else 1.0
         voltage = args.voltage
 
+    # Overlap CUDA device init (~230 ms, releases GIL) with scipy/pipeline import (~65 ms)
+    cuda_fut = None
+    cuda_exec = None
+    if not args.no_cuda and not args.write_relion_star and not args.refine_gain:
+        from .cuda.wrapper import get_cuda_backend
+
+        cuda_exec = ThreadPoolExecutor(max_workers=1)
+        cuda_fut = cuda_exec.submit(get_cuda_backend, device_id=args.gpu)
+
+    from .pipeline import MotionCorrConfig, run_motion_correction
+
     cfg = MotionCorrConfig(
         spatial_kind=args.spatial_basis,
         temporal_kind=args.temporal_basis,
@@ -381,10 +392,10 @@ def main() -> None:
         device_id=args.gpu,
     )
 
-    if cfg.use_cuda and not args.write_relion_star and not args.refine_gain:
-        from .cuda.wrapper import get_cuda_backend
-
-        if get_cuda_backend(device_id=cfg.device_id) is not None:
+    if cuda_fut is not None:
+        backend = cuda_fut.result()
+        cuda_exec.shutdown(wait=False)
+        if backend is not None:
             run_movie_batch_cuda(
                 movie_paths=movie_paths,
                 outdir=args.outdir,

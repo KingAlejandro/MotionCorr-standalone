@@ -348,6 +348,33 @@ class CudaBackend:
         ]
         self.lib.ngmc_session_stage2_eval.restype = ctypes.c_int
 
+        self.lib.ngmc_session_stage2_set_basis.argtypes = [
+            ctypes.c_void_p, _c_double_p, _c_double_p, _c_double_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        self.lib.ngmc_session_stage2_set_basis.restype = ctypes.c_int
+
+        self.lib.ngmc_session_stage2_set_rho.argtypes = [
+            ctypes.c_void_p, _c_double_p,
+        ]
+        self.lib.ngmc_session_stage2_set_rho.restype = ctypes.c_int
+
+        self.lib.ngmc_session_stage2_eval_theta.argtypes = [
+            ctypes.c_void_p, _c_double_p, ctypes.c_int,
+            _c_double_p, _c_double_p, _c_double_p,
+        ]
+        self.lib.ngmc_session_stage2_eval_theta.restype = ctypes.c_int
+
+        self.lib.ngmc_session_stage2_eval_obj_theta.argtypes = [
+            ctypes.c_void_p, _c_double_p, _c_double_p,
+        ]
+        self.lib.ngmc_session_stage2_eval_obj_theta.restype = ctypes.c_int
+
+        self.lib.ngmc_session_stage2_finish_grad_theta.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, _c_double_p, _c_double_p,
+        ]
+        self.lib.ngmc_session_stage2_finish_grad_theta.restype = ctypes.c_int
+
         self.lib.ngmc_session_set_stage3_hdose.argtypes = [
             ctypes.c_void_p, _c_float_p, ctypes.c_int, ctypes.c_int,
         ]
@@ -1213,6 +1240,86 @@ class MovieSession:
     def destroy_stage2_context(self, ctx) -> None:
         pass  # Resident inside MovieSession
 
+    def stage2_set_basis(
+        self,
+        Q_global: np.ndarray,
+        Psi: np.ndarray,
+        Phi_s: np.ndarray,
+    ) -> None:
+        Q_c = np.ascontiguousarray(Q_global, dtype=np.float64)
+        Psi_c = np.ascontiguousarray(Psi, dtype=np.float64)
+        Phi_c = np.ascontiguousarray(Phi_s, dtype=np.float64)
+        ng = int(Q_c.shape[1])
+        Ms = int(Phi_c.shape[1]) if Phi_c.ndim == 2 else 0
+        Rt = int(Psi_c.shape[1]) if Psi_c.ndim == 2 else 0
+        rc = self.backend.lib.ngmc_session_stage2_set_basis(
+            ctypes.c_void_p(self.ptr),
+            Q_c.ctypes.data_as(_c_double_p),
+            Psi_c.ctypes.data_as(_c_double_p) if Psi_c.size > 0 else _c_double_p(),
+            Phi_c.ctypes.data_as(_c_double_p) if Phi_c.size > 0 else _c_double_p(),
+            ng, Ms, Rt,
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_stage2_set_basis failed: rc={rc}")
+        self._s2_n_params = 2 * (ng + Ms * Rt)
+        self._s2_grad_buf = np.empty(self._s2_n_params, dtype=np.float64)
+
+    def stage2_set_rho(self, rho_wt: np.ndarray) -> None:
+        r_c = np.ascontiguousarray(rho_wt, dtype=np.float64)
+        rc = self.backend.lib.ngmc_session_stage2_set_rho(
+            ctypes.c_void_p(self.ptr), r_c.ctypes.data_as(_c_double_p)
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_stage2_set_rho failed: rc={rc}")
+
+    def stage2_eval_theta(
+        self,
+        theta: np.ndarray,
+        need_scores: bool = False,
+    ) -> Tuple[float, np.ndarray, Optional[np.ndarray]]:
+        th_c = np.ascontiguousarray(theta, dtype=np.float64)
+        obj = ctypes.c_double(0.0)
+        grad_theta = np.empty(self._s2_n_params, dtype=np.float64)
+        scores = np.empty((self.n_tiles, self.n_frames), dtype=np.float64) if need_scores else None
+        rc = self.backend.lib.ngmc_session_stage2_eval_theta(
+            ctypes.c_void_p(self.ptr),
+            th_c.ctypes.data_as(_c_double_p),
+            1 if need_scores else 0,
+            ctypes.byref(obj),
+            grad_theta.ctypes.data_as(_c_double_p),
+            scores.ctypes.data_as(_c_double_p) if scores is not None else _c_double_p(),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_stage2_eval_theta failed: rc={rc}")
+        return float(obj.value), grad_theta, scores
+
+    def stage2_eval_obj_theta(self, theta: np.ndarray) -> float:
+        th_c = np.ascontiguousarray(theta, dtype=np.float64)
+        obj = ctypes.c_double(0.0)
+        rc = self.backend.lib.ngmc_session_stage2_eval_obj_theta(
+            ctypes.c_void_p(self.ptr),
+            th_c.ctypes.data_as(_c_double_p),
+            ctypes.byref(obj),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_stage2_eval_obj_theta failed: rc={rc}")
+        return float(obj.value)
+
+    def stage2_finish_grad_theta(
+        self, need_scores: bool = False
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        grad_theta = np.empty(self._s2_n_params, dtype=np.float64)
+        scores = np.empty((self.n_tiles, self.n_frames), dtype=np.float64) if need_scores else None
+        rc = self.backend.lib.ngmc_session_stage2_finish_grad_theta(
+            ctypes.c_void_p(self.ptr),
+            1 if need_scores else 0,
+            grad_theta.ctypes.data_as(_c_double_p),
+            scores.ctypes.data_as(_c_double_p) if scores is not None else _c_double_p(),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_stage2_finish_grad_theta failed: rc={rc}")
+        return grad_theta, scores
+
     def compute_coverage_mask_gpu(
         self,
         basis: DisplacementBasis,
@@ -1272,10 +1379,15 @@ class MovieSession:
         centers_y = c0y_arr.astype(np.float64) + 0.5 * hann_w
 
         u_wn = basis.eval_field(theta, centers_x, centers_y, gauge=gauge).transpose(1, 0, 2)
-        v_wn = basis.eval_velocities(theta, centers_x, centers_y).transpose(1, 0, 2)
         u_int = np.ascontiguousarray(np.rint(u_wn), dtype=np.int32)
         u_frac = np.ascontiguousarray(u_wn - u_int.astype(np.float64), dtype=np.float32)
-        vel = np.ascontiguousarray(v_wn, dtype=np.float32)
+        if use_velocity_blur:
+            v_wn = basis.eval_velocities(theta, centers_x, centers_y).transpose(1, 0, 2)
+            vel = np.ascontiguousarray(v_wn, dtype=np.float32)
+            vel_ptr = vel.ctypes.data_as(_c_float_p)
+        else:
+            vel = None
+            vel_ptr = _c_float_p()
 
         if use_uncertainty_envelope and Sigma_theta is not None:
             cov_nw = basis.point_displacement_covariance(
@@ -1285,9 +1397,11 @@ class MovieSession:
                 [cov_nw[:, :, 0, 0], cov_nw[:, :, 0, 1], cov_nw[:, :, 1, 1]], axis=-1
             ).transpose(1, 0, 2)
             cov3 = np.ascontiguousarray(cov3, dtype=np.float32)
+            cov3_ptr = cov3.ctypes.data_as(_c_float_p)
             use_unc_flag = 1
         else:
-            cov3 = np.zeros((n_tiles, self.n_frames, 3), dtype=np.float32)
+            cov3 = None
+            cov3_ptr = _c_float_p()
             use_unc_flag = 0
 
         # Cache H_dose on GPU across movies with identical dose/optics/fft_size!
@@ -1348,8 +1462,8 @@ class MovieSession:
                 _c_float_p(),
                 u_int.ctypes.data_as(_c_int_p),
                 u_frac.ctypes.data_as(_c_float_p),
-                vel.ctypes.data_as(_c_float_p),
-                cov3.ctypes.data_as(_c_float_p),
+                vel_ptr,
+                cov3_ptr,
                 fft_size, pad, 1 if use_velocity_blur else 0, use_unc_flag,
                 ug32.ctypes.data_as(_c_float_p), int(gy), int(gx),
                 min(self.ny, max(0, max_uy)), min(self.nx, max(0, max_ux)),
@@ -1378,8 +1492,8 @@ class MovieSession:
                 _c_float_p(),  # reuse cached d_s3_H_dose
                 u_int.ctypes.data_as(_c_int_p),
                 u_frac.ctypes.data_as(_c_float_p),
-                vel.ctypes.data_as(_c_float_p),
-                cov3.ctypes.data_as(_c_float_p),
+                vel_ptr,
+                cov3_ptr,
                 fft_size, pad, 1 if use_velocity_blur else 0, use_unc_flag,
                 out_nodw.ctypes.data_as(_c_float_p),
                 out_dw.ctypes.data_as(_c_float_p),

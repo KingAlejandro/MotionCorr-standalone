@@ -18,9 +18,11 @@ from functools import lru_cache
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
 
 from .stage0_global import tukey_2d
+
+_DOSE_AMP_CACHE: dict[tuple, np.ndarray] = {}
+_FINALIZE_W_CACHE: dict[tuple, tuple] = {}
 
 
 @dataclass
@@ -291,19 +293,61 @@ def _finalize_fisher_weights(
         radial_gate: 'on', 'off', or 'auto' (enabled for n_frames <= 10 to block
             pure-noise high-k bins from leaking past the per-bin threshold).
     """
-    if float(dose_amp.min()) == 1.0 and float(dose_amp.max()) == 1.0:
-        A_k = np.full(S_raw.shape, float(n_frames), dtype=np.float64)
-        A2_minus_A4 = np.full(S_raw.shape, max(1e-12, float(n_frames * (n_frames - 1))), dtype=np.float64)
+    cache_key = (
+        id(dose_amp),
+        S_raw.shape,
+        int(n_frames),
+        int(geom.tile_h),
+        int(geom.tile_w),
+        round(float(pixel_size), 9),
+        float(kx[0]),
+        float(kx[-1]),
+        float(ky[0]),
+        float(ky[-1]),
+    )
+    cached = _FINALIZE_W_CACHE.get(cache_key)
+    if cached is None:
+        if float(dose_amp.min()) == 1.0 and float(dose_amp.max()) == 1.0:
+            A_k = np.full(S_raw.shape, float(n_frames), dtype=np.float64)
+            A2_minus_A4 = np.full(S_raw.shape, max(1e-12, float(n_frames * (n_frames - 1))), dtype=np.float64)
+        else:
+            a = np.asarray(dose_amp, dtype=np.float64)
+            a2 = a * a
+            A_k = np.sum(a2, axis=0)
+            A2_minus_A4 = np.maximum(1e-12, A_k * A_k - np.sum(a2 * a2, axis=0))
+        ky_order = np.argsort(ky)
+        inv_order = np.argsort(ky_order)
+        kx2d = kx[None, :]
+        ky2d = ky[:, None]
+        k_mag = np.hypot(kx2d, ky2d)
+        k_hp = max(pixel_size / 500.0, 1.5 / float(min(geom.tile_h, geom.tile_w)))
+        hp_mask = np.where(
+            k_mag <= 0.5 * k_hp,
+            0.0,
+            np.where(
+                k_mag >= 1.5 * k_hp,
+                1.0,
+                0.5 * (1.0 - np.cos(np.pi * (k_mag - 0.5 * k_hp) / k_hp)),
+            ),
+        )
+        c_mult = np.ones(S_raw.shape, dtype=np.float64)
+        c_mult[:, 0] = 0.5
+        if abs(kx[-1] - 0.5) < 1e-9:
+            c_mult[:, -1] = 0.5
+        ix0 = int(np.argmin(np.abs(kx)))
+        iy0 = int(np.argmin(np.abs(ky)))
+        cached = (A_k, A2_minus_A4, ky_order, inv_order, k_mag, hp_mask, c_mult, ix0, iy0)
+        if len(_FINALIZE_W_CACHE) >= 16:
+            _FINALIZE_W_CACHE.clear()
+        _FINALIZE_W_CACHE[cache_key] = cached
     else:
-        a = np.asarray(dose_amp, dtype=np.float64)
-        a2 = a * a
-        A_k = np.sum(a2, axis=0)
-        A2_minus_A4 = np.maximum(1e-12, A_k * A_k - np.sum(a2 * a2, axis=0))
+        A_k, A2_minus_A4, ky_order, inv_order, k_mag, hp_mask, c_mult, ix0, iy0 = cached
+
     N_raw = np.maximum(P_mean - (A_k / float(n_frames)) * np.maximum(S_raw, 0.0), 1e-12)
 
-    ky_order = np.argsort(ky)
-    inv_order = np.argsort(ky_order)
     if smooth_sigma > 0.0:
+        from scipy.ndimage import gaussian_filter
+
         S_ord = gaussian_filter(S_raw[ky_order, :], sigma=smooth_sigma, mode="nearest")
         N_ord = gaussian_filter(N_raw[ky_order, :], sigma=smooth_sigma, mode="nearest")
         S_sm = S_ord[inv_order, :]
@@ -318,35 +362,14 @@ def _finalize_fisher_weights(
     n_pairs_eff = np.maximum(1.0, 0.5 * A2_minus_A4)
     se_S = N_sm / np.sqrt(w_eff_tiles * n_pairs_eff * n_smooth)
     S_clean = np.maximum(0.0, S_sm - se_thresh * se_S)
-
-    kx2d = kx[None, :]
-    ky2d = ky[:, None]
-    k_mag = np.hypot(kx2d, ky2d)
-    k_hp = max(pixel_size / 500.0, 1.5 / float(min(geom.tile_h, geom.tile_w)))
-    hp_mask = np.where(
-        k_mag <= 0.5 * k_hp,
-        0.0,
-        np.where(
-            k_mag >= 1.5 * k_hp,
-            1.0,
-            0.5 * (1.0 - np.cos(np.pi * (k_mag - 0.5 * k_hp) / k_hp)),
-        ),
-    )
     S_clean *= hp_mask
 
     ssnr = S_clean / N_sm
     W_lik = S_clean / (N_sm * (N_sm + A_k * S_clean))
     W_lik *= hp_mask
 
-    c_mult = np.ones_like(W_lik)
-    c_mult[:, 0] = 0.5
-    if abs(kx[-1] - 0.5) < 1e-9:
-        c_mult[:, -1] = 0.5
-
     W_eff = (W_lik * c_mult) / max(1.0, geom.overlap_multiplicity)
 
-    ix0 = int(np.argmin(np.abs(kx)))
-    iy0 = int(np.argmin(np.abs(ky)))
     if zero_stripe_axes:
         W_eff = W_eff.copy()
         W_eff[:, ix0] = 0.0
@@ -354,7 +377,7 @@ def _finalize_fisher_weights(
 
     use_rad = (radial_gate == "on") or (radial_gate == "auto" and n_frames <= 10)
     if use_rad:
-        km = np.hypot(kx2d, ky2d)
+        km = k_mag
         n_rbins = 24
         bins = np.linspace(0.0, float(km.max()) + 1e-6, n_rbins + 1)
         bi = np.clip(np.digitize(km, bins) - 1, 0, n_rbins - 1)
@@ -475,13 +498,29 @@ def run_stage1(
         b_map, fp_rel, eff_bmap = None, 0.0, None
 
     def _make_dose_amp(kx: np.ndarray, ky: np.ndarray) -> np.ndarray:
-        if use_dose_envelope and dose_per_frame > 0.0:
-            k_inv_ang = np.hypot(kx[None, :], ky[:, None]) / max(1e-6, float(pixel_size))
-            doses_300 = equivalent_300kv_doses(
-                n_frames, dose_per_frame, voltage, pre_exposure=pre_exposure, midpoint=True
-            )
-            return grant_grigorieff_amp(k_inv_ang, doses_300)
-        return np.ones((n_frames, len(ky), len(kx)), dtype=np.float32)
+        da_key = (
+            int(n_frames), len(ky), len(kx),
+            bool(use_dose_envelope),
+            round(float(pixel_size), 9),
+            round(float(voltage), 6),
+            round(float(dose_per_frame), 9),
+            round(float(pre_exposure), 9),
+            float(kx[-1]), float(ky[-1]),
+        )
+        da = _DOSE_AMP_CACHE.get(da_key)
+        if da is None:
+            if use_dose_envelope and dose_per_frame > 0.0:
+                k_inv_ang = np.hypot(kx[None, :], ky[:, None]) / max(1e-6, float(pixel_size))
+                doses_300 = equivalent_300kv_doses(
+                    n_frames, dose_per_frame, voltage, pre_exposure=pre_exposure, midpoint=True
+                )
+                da = np.ascontiguousarray(grant_grigorieff_amp(k_inv_ang, doses_300), dtype=np.float32)
+            else:
+                da = np.ones((n_frames, len(ky), len(kx)), dtype=np.float32)
+            if len(_DOSE_AMP_CACHE) >= 16:
+                _DOSE_AMP_CACHE.clear()
+            _DOSE_AMP_CACHE[da_key] = da
+        return da
 
     # Fast GPU-resident session path: zero 2.4 GB D2H copy + 2 ms GPU cross-power!
     if cuda_backend is not None and hasattr(cuda_backend, "stage1_tiles_and_power"):

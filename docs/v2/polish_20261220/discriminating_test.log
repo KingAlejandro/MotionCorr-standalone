@@ -1,0 +1,22 @@
+test_resident_batch_driver_overlapped_parity (research.nextgen_mc.tests.test_nextgen_mc.TestNextGenMC.test_resident_batch_driver_overlapped_parity)
+Multi-movie overlapped CUDA driver (prefetch + async H2D + fast MRC write + ... ERROR
+
+======================================================================
+ERROR: test_resident_batch_driver_overlapped_parity (research.nextgen_mc.tests.test_nextgen_mc.TestNextGenMC.test_resident_batch_driver_overlapped_parity)
+Multi-movie overlapped CUDA driver (prefetch + async H2D + fast MRC write +
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/mnt/clathrin/alex-research-20261219/polish/repo/research/nextgen_mc/tests/test_nextgen_mc.py", line 563, in test_resident_batch_driver_overlapped_parity
+    run_movie_batch_cuda(
+TypeError: run_movie_batch_cuda() got an unexpected keyword argument 'write_relion_star'
+
+----------------------------------------------------------------------
+Ran 1 test in 1.610s
+
+FAILED (errors=1)
+.
+----------------------------------------------------------------------
+Ran 1 test in 3.378s
+
+OK
+{'v1': {'median_relRMSE': 0.0, 'max_relRMSE': 0.0, 'identical': 48}, 'v2': {'median_relRMSE': 1.938210599554744e-08, 'max_relRMSE': 5.283530058559e-05, 'identical': 0}}

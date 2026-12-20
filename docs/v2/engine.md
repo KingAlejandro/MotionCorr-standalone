@@ -55,6 +55,70 @@ Warning threshold is set to `0.55 px` (`T(0.35 cyc/px) ≈ 0.980` at `0.25%` exp
 - **Dataset STAR:** `corrected_micrographs.star` (`data_optics` + `data_micrographs` with `rlnAccumMotionTotal/Early/Late` in Å).
 - **RELION 5 validation (`eng_ng_defects`):** `relion_star_handler` (`corrected_micrographs.star` and motion STAR), `ctffind` (4.1.14 on MRC2014 header), and `relion_motion_refine --corr_mic` all exit `0`.
 
+## Bayesian polishing integration (2026-12-20)
+
+`--write_relion_star` now works in `run_movie_batch_cuda`. It uses the same
+polynomial fitter as the per-movie path and defers fitting until the GPU batch
+and its pending MRC writes have finished. Only the basis and a copy of the fitted
+parameters are retained; resident output-ring arrays are not retained for STAR
+emission. The flag changes file names to `<stem>.mrc` (DW) and
+`<stem>_noDW.mrc`; it does not change reconstruction. The dataset STAR contains
+absolute micrograph and metadata paths so it can be imported from another
+RELION project directory. `--refine_gain` still uses the per-movie path.
+
+For the tutorial, generate motion metadata with:
+
+```bash
+python3 -m research.nextgen_mc.cli --i movies.star --o MotionCorr_v2 \
+  --gainref Movies/gain.mrc --angpix 0.885 --voltage 200 \
+  --dose_per_frame 1.277 --dose_weighting --save_noDW --write_relion_star
+```
+
+The polishing reader takes the negative of the stored displacement and scales
+movie pixels by `movie_angpix / particle_angpix`. The writer stores `D = -u`,
+so the initial polishing tracks recover the forward field in particle pixels.
+Frame numbers are one-based, the polynomial uses `z = frame - 1`, spatial
+coordinates are `x / width - 0.5`, `y / height - 0.5`, and the local polynomial
+vanishes at frame 1. Keep the default `frame0` gauge; the reported polynomial fit
+residual quantifies the approximation of v2's spline/relaxation field.
+
+For an existing per-arm refinement and its postprocessing STAR:
+
+```bash
+relion_motion_refine --i Refine_seed101/run_data.star \
+  --f PostProcess_seed101/postprocess.star \
+  --corr_mic corrected_micrographs.star --o Polish/ \
+  --s_vel 0.5 --s_div 5000 --s_acc 2 --combine_frames --j 24
+```
+
+These are the documented default motion parameters; parameter training is
+**UNRUN**. The 24-movie evaluation uses each arm's own seed-101 reference halves,
+particles and CTF estimates, a shared mask, and unchanged original micrographs.
+The post-polish refinements retain the reference half-set assignments to avoid
+mixing particles between the halves used for polishing. Poses, origins and
+normalisation are removed before independent refinement. Matching pre-polish
+refinements use the same retained assignments. Seeds 101, 202 and 303 all run on
+physical GPU 2 (`GPU-063e5232-7fc5-f1e6-7a0d-260577c4e598`), CPUs 48–71;
+pre/post runs are paired concurrently, with four threads per MPI worker.
+This measures refinement variation conditional on one polishing reference/split,
+not three independent polishing reference splits. The container is the
+**RELION 5.x accelerated build**; it receives explicit
+`--env CUDA_VISIBLE_DEVICES=2 --env CUDA_DEVICE_ORDER=PCI_BUS_ID` despite
+`--cleanenv`.
+
+Native build and all **39/39 tests PASS**, with zero skips, including independent
+per-movie/batch motion-model agreement, identical serialized STARs for the same
+model, duplicate stems, manifest resolution and non-dose-weighted output. The
+expanded batch regression fails on `79e233a6` because it lacks the new flag.
+Across all 48 tutorial outputs, the final flag-on/default comparison has median
+relRMSE `1.94e-8`, maximum `3.03153e-5`; a repeat with the flag off has median
+`1.95e-8`, maximum `3.03153e-5`. An earlier synchronous-fit implementation had a
+`5.28e-5` outlier; that evidence is retained. No numerical tolerance was changed.
+
+Polishing/refinement results are pending. Evidence lives in
+`docs/v2/polish_20261220/`; full outputs and logs are under the allocated
+`/mnt/clathrin/alex-research-20261219/polish/` scratch tree.
+
 ## Key Results
 
 ### 1. Real-data 2×2+ attribution (PR #322 full RELION 5 refinement, 24 tutorial K2 movies, 5 seeds)

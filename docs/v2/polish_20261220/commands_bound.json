@@ -1,0 +1,178 @@
+[
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2'), ['relion_motion_refine', '--i', 'input_particles.star', '--f', 'input_postprocess.star', '--corr_mic', 'corr_mics.star', '--o', 'Polish/', '--s_vel', '0.5', '--s_div', '5000', '--s_acc', '2', '--angpix_ref', '1.24453125', '--combine_frames', '--j', '12'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2_polish_exact.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71', 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}}",
+    "rc": 0,
+    "wall_s": 619.7166255819611
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1'), ['relion_motion_refine', '--i', 'input_particles.star', '--f', 'input_postprocess.star', '--corr_mic', 'corr_mics.star', '--o', 'Polish/', '--s_vel', '0.5', '--s_div', '5000', '--s_acc', '2', '--angpix_ref', '1.24453125', '--combine_frames', '--j', '12'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1_polish_exact.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71', 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}}",
+    "rc": 0,
+    "wall_s": 637.5820021713153
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1'), ['relion_preprocess', '--i', 'CtfFind_arm/micrographs_ctf_DW.star', '--reextract_data_star', 'job029_coords_only.star', '--part_star', 'Extract_arm/particles.star', '--pick_star', 'Extract_arm/extractpick.star', '--part_dir', 'Extract_arm/', '--extract', '--extract_size', '360', '--minimum_pick_fom', '-3', '--scale', '256', '--norm', '--bg_radius', '71', '--white_dust', '-1', '--black_dust', '-1', '--invert_contrast'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1/extract.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 19.79554263316095
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1_polish'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed101/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '101'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1_polish/refine_seed101.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v1_polish_seed101.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 371.02809673082083
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1_polish'), ['relion_postprocess', '--i', 'Refine_seed101/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed101/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1_polish/postprocess_seed101.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 14.491456305142492
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed101/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '101'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1/refine_seed101.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v1_seed101.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 413.46083247102797
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1'), ['relion_postprocess', '--i', 'Refine_seed101/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed101/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1/postprocess_seed101.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 12.654609309975058
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1_polish'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed202/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '202'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1_polish/refine_seed202.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v1_polish_seed202.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 438.53316254587844
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1_polish'), ['relion_postprocess', '--i', 'Refine_seed202/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed202/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1_polish/postprocess_seed202.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 15.23753029992804
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed202/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '202'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1/refine_seed202.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v1_seed202.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 483.063246587757
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1'), ['relion_postprocess', '--i', 'Refine_seed202/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed202/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1/postprocess_seed202.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 13.550130356103182
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed303/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '303'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1/refine_seed303.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v1_seed303.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 411.46524477703497
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1_polish'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed303/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '303'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1_polish/refine_seed303.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v1_polish_seed303.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 412.6713046221994
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1'), ['relion_postprocess', '--i', 'Refine_seed303/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed303/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1/postprocess_seed303.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 13.512372566387057
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v1_polish'), ['relion_postprocess', '--i', 'Refine_seed303/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed303/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v1_polish/postprocess_seed303.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 13.182919229846448
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2'), ['relion_preprocess', '--i', 'CtfFind_arm/micrographs_ctf_DW.star', '--reextract_data_star', 'job029_coords_only.star', '--part_star', 'Extract_arm/particles.star', '--pick_star', 'Extract_arm/extractpick.star', '--part_dir', 'Extract_arm/', '--extract', '--extract_size', '360', '--minimum_pick_fom', '-3', '--scale', '256', '--norm', '--bg_radius', '71', '--white_dust', '-1', '--black_dust', '-1', '--invert_contrast'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2/extract.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 20.245802206918597
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed101/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '101'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2/refine_seed101.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v2_seed101.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 455.2140197698027
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed101/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '101'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2_polish/refine_seed101.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v2_polish_seed101.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 456.6725932979025
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2'), ['relion_postprocess', '--i', 'Refine_seed101/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed101/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2/postprocess_seed101.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 13.224783551879227
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish'), ['relion_postprocess', '--i', 'Refine_seed101/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed101/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2_polish/postprocess_seed101.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 13.38778453413397
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed202/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '202'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2/refine_seed202.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v2_seed202.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 390.7204018449411,
+    "mpi_binding": "none"
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2'), ['relion_postprocess', '--i', 'Refine_seed202/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed202/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2/postprocess_seed202.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 12.978900934569538,
+    "mpi_binding": "not MPI"
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed202/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '202'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2_polish/refine_seed202.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v2_polish_seed202.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 407.3661624020897,
+    "mpi_binding": "none"
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish'), ['relion_postprocess', '--i', 'Refine_seed202/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed202/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2_polish/postprocess_seed202.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 13.016938938293606,
+    "mpi_binding": "not MPI"
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed303/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '303'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2_polish/refine_seed303.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v2_polish_seed303.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 373.75440761307254,
+    "mpi_binding": "none"
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish'), ['relion_postprocess', '--i', 'Refine_seed303/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed303/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2_polish/postprocess_seed303.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 13.13665089989081,
+    "mpi_binding": "not MPI"
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2'), ['mpirun', '-n', '3', 'relion_refine_mpi', '--o', 'Refine_seed303/run', '--auto_refine', '--split_random_halves', '--i', 'Extract_arm/particles.star', '--ref', 'Class3D/job016/run_it025_class002_box256.mrc', '--firstiter_cc', '--ini_high', '50.0', '--dont_combine_weights_via_disc', '--preread_images', '--pool', '30', '--pad', '2', '--auto_ignore_angles', '--auto_resol_angles', '--ctf', '--particle_diameter', '200', '--flatten_solvent', '--zero_mask', '--oversampling', '1', '--healpix_order', '2', '--auto_local_healpix_order', '4', '--offset_range', '5', '--offset_step', '2', '--sym', 'D2', '--low_resol_join_halves', '40', '--norm', '--scale', '--j', '4', '--gpu', '0', '--random_seed', '303'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2/refine_seed303.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'env_extra': {'CUDA_VISIBLE_DEVICES': '2', 'CUDA_DEVICE_ORDER': 'PCI_BUS_ID'}, 'lock_file': PosixPath('/mnt/clathrin/alex-research-20261219/polish/v2_seed303.lock'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 442.00437003420666,
+    "mpi_binding": "none"
+  },
+  {
+    "args": "(PosixPath('/mnt/clathrin/alex-research-20261219/polish'), PosixPath('/mnt/clathrin/alex-research-20261219/polish/proj/v2'), ['relion_postprocess', '--i', 'Refine_seed303/run_half1_class001_unfil.mrc', '--o', 'PostProcess_seed303/postprocess', '--mask', 'MaskCreate/job020/mask.mrc', '--angpix', '1.244531', '--mtf', 'mtf_k2_200kV.star', '--mtf_angpix', '0.885000', '--auto_bfac', '--autob_lowres', '10'], PosixPath('/mnt/clathrin/alex-research-20261219/polish/logs/v2/postprocess_seed303.log'))",
+    "kwargs": "{'sif': PosixPath('/mnt/clathrin/alex-research-20261219/relion-accel/relion-accel.sif'), 'cpu_range': '48-71'}",
+    "rc": 0,
+    "wall_s": 13.024248639121652,
+    "mpi_binding": "not MPI"
+  }
+]

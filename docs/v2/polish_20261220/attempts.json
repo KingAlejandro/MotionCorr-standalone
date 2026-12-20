@@ -32,7 +32,7 @@
   {
     "attempt": "default-header v1 polishing",
     "status": "EXCLUDED sampling",
-    "reason": "Completed polishing at reference-header pixel size 1.24484 rather than extraction 1.24453125; subsequent seed101 pre/post refinements were explicitly stopped. Restarted both polishing arms with --angpix_ref 1.24453125.",
+    "reason": "Completed polishing at reference-header pixel size 1.24484 rather than extraction 1.24453125; subsequent seed101 pre/post refinements were explicitly stopped. Restarted both polishing arms with --angpix_ref 1.24453125. The stopped MPI refinement attempts also used default binding and are not clean CPU-resource passes.",
     "evidence": "scratch proj/v1_header_default, proj/v1_polish_header_default, logs/v1_header_default and logs/v1_polish_header_default; sampling_smoke_rc.json"
   },
   {

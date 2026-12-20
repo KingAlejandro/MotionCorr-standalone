@@ -57,6 +57,32 @@ Warning threshold is set to `0.55 px` (`T(0.35 cyc/px) ≈ 0.980` at `0.25%` exp
 
 ## Bayesian polishing integration (2026-12-20)
 
+Polishing closes most of v2's pre-polish advantage on the 24 tutorial movies.
+With the documented default polishing parameters, v2 finishes above v1 in all
+three paired seeds, with a small residual SSNR ratio **1.020 ± 0.016**.
+
+| Contrast | ρ, mean ± SD (3 paired seeds) |
+|---|---:|
+| v2 / v1, before polishing | 1.1126 ± 0.0122 |
+| v2 / v1, after polishing | 1.0204 ± 0.0159 |
+| v1 polished / v1 before | 1.2230 ± 0.0104 |
+| v2 polished / v2 before | 1.1084 ± 0.0104 |
+
+The polish gains are **+22.3% for v1** and **+10.8% for v2** over their own
+pre-polish reconstructions. The residual v2 advantage is uncertain with three
+seeds: the seed-mean 95% t interval is **0.981–1.060**, conditional on this dataset
+and polishing reference split. These runs do not establish a robust general
+advantage after polishing. Mean masked d0.143 improves from 3.154 to 3.113 Å for
+v1 and from 3.124 to 3.064 Å for v2.
+
+![Paired-seed SSNR ratios before and after polishing](polish_20261220/summary.svg)
+
+No sign, origin, frame-0 gauge, unit or coefficient-order error was identified.
+The spline-to-polynomial export is approximate: median fit RMS is 0.0617 px,
+worst-movie RMS 0.597 px, and maximum point residual 3.16 px. These diagnostics
+are emitted in each movie's JSON. The smaller relative polish gain for v2 is
+consistent with its higher starting SSNR; both arms improve in every seed.
+
 `--write_relion_star` now works in `run_movie_batch_cuda`. It uses the same
 polynomial fitter as the per-movie path and defers fitting until the GPU batch
 and its pending MRC writes have finished. Only the basis and a copy of the fitted
@@ -136,7 +162,8 @@ relRMSE `1.94e-8`, maximum `3.03153e-5`; a repeat with the flag off has median
 Both polishing arms completed with exit code 0, all 4,452 particles and the
 intended pixel size (v1: 637.6 s; v2: 619.7 s, concurrent, 12 threads each).
 The container lacks Ghostscript, so its diagnostic PDF is empty; particle STAR
-and MRCS outputs are present. Refinement scores are pending. Evidence lives in
+and MRCS outputs are present. All 12 refinements and postprocessing steps exited
+0. Full curves, per-seed scores, command receipts and drivers are retained in
 `docs/v2/polish_20261220/`; full outputs and logs are under the allocated
 `/mnt/clathrin/alex-research-20261219/polish/` scratch tree. Completed parity-control
 MRCs are archived losslessly as `.mrc.gz`; `compressed_artifacts.json` records
@@ -191,7 +218,6 @@ Scored **twice** on TEST (`36` movies, `14` classes; 1st evaluation at `95a166c2
 
 ## Limitations & Open Risks
 
-- **`v2_candidate3` refinement score pending:** the 5 attribution arms were generated from `16ad3c97` (pre-`#320` rebase, without `zero_stripe_axes`/`radial_gate`). Score `evalRefine/arms/v2_candidate3` because it differs from `v2_candidate2` by `1–7` borderline pixels on `15/24` movies (`max_dw_relRMSE = 2.62e-3`).
 - **Single real dataset:** 24 K2 200 kV tutorial movies (`4,452` particles). LOO gain refinement (`--refine_gain`) may help on larger sessions (`M ≳ 200–500`) where broadband gain SNR rises; leave off by default until tested there.
 - **Floating-point atomic non-determinism:** float atomics in frame statistics, Stage 2 objective accumulation, and `#320`'s `k_stage3_overlap_add` make outputs differ between identical runs, so they are not bit-identical across repeats. Two identical runs of the 24 tutorial movies (`4GPUs` GPU 0) differ by median DW relRMSE `2.0e-8`, but by `2–3e-5` on 2/24 movies (`00046`, `00028`), where the noise flips a discrete decision (e.g. `stage0_fine_iters` 7↔8). Compare candidates against that floor, not against `1e-7`.
 - **Velocity-blur envelope:** `use_velocity_blur = False` by default based on 24 moderate-drift K2 movies; benchmark on high-flux/high-drift K3 or Falcon 4 datasets before changing default.

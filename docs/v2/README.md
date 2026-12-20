@@ -31,6 +31,8 @@ the first movie). Peak GPU memory is 15–23 GiB vs 3.4–6.1 GiB for v1.
 `d1297a73` reproduces those 24 micrographs within the run-to-run floor (median relRMSE 2e-8,
 up to 3e-5 on 2 movies, the same as two identical runs).
 
+**After Bayesian polishing:** v2/v1 ρ is **1.020 ± 0.016** (3 paired seeds, one polishing split); polish gains are **22.3% for v1 / 10.8% for v2**. Most of the pre-polish lead closes; [protocol, uncertainty and MPI resource caveat](engine.md#bayesian-polishing-integration-2026-12-20).
+
 ## What v2 changes
 
 - **Motion model:** a likelihood fit of a smooth field (5×5 cubic B-spline in space ×

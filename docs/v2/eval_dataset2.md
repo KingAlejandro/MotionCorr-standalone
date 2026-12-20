@@ -9,7 +9,8 @@ The failure is in Stage 0 capture: weak individual-frame correlations choose
 unrelated noise peaks, whose inconsistent graph produces thousand-pixel shifts.
 It is not a TIFF, gain, binning or broad defect-mask error.
 
-A Stage 0-only adaptive temporal-pooling fix is under validation. It activates
+A Stage 0-only adaptive temporal-pooling fix has passed capture validation;
+paired refinement scoring is running. It activates
 when a frame's median incident-edge residual exceeds two reduced-grid pixels,
 pools adjacent frames by factors 2, 4, 8, … until the graph is consistent, and
 interpolates back before the existing individual-frame fine refinement. It adds
@@ -22,8 +23,8 @@ The new independent #319 Poisson known-motion regression (76 frames,
 69/76 e⁻/Å²/frame, 0.7988 Å/pixel, 512² unit grid, real exponential drift and local
 deformation) changes Stage 0 RMS error from **74.34 px to 0.402 px**, using groups
 of four; maximum error falls from 152.98 to 0.773 px. A weak zero-motion regression
-also fails before the fix. The existing 78 px drift test passes. Local regression
-and benchmark tests: **25 PASS**; expanded native engine suite: **44 PASS, no
+also fails before the fix. The existing 78 px drift test passes. Benchmark runner tests (including real HTTP range/atomic-publication controls):
+**25 PASS**; expanded native engine suite: **44 PASS, no
 skips**. The full K3 geometry/dose synthetic probe (2046 × 2880 × 76,
 texture RMS 0.01, the same independent generator) reduces Stage 0 RMS error
 **420.87 → 0.851 px**, maximum 790.68 → 1.773 px, using groups of eight. The
@@ -35,7 +36,7 @@ remaining subpixel/early-frame error is retained, not presented as exact recover
 | DEV census | 0/24 | 0/24 | Stage 0 exactly unchanged; maximum payload relRMSE 1.9190e-8 against `final_truth/dev` |
 | TEST census | 0/36 | 0/36 | Stage 0 exactly unchanged; maximum payload relRMSE 2.1153e-8 against `final_truth/test` |
 | K3 diagnostic movies | 3/3 | 0/3 | All use groups of four; CTF fits 3.31–3.52 Å |
-| Full K3 subset | PENDING/64 | PENDING/64 | Versioned fixed arm pending |
+| Full K3 subset | 64/64 | 0/64 | All 64 Stage 2 runs converged; paired 3D scoring running |
 
 The tutorial's unfixed repeat floor is 1.9984e-8; the strict acceptance limit
 remains **3e-5**. No trigger fired on either synthetic census, so **no fourth
@@ -48,7 +49,10 @@ retained outputs; it did not score against hidden truth. Receipts:
 
 The experiment uses 64 movies and 3,365 deposited particles. Downloaded movie
 payload is 20.143 GB (plus gain, coordinates and reference). The fixed v2 arm
-will be versioned separately; unfixed outputs and failures remain retained.
+is versioned separately as `v2_capture_fix` (engine `288e6381`); unfixed outputs
+and failures remain retained. Its 64 movies use group sizes 4, 8 or 16; the
+complete per-movie receipt is
+[fixed_arm_summary.json](eval_dataset2_20261220/fixed_arm_summary.json).
 There is **no fixed-v2 refinement win/tie/loss conclusion yet**.
 
 ## Failure localisation
@@ -83,6 +87,13 @@ all v2 Stage 1/2/3 settings: the final path becomes 39.7 pixels, stops by
 reaches CC 0.1602 and 3.32 Å. These are diagnostic initialisations, not benchmark
 arms. The weak 4.32 Å reported with `skip_defect` does not establish recovery:
 its CC remains 0.0417 and its trajectory is still catastrophically wrong.
+
+![Same movie with v1, unfixed v2 diagnostic rerun, and fixed v2](eval_dataset2_20261220/capture_comparison.png)
+
+The central crop uses identical 3–50-pixel Gaussian spatial filtering and contrast
+limits set from v1. The unfixed panel is the retained causal diagnostic rerun
+(717 Å fit), not an additional movie in the 64-movie census. The specimen texture
+is retained in v1 and fixed v2 and lost in the unfixed correction.
 
 ## Unalignable movies and batch behaviour
 
@@ -253,7 +264,11 @@ ssh 4GPUs 'setsid nohup bash -c "cd /mnt/clathrin/alex-research-20261219/dataset
 ```
 
 Poll with `ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4 4GPUs ...`.
-Scripts wait before new work while `../eff2x/QUIET_REQUEST` exists. The experiment
+Scripts wait before new work while `../eff2x/QUIET_REQUEST` exists.
+`dataset2_prefetch_fixed` optionally maintains an eight-movie download lookahead
+(two connections). Transfers resume byte ranges after network read errors; every
+fixed-arm payload must match its original SHA-256. Network failures and their
+restarts are retained in the remote logs; they do not change the movie census. The experiment
 uses GPUs 1 and 3 only, and stays within the assigned CPU sets. Keep total scratch
 below 70 GB. LOMO removes temporary half-maps and fold postprocess maps after
 retaining FSC STARs; final micrographs and the URL/SHA-256 input manifest are retained. After all
@@ -264,7 +279,10 @@ the full input subset.
 ## Limitations and retained failures
 
 This evaluates one K3 acquisition at reduced sampling, not all K3/Falcon data or
-native EER/super-resolution performance. Gain multiplication precedes correction
+native EER/super-resolution performance. Graph consistency is a capture sanity
+check, not a proof of correct alignment: coherent aliases or stationary detector
+patterns can evade it, and temporal pooling can blur fast initial motion. The
+full-geometry synthetic residual error is therefore reported explicitly. Gain multiplication precedes correction
 in both arms, so engine-specific raw-gain defect handling is not compared. The
 first 64 movies in one grid square are a fixed convenience subset, not random
 sampling of the full entry. MTF and higher-order aberration refinement are omitted

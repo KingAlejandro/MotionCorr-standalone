@@ -36,7 +36,13 @@ def main():
             cached=json.loads(receipt.read_text())
             if cached['engine_fingerprint']!=fingerprint:raise RuntimeError('Refusing a mixed-revision arm')
             records.append(cached);continue
-        quiet_wait();raw=ROOT/'raw'/movie['file'];fetch(movie['url'],raw)
+        quiet_wait();raw=ROOT/'raw'/movie['file']
+        while not raw.exists():
+            try:fetch(movie['url'],raw)
+            except subprocess.CalledProcessError as error:
+                if error.returncode not in (5,6,7,18,28,35,52,55,56):raise
+                print('NETWORK_RETRY',index,error.returncode,flush=True)
+                quiet_wait();time.sleep(10)
         original=json.loads((raw.with_name(raw.name+'.json')).read_text())
         if sha256_file(raw)!=original['sha256']:raise RuntimeError('Raw input changed')
         quiet_wait();stack=prepare_movie(movie,None)

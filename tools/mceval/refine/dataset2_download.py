@@ -22,9 +22,26 @@ def fetch(url, dest):
     if dest.exists():
         return
     tmp = dest.with_suffix(dest.suffix + '.part')
-    subprocess.run(['curl', '-4', '-fSL', '--retry', '6', '--retry-all-errors',
-                    '--connect-timeout', '10', '--max-time', '900', '--max-filesize', '600000000', url, '-o', str(tmp)], check=True)
-    tmp.rename(dest)
+    # A read error can arrive after hundreds of MB. Retry from the current
+    # prefix rather than discarding it on each curl-internal retry. Publication
+    # stays atomic; raw movies are checked against their original SHA-256 by
+    # the producer/prefetcher before they can enter an arm.
+    for attempt in range(7):
+        quiet_wait()
+        command=['curl','-4','-fSL','--no-progress-meter','--connect-timeout','10',
+                 '--max-time','900','--max-filesize','600000000']
+        offset=tmp.stat().st_size if tmp.exists() else 0
+        if offset:command+=['--continue-at',str(offset)]
+        command += [url,'-o',str(tmp)]
+        code=subprocess.run(command).returncode
+        if code==0:
+            tmp.replace(dest)
+            return
+        if code in (33,36) and offset:
+            # A server that refuses ranges needs a fresh transfer.
+            tmp.unlink(missing_ok=True)
+        if code==23 or attempt==6:raise subprocess.CalledProcessError(code,command)
+        time.sleep(min(2**attempt,20))
 
 def normal(name):
     return Path(name).stem.replace('.', '_')

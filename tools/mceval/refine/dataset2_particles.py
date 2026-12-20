@@ -1,5 +1,6 @@
 """Verify the shared particle census and paired half assignments on actual STARs."""
 import hashlib
+import argparse
 import json
 from .common import read_star_loop
 from .dataset2_download import ROOT
@@ -14,7 +15,9 @@ def identities(path,include_half=False):
     return [tuple(row[i] for i in indices) for row in rows]
 
 def main():
-    extracted={arm:identities(ROOT/'proj'/arm/'Extract_arm/particles.star') for arm in ARMS}
+    parser=argparse.ArgumentParser();parser.add_argument('--v2-arm',default='v2');args=parser.parse_args()
+    arms=[args.v2_arm if arm=='v2' else arm for arm in ARMS]
+    extracted={arm:identities(ROOT/'proj'/arm/'Extract_arm/particles.star') for arm in arms}
     expected=extracted['v1']
     if len(expected)!=3365 or any(rows!=expected for rows in extracted.values()):
         raise RuntimeError('Extracted particle identity/order mismatch')
@@ -22,7 +25,7 @@ def main():
              extraction_identity_sha256=hashlib.sha256(json.dumps(expected).encode()).hexdigest(),
              all_extraction_orders_equal=True,paired_halves={})
     for seed in (101,202,303):
-        paths={arm:ROOT/'proj'/arm/f'Refine_seed{seed}/run_data.star' for arm in ARMS}
+        paths={arm:ROOT/'proj'/arm/f'Refine_seed{seed}/run_data.star' for arm in arms}
         if not all(path.exists() for path in paths.values()):
             out['paired_halves'][str(seed)]='pending'
             continue

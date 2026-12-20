@@ -1,5 +1,6 @@
 """Compact diagnostics and phase-randomisation receipts for the K3 run."""
 import json
+import argparse
 from pathlib import Path
 import re
 import numpy as np
@@ -9,10 +10,12 @@ from .metrics import parse_postprocess_star, band_mean_fsc, paired_seed_stats
 COLUMNS={
     'corrected':'_rlnFourierShellCorrelationCorrected',
     'unmasked':'_rlnFourierShellCorrelationUnmaskedMaps',
+    'masked':'_rlnFourierShellCorrelationMaskedMaps',
     'phase_randomised':'_rlnCorrectedFourierShellCorrelationPhaseRandomizedMaskedMaps',
 }
 
 def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--v2-arm',default='v2');args=parser.parse_args()
     out={'engine_diagnostics':{},'timing':{},'phase_check':{}}
     movies=json.loads((ROOT/'movies.json').read_text())
     for arm in ('v1','v1_rerun','v2'):
@@ -28,9 +31,21 @@ def main():
                 B_mot_A2=paired_seed_stats(b),tile_spread_warning_count=sum('intra-tile displacement spread' in s for s in logs))
         else:
             out['engine_diagnostics'][arm]=dict(n=len(logs),local_fit_fallback_count=sum('too few valid local trajectories' in s for s in logs))
+    if args.v2_arm!='v2':
+        arm=args.v2_arm
+        records=[json.loads((ROOT/'arms'/arm/(m['stem']+'.json')).read_text()) for m in movies]
+        walls=[r['wall_s'] for r in records]
+        out['timing'][arm]={**paired_seed_stats(walls),'total_s':sum(walls),
+            'description':'CLI wall per pre-corrected movie; excludes common conversion; shared host; UUID monitor enabled'}
+        summaries=[r['summary'] for r in records]
+        out['engine_diagnostics'][arm]=dict(n=len(records),
+            pooling_trigger_count=sum(r['stage0_temporal_group_size']>1 for r in summaries),
+            pooling_groups={str(g):sum(r['stage0_temporal_group_size']==g for r in summaries) for g in (1,2,4,8,16)},
+            iteration_limit_count=sum(r['stage2_iters']==80 for r in summaries),
+            converged_count=sum(r['stage2_converged'] for r in summaries))
     for label,band in {'8_5A':(8,5),'5_3p5A':(5,3.5),'4_2p8A':(4,2.8),'3_2p5A':(3,2.5)}.items():
         row={}
-        for arm in ('v1','v1_rerun','v2','v1_noise05','v1_noise20'):
+        for arm in ('v1','v1_rerun',args.v2_arm,'v1_noise05','v1_noise20'):
             samples={name:[] for name in COLUMNS}
             for seed in (101,202,303):
                 p=ROOT/'proj'/arm/f'PostProcess_seed{seed}'/'postprocess.star'

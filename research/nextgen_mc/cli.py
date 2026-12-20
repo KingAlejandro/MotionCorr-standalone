@@ -21,6 +21,7 @@ import numpy as np
 from .io import load_movie, parse_movies_star, read_mrc, transform_gain, unique_output_stems, write_mrc_2d
 from .pipeline import (
     MotionCorrConfig,
+    MotionCorrResult,
     run_motion_correction,
     run_motion_correction_on_session,
 )
@@ -56,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no_velocity_blur", action="store_true", help="Deprecated no-op (off by default)")
     ap.add_argument("--stage3_adaptive_tiles", action="store_true", help="Shrink Stage 3 tile cores when intra-tile displacement spread exceeds 0.55 px")
     ap.add_argument("--refine_gain", action="store_true", help="Opt-in LOO empirical-Bayes gain refinement (off by default; hurt 3D SSNR on K2)")
-    ap.add_argument("--write_relion_star", action="store_true", help="Write per-movie RELION motion STAR and corrected_micrographs.star (CPU fallback / single-movie)")
+    ap.add_argument("--write_relion_star", action="store_true", help="Write per-movie RELION motion STAR and corrected_micrographs.star")
     ap.add_argument("--ingest_threads", type=int, default=0, help="C++ native ingest worker threads (0=auto)")
     ap.add_argument("--no_prefetch", action="store_true", help="Disable 1-movie background ingest prefetch")
     return ap
@@ -75,18 +76,48 @@ def _write_movie_outputs(
     rec: Dict[str, object],
     stats: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
     backend=None,
+    write_relion_star: bool = False,
 ) -> None:
     """Write per-movie MRC outputs and JSON metadata (runs on async writer thread)."""
     writer = backend.write_mrc_2d_fast if (backend is not None and hasattr(backend, "write_mrc_2d_fast")) else write_mrc_2d
     st = stats or {}
     if micrograph_dw is not None and dose_weighting:
-        writer(outdir / f"{stem}_DW.mrc", micrograph_dw, pixel_size=pixel_size, stats=st.get("dw"))
+        writer(outdir / (f"{stem}.mrc" if write_relion_star else f"{stem}_DW.mrc"), micrograph_dw, pixel_size=pixel_size, stats=st.get("dw"))
     if micrograph_nodw is not None and (save_noDW or not dose_weighting):
-        writer(outdir / f"{stem}.mrc", micrograph_nodw, pixel_size=pixel_size, stats=st.get("nodw"))
+        writer(outdir / (f"{stem}_noDW.mrc" if write_relion_star else f"{stem}.mrc"), micrograph_nodw, pixel_size=pixel_size, stats=st.get("nodw"))
     if coverage_mask is not None:
         writer(outdir / f"{stem}_coverage.mrc", coverage_mask, pixel_size=pixel_size, stats=st.get("cov"))
     writer(outdir / f"{stem}_Bmot.mrc", b_mot_grid, pixel_size=pixel_size, stats=None)
     (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
+
+
+def _write_relion_metadata(
+    outdir: Path, stem: str, movie_path: Path, res: MotionCorrResult,
+    pixel_size: float, voltage: float, dose_per_frame: float,
+    pre_exposure: float, gain_path: Optional[Path], gauge: str,
+    save_noDW: bool, rec: Dict[str, object],
+) -> Dict[str, object]:
+    """Share motion STAR conventions between resident and per-movie paths."""
+    from .relion_io import compute_accum_motion_angstrom, write_relion_motion_star
+
+    motion_star_path = outdir / f"{stem}.star"
+    fit = write_relion_motion_star(
+        out_path=motion_star_path, movie_path=movie_path.resolve(), basis=res.basis,
+        theta=res.stage2.theta, pixel_size=pixel_size, voltage=voltage,
+        dose_per_frame=dose_per_frame, pre_exposure=pre_exposure,
+        gain_path=gain_path.resolve() if gain_path is not None else None, gauge=gauge,
+    )
+    total, early, late = compute_accum_motion_angstrom(
+        fit.global_shift_x, fit.global_shift_y, pixel_size, dose_per_frame,
+    )
+    rec.update(poly_fit_rms_px=fit.rms_residual_px, poly_fit_rms_A=fit.rms_residual_A,
+               poly_fit_max_px=fit.max_residual_px)
+    return {
+        "micrograph_nodw": str((outdir / (f"{stem}_noDW.mrc" if save_noDW else f"{stem}.mrc")).resolve()),
+        "micrograph_dw": str((outdir / f"{stem}.mrc").resolve()),
+        "metadata_star": str(motion_star_path.resolve()),
+        "accum_total_A": total, "accum_early_A": early, "accum_late_A": late,
+    }
 
 
 def _output_stems(movie_paths: List[Path]) -> List[str]:
@@ -110,6 +141,7 @@ def run_movie_batch_cuda(
     ingest_threads: int = 0,
     enable_prefetch: bool = True,
     quiet: bool = False,
+    write_relion_star: bool = False,
 ) -> List[Dict[str, object]]:
     """Overlapped multi-movie CUDA driver:
     - C++ 2-slot pinned host prefetcher (Movie n+1)
@@ -139,6 +171,7 @@ def run_movie_batch_cuda(
     writer_pool = ThreadPoolExecutor(max_workers=2)
     pending_writes: deque[Future] = deque()
     records: List[Dict[str, object]] = []
+    star_entries = []
     use_prefetch = bool(enable_prefetch and n_movies > 1)
     prefetch_in_flight = False
     async_h2d_in_flight = False
@@ -299,6 +332,12 @@ def run_movie_batch_cuda(
             records.append(rec)
 
             stem = out_stems[idx]
+            if write_relion_star:
+                star_entries.append(_write_relion_metadata(
+                    outdir, stem, mpath, res, movie_apix, voltage,
+                    dose_per_frame, pre_exposure, gain_path, cfg.output_gauge,
+                    save_noDW, rec,
+                ))
             if res.stage3 is not None:
                 stats_copy = dict(session._last_stage3_stats)
                 fut = writer_pool.submit(
@@ -315,6 +354,7 @@ def run_movie_batch_cuda(
                     rec,
                     stats_copy,
                     backend,
+                    write_relion_star,
                 )
                 pending_writes.append(fut)
             else:
@@ -333,6 +373,12 @@ def run_movie_batch_cuda(
         while pending_writes:
             pending_writes.popleft().result()
 
+        if star_entries:
+            from .relion_io import write_corrected_micrographs_star
+            write_corrected_micrographs_star(
+                outdir / "corrected_micrographs.star", star_entries,
+                pixel_size=movie_apix, voltage=voltage,
+            )
         (outdir / "run_summary.json").write_text(json.dumps(records, indent=2) + "\n")
         return records
     finally:
@@ -381,7 +427,7 @@ def main() -> None:
         device_id=args.gpu,
     )
 
-    if cfg.use_cuda and not args.write_relion_star and not args.refine_gain:
+    if cfg.use_cuda and not args.refine_gain:
         from .cuda.wrapper import get_cuda_backend
 
         if get_cuda_backend(device_id=cfg.device_id) is not None:
@@ -400,10 +446,11 @@ def main() -> None:
                 save_noDW=args.save_noDW,
                 ingest_threads=args.ingest_threads,
                 enable_prefetch=not args.no_prefetch,
+                write_relion_star=args.write_relion_star,
             )
             return
 
-    # Single-movie / RELION STAR / LOO-gain path (still uses CUDA if enabled).
+    # Per-movie CPU fallback / LOO-gain path (still uses CUDA if enabled).
     loo_gain_map: Dict[str, Path] = {}
     if args.refine_gain:
         if args.gainref is None:
@@ -455,39 +502,11 @@ def main() -> None:
         rec["movie"] = str(mpath)
         rec["gain_used"] = str(eff_gain) if eff_gain is not None else None
         if args.write_relion_star:
-            from .relion_io import (
-                compute_accum_motion_angstrom,
-                write_corrected_micrographs_star,
-                write_relion_motion_star,
-            )
-
-            motion_star_path = args.outdir / f"{stem}.star"
-            fit = write_relion_motion_star(
-                out_path=motion_star_path,
-                movie_path=mpath,
-                basis=res.basis,
-                theta=res.stage2.theta,
-                pixel_size=movie.pixel_size,
-                voltage=movie.voltage,
-                dose_per_frame=movie.dose_per_frame,
-                pre_exposure=movie.pre_exposure,
-                gain_path=eff_gain,
-                gauge=args.gauge,
-            )
-            tot_A, early_A, late_A = compute_accum_motion_angstrom(
-                fit.global_shift_x, fit.global_shift_y, movie.pixel_size, movie.dose_per_frame
-            )
-            rec["poly_fit_rms_px"] = fit.rms_residual_px
-            rec["poly_fit_rms_A"] = fit.rms_residual_A
-            rec["poly_fit_max_px"] = fit.max_residual_px
-            star_entries.append({
-                "micrograph_nodw": nodw_path.name if args.save_noDW else dw_path.name,
-                "micrograph_dw": dw_path.name,
-                "metadata_star": motion_star_path.name,
-                "accum_total_A": tot_A,
-                "accum_early_A": early_A,
-                "accum_late_A": late_A,
-            })
+            star_entries.append(_write_relion_metadata(
+                args.outdir, stem, mpath, res, movie.pixel_size, movie.voltage,
+                movie.dose_per_frame, movie.pre_exposure, eff_gain, args.gauge,
+                args.save_noDW, rec,
+            ))
 
         rec["io_sec"] = t_io
         rec["wall_sec"] = time.perf_counter() - t0

@@ -1693,10 +1693,21 @@ __global__ void k_tile_mean_2d(
     int x0 = x0s[tile_offset + b];
     const float* frame = frames + (size_t)t * H * W;
     double acc = 0.0;
-    for (int dy = threadIdx.y; dy < th; dy += blockDim.y) {
-        const float* row = frame + (size_t)(y0 + dy) * W + x0;
-        for (int dx = threadIdx.x; dx < tw; dx += blockDim.x) {
-            acc += (double)row[dx];
+    if (((tw & 3) == 0) && (((uintptr_t)(frame + (size_t)y0 * W + x0) & 15) == 0) && ((W & 3) == 0)) {
+        int tw4 = tw >> 2;
+        for (int dy = threadIdx.y; dy < th; dy += blockDim.y) {
+            const float4* row4 = reinterpret_cast<const float4*>(frame + (size_t)(y0 + dy) * W + x0);
+            for (int dx4 = threadIdx.x; dx4 < tw4; dx4 += blockDim.x) {
+                float4 v4 = row4[dx4];
+                acc += (double)v4.x + (double)v4.y + (double)v4.z + (double)v4.w;
+            }
+        }
+    } else {
+        for (int dy = threadIdx.y; dy < th; dy += blockDim.y) {
+            const float* row = frame + (size_t)(y0 + dy) * W + x0;
+            for (int dx = threadIdx.x; dx < tw; dx += blockDim.x) {
+                acc += (double)__ldg(row + dx);
+            }
         }
     }
     int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -2263,6 +2274,7 @@ struct MovieGPUSession {
     cudaStream_t h2d_stream = nullptr;
     cudaStream_t d2h_stream = nullptr;
     cudaEvent_t  s3_compute_done_ev = nullptr;
+    bool         s3_ev_recorded = false;
     ngmc_res::CufftPlanCache plans;
     ngmc_res::FastMemcpyPool memcpy_pool{4};
     ngmc_res::FastMemcpyPool d2h_memcpy_pool{4};
@@ -2438,6 +2450,7 @@ struct MovieGPUSession {
     ngmc_res::DeviceBuf<float>        d_s3_out_nodw;
     ngmc_res::DeviceBuf<float>        d_s3_out_dw;
     ngmc_res::DeviceBuf<float>        d_s3_wsum;
+    int s3_wsum_H = 0, s3_wsum_W = 0, s3_wsum_fft = 0, s3_wsum_pad = 0, s3_wsum_ntiles = 0;
     ngmc_res::DeviceBuf<float>        d_s3_stack;
     ngmc_res::DeviceBuf<cufftComplex> d_s3_F_stack;
     ngmc_res::DeviceBuf<cufftComplex> d_s3_F_nodw;

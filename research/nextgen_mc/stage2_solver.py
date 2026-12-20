@@ -442,7 +442,7 @@ def run_stage2_solver(
         R_loc_axis = None
         if nl > 0:
             try:
-                R_loc_axis = cholesky(L0_loc[:nl, :nl], lower=False)
+                R_loc_axis = np.asfortranarray(cholesky(L0_loc[:nl, :nl], lower=False))
             except np.linalg.LinAlgError:
                 R_loc_axis = None
         cached_prior = (Lambda_glob, Lambda_unit_full, glob_idx, loc_idx, L0_loc, R_loc_axis)
@@ -639,15 +639,15 @@ def run_stage2_solver(
                         r_loc = rhs_lin[loc_idx] - A_gl.T @ sol_rg
                         # Block-diagonal whitening: R_loc = block_diag(R_loc_axis, R_loc_axis)
                         W_m = np.empty_like(S_loc)
-                        W_m[:nl, :] = solve_triangular(R_loc_axis, S_loc[:nl, :], trans="T", lower=False, check_finite=False)
-                        W_m[nl:, :] = solve_triangular(R_loc_axis, S_loc[nl:, :], trans="T", lower=False, check_finite=False)
+                        W_m[:nl, :] = dtrtrs(R_loc_axis, np.asfortranarray(S_loc[:nl, :]), lower=0, trans=1, overwrite_b=1)[0]
+                        W_m[nl:, :] = dtrtrs(R_loc_axis, np.asfortranarray(S_loc[nl:, :]), lower=0, trans=1, overwrite_b=1)[0]
                         M_loc = np.empty_like(S_loc)
-                        M_loc[:nl, :] = solve_triangular(R_loc_axis, W_m[:, :nl].T, trans="T", lower=False, check_finite=False)
-                        M_loc[nl:, :] = solve_triangular(R_loc_axis, W_m[:, nl:].T, trans="T", lower=False, check_finite=False)
+                        M_loc[:nl, :] = dtrtrs(R_loc_axis, np.asfortranarray(W_m[:, :nl].T), lower=0, trans=1, overwrite_b=1)[0]
+                        M_loc[nl:, :] = dtrtrs(R_loc_axis, np.asfortranarray(W_m[:, nl:].T), lower=0, trans=1, overwrite_b=1)[0]
                         M_loc = 0.5 * (M_loc + M_loc.T)
                         r_tilde = np.empty_like(r_loc)
-                        r_tilde[:nl] = solve_triangular(R_loc_axis, r_loc[:nl], trans="T", lower=False, check_finite=False)
-                        r_tilde[nl:] = solve_triangular(R_loc_axis, r_loc[nl:], trans="T", lower=False, check_finite=False)
+                        r_tilde[:nl] = dtrtrs(R_loc_axis, r_loc[:nl], lower=0, trans=1, overwrite_b=0)[0]
+                        r_tilde[nl:] = dtrtrs(R_loc_axis, r_loc[nl:], lower=0, trans=1, overwrite_b=0)[0]
                         # Exact MacKay fixed-point via F-order dpotrf + dtrtri (zero upper tri once)
                         n_loc = len(loc_idx)
                         diag_idx = np.arange(n_loc)

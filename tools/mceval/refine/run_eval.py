@@ -57,6 +57,8 @@ from .common import (
     strip_v1_priors_and_aberrations,
     validate_arm_dir,
 )
+from .protocol import load_protocol
+
 from .metrics import (
     FSC_COL,
     RES_COL,
@@ -127,6 +129,9 @@ def _run_in_container(
     lock_file: Optional[Path] = None,
     cpu_range: Optional[str] = None,
 ) -> Tuple[int, float]:
+    quiet = os.environ.get('MCEVAL_QUIET_REQUEST')
+    while quiet and Path(quiet).exists():
+        time.sleep(10)
     cmd = _apptainer_cmd(scratch, inner_cmd, sif=sif, pwd=proj, env_extra=env_extra)
     if cpu_range:
         cmd = ["taskset", "-c", cpu_range, *cmd]
@@ -141,7 +146,42 @@ def _run_in_container(
     log_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     with open(log_path, "w") as fh:
-        proc = subprocess.run(cmd, cwd=proj, env=env, stdout=fh, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, cwd=proj, env=env, stdout=fh, stderr=subprocess.STDOUT)
+        observed = []
+        gpu = (env_extra or {}).get('CUDA_VISIBLE_DEVICES')
+        expected = None
+        if gpu is not None:
+            expected = subprocess.check_output(['nvidia-smi', '-i', gpu,
+                '--query-gpu=uuid', '--format=csv,noheader'], text=True).strip()
+        while proc.poll() is None:
+            if gpu is not None:
+                snapshot = subprocess.check_output(['nvidia-smi',
+                    '--query-compute-apps=pid,gpu_uuid,process_name', '--format=csv,noheader'], text=True)
+                for row in snapshot.splitlines():
+                    parts = row.split(',')
+                    if len(parts) < 2:
+                        continue
+                    pid = int(parts[0].strip())
+                    ancestor = pid
+                    while ancestor > 1 and ancestor != proc.pid:
+                        try:
+                            status = Path(f'/proc/{ancestor}/status').read_text()
+                            ancestor = int(re.search(r'^PPid:\s+(\d+)', status, re.M).group(1))
+                        except (OSError, AttributeError):
+                            ancestor = 0
+                    if ancestor == proc.pid:
+                        record = {'pid': pid, 'gpu_uuid': parts[1].strip()}
+                        if record not in observed:
+                            observed.append(record)
+            try:
+                proc.wait(timeout=1 if gpu is not None else 10)
+            except subprocess.TimeoutExpired:
+                pass
+        if gpu is not None:
+            log_path.with_suffix('.gpu.json').write_text(json.dumps(
+                {'expected_uuid': expected, 'compute_apps': observed}, indent=2) + '\n')
+            if proc.returncode == 0 and (not observed or any(r['gpu_uuid'] != expected for r in observed)):
+                raise RuntimeError(f'GPU execution not verified for {log_path}: {observed}')
     wall = time.monotonic() - t0
     return int(proc.returncode), wall
 
@@ -155,8 +195,23 @@ def _link(dst: Path, target: Path) -> None:
 
 def setup_project(scratch: Path, arm: str, arm_dir: Path, pre_dir: Path = DEFAULT_PRE) -> Path:
     """Create an isolated RELION project dir where only micrograph symlinks differ."""
+    protocol = load_protocol(scratch)
+
     # Hash-verify so the images refined are the ones provenance.json describes.
-    validate_arm_dir(arm_dir, verify_hashes=True)
+    validate_arm_dir(arm_dir, verify_hashes=True, movie_stems=protocol.movie_stems)
+    if (scratch / 'protocol.json').exists():
+        proj = scratch / 'proj' / arm
+        proj.mkdir(parents=True, exist_ok=True)
+        for stem in protocol.movie_stems:
+            for suffix in ('.mrc', '_noDW.mrc'):
+                _link(proj / 'MotionCorr/job002/Movies' / (stem + suffix), arm_dir / (stem + suffix))
+        assets = Path(protocol.assets)
+        for rel in (protocol.reference, protocol.mask, protocol.mtf):
+            if rel:
+                _link(proj / rel, assets / rel)
+        strip_v1_priors_and_aberrations(assets / protocol.coordinates,
+            proj / 'job029_coords_only.star', pixel_size_out=protocol.extracted_angpix)
+        return proj
     proj = scratch / "proj" / arm
     for sub in (
         "MotionCorr/job002/Movies",
@@ -167,7 +222,7 @@ def setup_project(scratch: Path, arm: str, arm_dir: Path, pre_dir: Path = DEFAUL
         "Class3D/job016",
     ):
         (proj / sub).mkdir(parents=True, exist_ok=True)
-    for stem in MOVIE_STEMS:
+    for stem in protocol.movie_stems:
         _link(proj / "MotionCorr/job002/Movies" / f"{stem}.mrc", arm_dir / f"{stem}.mrc")
         _link(proj / "MotionCorr/job002/Movies" / f"{stem}_noDW.mrc", arm_dir / f"{stem}_noDW.mrc")
     for rel in (
@@ -183,12 +238,15 @@ def setup_project(scratch: Path, arm: str, arm_dir: Path, pre_dir: Path = DEFAUL
     strip_v1_priors_and_aberrations(
         pre_dir / "Refine3D/job029/run_data.star",
         proj / "job029_coords_only.star",
-        pixel_size_out=EXTRACTED_ANGPIX,
+        pixel_size_out=protocol.extracted_angpix,
     )
     return proj
 
 
 def _write_mics_star(proj: Path, out_star: Path, suffix: str) -> None:
+    """Write dataset micrographs and optics."""
+    protocol = load_protocol(proj.parent.parent)
+
     lines = [
         "",
         "# version 30001",
@@ -204,8 +262,8 @@ def _write_mics_star(proj: Path, out_star: Path, suffix: str) -> None:
         "_rlnSphericalAberration #6",
         "_rlnAmplitudeContrast #7",
         "_rlnMicrographPixelSize #8",
-        f"opticsGroup1 1 {DEFAULT_MTF} {TUTORIAL_ANGPIX:.6f} {TUTORIAL_VOLTAGE:.6f} "
-        f"{TUTORIAL_CS:.6f} {TUTORIAL_AMP_CONTRAST:.6f} {TUTORIAL_ANGPIX:.6f}",
+        f"opticsGroup1 1 {protocol.mtf or 'None'} {protocol.angpix:.6f} {protocol.voltage:.6f} "
+        f"{protocol.cs:.6f} {protocol.amplitude_contrast:.6f} {protocol.angpix:.6f}",
         "",
         "# version 30001",
         "",
@@ -215,7 +273,7 @@ def _write_mics_star(proj: Path, out_star: Path, suffix: str) -> None:
         "_rlnMicrographName #1",
         "_rlnOpticsGroup #2",
     ]
-    for stem in MOVIE_STEMS:
+    for stem in protocol.movie_stems:
         lines.append(f"MotionCorr/job002/Movies/{stem}{suffix} 1")
     out_star.write_text("\n".join(lines) + "\n")
 
@@ -228,6 +286,8 @@ def run_ctffind(
     sif: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run CTFFIND 4.1 on each arm's 24 unweighted (_noDW.mrc) micrographs."""
+    protocol = load_protocol(scratch)
+
     proj = scratch / "proj" / arm
     logs = scratch / "logs" / arm
     _write_mics_star(proj, proj / "mics_noDW.star", suffix="_noDW.mrc")
@@ -246,8 +306,8 @@ def run_ctffind(
             "--Box", "512",
             "--ResMin", "30",
             "--ResMax", "5",
-            "--dFMin", "5000",
-            "--dFMax", "50000",
+            "--dFMin", str(protocol.defocus_min),
+            "--dFMax", str(protocol.defocus_max),
             "--FStep", "500",
             "--dAst", "100",
             "--ctffind_exe", "/usr/local/bin/ctffind",
@@ -269,8 +329,8 @@ def run_ctffind(
         old_suffix="_noDW.mrc",
         new_suffix=".mrc",
     )
-    if n_rewritten != len(MOVIE_STEMS):
-        raise RuntimeError(f"[{arm}] Expected {len(MOVIE_STEMS)} CTF rows, rewrote {n_rewritten}")
+    if n_rewritten != len(protocol.movie_stems):
+        raise RuntimeError(f"[{arm}] Expected {len(protocol.movie_stems)} CTF rows, rewrote {n_rewritten}")
 
     info = {
         "arm": arm,
@@ -289,6 +349,8 @@ def run_extract(
     sif: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Re-extract DW micrographs (.mrc) at stripped job029 coordinates."""
+    protocol = load_protocol(scratch)
+
     proj = scratch / "proj" / arm
     logs = scratch / "logs" / arm
     ext_dir = proj / "Extract_arm"
@@ -306,11 +368,11 @@ def run_extract(
             "--pick_star", "Extract_arm/extractpick.star",
             "--part_dir", "Extract_arm/",
             "--extract",
-            "--extract_size", str(EXTRACT_SIZE_PX),
+            "--extract_size", str(protocol.extract_size),
             "--minimum_pick_fom", "-3",
-            "--scale", str(SCALE_SIZE_PX),
+            "--scale", str(protocol.scale_size),
             "--norm",
-            "--bg_radius", str(BG_RADIUS_PX),
+            "--bg_radius", str(protocol.bg_radius),
             "--white_dust", "-1",
             "--black_dust", "-1",
             "--invert_contrast",
@@ -362,6 +424,8 @@ def run_refine_seed(
     sif: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run one 3D auto-refine + postprocess with explicit --random_seed."""
+    protocol = load_protocol(scratch)
+
     proj = scratch / "proj" / arm
     tag = f"seed{seed}"
     ref_dir = proj / f"Refine_{tag}"
@@ -380,7 +444,7 @@ def run_refine_seed(
         "--auto_refine",
         "--split_random_halves",
         "--i", "Extract_arm/particles.star",
-        "--ref", DEFAULT_REFERENCE,
+        "--ref", protocol.reference,
         "--firstiter_cc",
         "--ini_high", str(ini_high),
         "--dont_combine_weights_via_disc",
@@ -390,7 +454,7 @@ def run_refine_seed(
         "--auto_ignore_angles",
         "--auto_resol_angles",
         "--ctf",
-        "--particle_diameter", "200",
+        "--particle_diameter", str(protocol.diameter),
         "--flatten_solvent",
         "--zero_mask",
         "--oversampling", "1",
@@ -398,7 +462,7 @@ def run_refine_seed(
         "--auto_local_healpix_order", str(auto_local_healpix_order),
         "--offset_range", "5",
         "--offset_step", "2",
-        "--sym", "D2",
+        "--sym", protocol.symmetry,
         "--low_resol_join_halves", "40",
         "--norm",
         "--scale",
@@ -421,13 +485,16 @@ def run_refine_seed(
         "relion_postprocess",
         "--i", f"Refine_{tag}/run_half1_class001_unfil.mrc",
         "--o", f"PostProcess_{tag}/postprocess",
-        "--mask", DEFAULT_MASK,
-        "--angpix", f"{EXTRACTED_ANGPIX:.6f}",
-        "--mtf", DEFAULT_MTF,
-        "--mtf_angpix", f"{TUTORIAL_ANGPIX:.6f}",
+        "--mask", protocol.mask,
+        "--angpix", f"{protocol.extracted_angpix:.6f}",
+        "--mtf", protocol.mtf,
+        "--mtf_angpix", f"{protocol.angpix:.6f}",
         "--auto_bfac",
         "--autob_lowres", "10",
     ]
+    if not protocol.mtf:
+        i = pp_cmd.index("--mtf")
+        del pp_cmd[i:i+4]
     pp_rc, pp_s = _run_in_container(
         scratch, proj, pp_cmd, logs / f"postprocess_{tag}.log",
         sif=sif, cpu_range=cpu_range,
@@ -474,7 +541,7 @@ def run_refine_seed(
     return {**meta, "endpoints": ep}
 
 
-def _write_filtered_star(src_star: Path, dst_star: Path, exclude_mid: str) -> int:
+def _write_filtered_star(src_star: Path, dst_star: Path, exclude_mid: str, movie_id=movie_id_from_path) -> int:
     lines = src_star.read_text().splitlines()
     out: List[str] = []
     in_p = False
@@ -497,7 +564,7 @@ def _write_filtered_star(src_star: Path, dst_star: Path, exclude_mid: str) -> in
         if in_p and s and not s.startswith("#") and s != "loop_" and cols:
             vals = s.split()
             im = cols.index("_rlnMicrographName")
-            if movie_id_from_path(vals[im]) == exclude_mid:
+            if movie_id(vals[im]) == exclude_mid:
                 continue
             kept += 1
             out.append(line)
@@ -518,6 +585,8 @@ def run_lomo_for_arm(
     sif: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """24-fold leave-one-movie-out jackknife using fixed poses in data_star_rel."""
+    protocol = load_protocol(scratch)
+
     proj = scratch / "proj" / arm
     src_star = proj / data_star_rel
     work = proj / out_subdir
@@ -529,9 +598,9 @@ def run_lomo_for_arm(
 
     # Full all24 reconstruction with same relion_reconstruct path so fold deltas are exact.
     jobs: List[Tuple[str, Optional[str], Path]] = [("all24", None, src_star)]
-    for mid in MOVIE_IDS:
+    for mid in protocol.movie_ids:
         fstar = work / f"lomo_{mid}.star"
-        _write_filtered_star(src_star, fstar, mid)
+        _write_filtered_star(src_star, fstar, mid, protocol.movie_id)
         jobs.append((f"lomo_{mid}", mid, fstar))
 
     def _run_rec_task(item: Tuple[str, int, Path]) -> Tuple[str, int, int, float]:
@@ -544,7 +613,7 @@ def run_lomo_for_arm(
                 "--i", str(star_p.relative_to(proj)),
                 "--o", str(out_mrc.relative_to(proj)),
                 "--ctf",
-                "--sym", "D2",
+                "--sym", protocol.symmetry,
                 "--subset", str(half),
                 "--pad", "2",
             ],
@@ -572,10 +641,9 @@ def run_lomo_for_arm(
                 "relion_postprocess",
                 "--i", str(h1.relative_to(proj)),
                 "--o", str((pp_d / "postprocess").relative_to(proj)),
-                "--mask", DEFAULT_MASK,
-                "--angpix", f"{EXTRACTED_ANGPIX:.6f}",
-                "--mtf", DEFAULT_MTF,
-                "--mtf_angpix", f"{TUTORIAL_ANGPIX:.6f}",
+                "--mask", protocol.mask,
+                "--angpix", f"{protocol.extracted_angpix:.6f}",
+                *(["--mtf", protocol.mtf, "--mtf_angpix", f"{protocol.angpix:.6f}"] if protocol.mtf else []),
                 "--auto_bfac",
                 "--autob_lowres", "10",
             ],
@@ -777,7 +845,7 @@ def _load_fsc_curve(pp: Dict[str, Any]) -> Dict[str, List[float]]:
     }
 
 
-def _summarize_ctffind(proj: Path) -> Optional[Dict[str, Any]]:
+def _summarize_ctffind(proj: Path, movie_id=movie_id_from_path) -> Optional[Dict[str, Any]]:
     p = proj / "CtfFind_arm" / "micrographs_ctf.star"
     if not p.is_file():
         return None
@@ -787,7 +855,7 @@ def _summarize_ctffind(proj: Path) -> Optional[Dict[str, Any]]:
     ifom = cols.index("_rlnCtfFigureOfMerit")
     per_movie = {}
     for r in rows:
-        mid = movie_id_from_path(r[im])
+        mid = movie_id(r[im])
         per_movie[mid] = {"maxres_A": float(r[ir]), "fom": float(r[ifom])}
     mrs = np.array([v["maxres_A"] for v in per_movie.values()])
     foms = np.array([v["fom"] for v in per_movie.values()])
@@ -814,6 +882,10 @@ def analyze_results(
     relion_sif_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Aggregate primary multi-seed refinement, LOMO jackknife, secondary tier, and controls."""
+    protocol = load_protocol(scratch)
+
+    def _rho(a, b):
+        return compute_rho(a, b, band_A=protocol.band_A)
     results: Dict[str, Any] = {
         "schema_version": 1,
         "reference_arm": ref_arm,
@@ -825,7 +897,7 @@ def analyze_results(
         "arms": arms,
         "arm_seeds": arm_seeds,
         "lomo_seed": lomo_seed,
-        "band_rho_A": list(DEFAULT_BAND_A),
+        "band_rho_A": list(protocol.band_A),
         "fsc_floor": DEFAULT_FSC_FLOOR,
         "fsc_bands_A": {k: list(v) for k, v in FSC_BANDS_A.items()},
         "probes_A": list(PROBE_RES_A),
@@ -846,7 +918,7 @@ def analyze_results(
             p = json.loads(prov_p.read_text())
             # Keep compact provenance (summary hashes instead of bloating JSON? Keep full per-movie hashes).
             results["provenance"][arm] = p
-        ctf = _summarize_ctffind(scratch / "proj" / arm)
+        ctf = _summarize_ctffind(scratch / "proj" / arm, protocol.movie_id)
         if ctf is not None:
             results["ctffind"][arm] = ctf
 
@@ -892,7 +964,7 @@ def analyze_results(
     ref_lomo_dir = scratch / "proj" / ref_arm / f"LOMO_seed{lomo_seed}"
     ref_lomo_all = parse_postprocess_star(ref_lomo_dir / "pp_all24" / "postprocess.star") if (ref_lomo_dir / "pp_all24" / "postprocess.star").is_file() else None
     ref_lomo_folds = (
-        {mid: parse_postprocess_star(ref_lomo_dir / f"pp_lomo_{mid}" / "postprocess.star") for mid in MOVIE_IDS}
+        {mid: parse_postprocess_star(ref_lomo_dir / f"pp_lomo_{mid}" / "postprocess.star") for mid in protocol.movie_ids}
         if ref_lomo_all is not None
         else {}
     )
@@ -903,7 +975,7 @@ def analyze_results(
         shared_seeds = sorted(set(pp_seed[arm].keys()) & set(pp_seed[ref_arm].keys()))
         comp: Dict[str, Any] = {"shared_seeds": shared_seeds}
         if shared_seeds:
-            rhos = [compute_rho(pp_seed[arm][s], pp_seed[ref_arm][s]) for s in shared_seeds]
+            rhos = [_rho(pp_seed[arm][s], pp_seed[ref_arm][s]) for s in shared_seeds]
             if all(r is not None for r in rhos):
                 comp["rho_by_seed"] = paired_seed_stats([float(r) for r in rhos if r is not None])
             ep_keys = list(extract_endpoints(pp_seed[arm][shared_seeds[0]]).keys())
@@ -922,10 +994,10 @@ def analyze_results(
             arm_all = parse_postprocess_star(arm_lomo_dir / "pp_all24" / "postprocess.star")
             arm_folds = {
                 mid: parse_postprocess_star(arm_lomo_dir / f"pp_lomo_{mid}" / "postprocess.star")
-                for mid in MOVIE_IDS
+                for mid in protocol.movie_ids
             }
-            full_rho = compute_rho(arm_all, ref_lomo_all)
-            fold_rhos = [compute_rho(arm_folds[mid], ref_lomo_folds[mid]) for mid in MOVIE_IDS]
+            full_rho = _rho(arm_all, ref_lomo_all)
+            fold_rhos = [_rho(arm_folds[mid], ref_lomo_folds[mid]) for mid in protocol.movie_ids]
             if full_rho is not None and all(r is not None for r in fold_rhos):
                 comp["rho_lomo"] = jackknife_stats(
                     full_rho, [float(r) for r in fold_rhos if r is not None], null_value=1.0
@@ -936,7 +1008,7 @@ def analyze_results(
             for k in full_arm_ep:
                 fvals = [
                     extract_endpoints(arm_folds[mid])[k] - extract_endpoints(ref_lomo_folds[mid])[k]
-                    for mid in MOVIE_IDS
+                    for mid in protocol.movie_ids
                 ]
                 delta_lomo[k] = jackknife_stats(full_arm_ep[k] - full_ref_ep[k], fvals, null_value=0.0)
             comp["delta_lomo"] = delta_lomo
@@ -952,7 +1024,7 @@ def analyze_results(
         r_all = parse_postprocess_star(r_dir / "pp_all24" / "postprocess.star")
         r_folds = {
             mid: parse_postprocess_star(r_dir / f"pp_lomo_{mid}" / "postprocess.star")
-            for mid in MOVIE_IDS
+            for mid in protocol.movie_ids
         }
         r_ep = extract_endpoints(r_all)
         results["secondary"][key][ref_arm] = {"endpoints": r_ep}
@@ -965,12 +1037,12 @@ def analyze_results(
             a_all = parse_postprocess_star(a_dir / "pp_all24" / "postprocess.star")
             a_folds = {
                 mid: parse_postprocess_star(a_dir / f"pp_lomo_{mid}" / "postprocess.star")
-                for mid in MOVIE_IDS
+                for mid in protocol.movie_ids
             }
             a_ep = extract_endpoints(a_all)
             entry: Dict[str, Any] = {"endpoints": a_ep}
-            full_rho = compute_rho(a_all, r_all)
-            fold_rhos = [compute_rho(a_folds[mid], r_folds[mid]) for mid in MOVIE_IDS]
+            full_rho = _rho(a_all, r_all)
+            fold_rhos = [_rho(a_folds[mid], r_folds[mid]) for mid in protocol.movie_ids]
             if full_rho is not None and all(r is not None for r in fold_rhos):
                 entry["rho_lomo"] = jackknife_stats(
                     full_rho, [float(r) for r in fold_rhos if r is not None], null_value=1.0
@@ -980,7 +1052,7 @@ def analyze_results(
                     a_ep[k] - r_ep[k],
                     [
                         extract_endpoints(a_folds[mid])[k] - extract_endpoints(r_folds[mid])[k]
-                        for mid in MOVIE_IDS
+                        for mid in protocol.movie_ids
                     ],
                     null_value=0.0,
                 )

@@ -56,6 +56,7 @@ from .common import (
     sha256_file,
     strip_v1_priors_and_aberrations,
     validate_arm_dir,
+    write_star_table,
 )
 from .protocol import load_protocol
 
@@ -211,6 +212,26 @@ def setup_project(scratch: Path, arm: str, arm_dir: Path, pre_dir: Path = DEFAUL
                 _link(proj / rel, assets / rel)
         strip_v1_priors_and_aberrations(assets / protocol.coordinates,
             proj / 'job029_coords_only.star', pixel_size_out=protocol.extracted_angpix)
+        # Custom protocols describe one common microscope/optics group. Rebuild
+        # its optics instead of retaining deposited group names or calibration.
+        coords_path = proj / 'job029_coords_only.star'
+        cols, rows = read_star_loop(coords_path, 'particles')
+        if '_rlnOpticsGroup' not in cols:
+            cols.append('_rlnOpticsGroup')
+            rows = [row + ['1'] for row in rows]
+        else:
+            gi = cols.index('_rlnOpticsGroup')
+            for row in rows:
+                row[gi] = '1'
+        opt_cols = ['_rlnOpticsGroupName', '_rlnOpticsGroup',
+            '_rlnMicrographOriginalPixelSize', '_rlnVoltage',
+            '_rlnSphericalAberration', '_rlnAmplitudeContrast',
+            '_rlnImagePixelSize', '_rlnImageSize', '_rlnImageDimensionality']
+        opt_row = ['opticsGroup1', '1', str(protocol.angpix), str(protocol.voltage),
+            str(protocol.cs), str(protocol.amplitude_contrast),
+            str(protocol.extracted_angpix), str(protocol.scale_size), '2']
+        coords_path.write_text(write_star_table('optics', opt_cols, [opt_row]) +
+            '\n' + write_star_table('particles', cols, rows))
         return proj
     proj = scratch / "proj" / arm
     for sub in (
@@ -358,6 +379,7 @@ def run_extract(
         shutil.rmtree(ext_dir)
     ext_dir.mkdir(parents=True)
 
+    coordinate_columns, _ = read_star_loop(proj / 'job029_coords_only.star', 'particles')
     ext_rc, ext_s = _run_in_container(
         scratch, proj,
         [
@@ -369,7 +391,7 @@ def run_extract(
             "--part_dir", "Extract_arm/",
             "--extract",
             "--extract_size", str(protocol.extract_size),
-            "--minimum_pick_fom", "-3",
+            *(["--minimum_pick_fom", "-3"] if "_rlnAutopickFigureOfMerit" in coordinate_columns else []),
             "--scale", str(protocol.scale_size),
             "--norm",
             "--bg_radius", str(protocol.bg_radius),
@@ -503,6 +525,11 @@ def run_refine_seed(
         raise RuntimeError(f"[{arm}/{tag}] postprocess failed rc={pp_rc}; see {logs / f'postprocess_{tag}.log'}")
 
     if cleanup_iter_maps:
+        # RELION's final backprojection buffers are unnecessary once the final
+        # half-maps exist; retaining them costs ~1.5 GB per seed at this box size.
+        for pattern in ('run_half*_class001_data_*.mrc', 'run_half*_class001_weight.mrc'):
+            for p in ref_dir.glob(pattern):
+                p.unlink(missing_ok=True)
         for p in ref_dir.glob("run_it*.mrc"):
             p.unlink(missing_ok=True)
         for p in ref_dir.glob("run_it*_data.star"):

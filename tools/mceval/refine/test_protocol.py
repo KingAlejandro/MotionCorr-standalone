@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from .common import MOVIE_STEMS, write_mrc_2d, write_provenance, validate_arm_dir
+from .common import MOVIE_STEMS, write_mrc_2d, write_provenance, validate_arm_dir, write_star_table, read_star_loop
 from .protocol import load_protocol
 from . import run_eval
 import numpy as np
@@ -49,6 +49,41 @@ class ProtocolTests(unittest.TestCase):
         validate_arm_dir(arm,True,movie_stems=self.config['movie_stems'])
         (arm/'detector_B.mrc').unlink()
         with self.assertRaises(FileNotFoundError):validate_arm_dir(arm,True,movie_stems=self.config['movie_stems'])
+    def test_setup_normalises_coordinate_optics_and_strips_poses(self):
+        assets=self.root/'assets';assets.mkdir()
+        optics=write_star_table('optics',['_rlnOpticsGroupName','_rlnOpticsGroup',
+            '_rlnImagePixelSize','_rlnBeamTiltX'],[['deposited_name','7','.8','1.2']])
+        coords=write_star_table('particles',['_rlnCoordinateX','_rlnCoordinateY',
+            '_rlnMicrographName','_rlnOpticsGroup','_rlnAngleRot'],
+            [['12','34','MotionCorr/job002/Movies/detector_A.mrc','7','90']])
+        (assets/'coords.star').write_text(optics+'\n'+coords)
+        self.write(assets=str(assets),coordinates='coords.star')
+        with patch.object(run_eval,'validate_arm_dir'):
+            proj=run_eval.setup_project(self.root,'v2',self.root/'arm')
+        c,r=read_star_loop(proj/'job029_coords_only.star','optics')
+        self.assertEqual(r[0][c.index('_rlnOpticsGroupName')],'opticsGroup1')
+        self.assertEqual(r[0][c.index('_rlnOpticsGroup')],'1')
+        self.assertNotIn('_rlnBeamTiltX',c)
+        c,r=read_star_loop(proj/'job029_coords_only.star','particles')
+        self.assertNotIn('_rlnAngleRot',c)
+        self.assertEqual(r[0][c.index('_rlnOpticsGroup')],'1')
+        self.assertEqual(r[0][:2],['12','34'])
+
+    def test_extract_accepts_coordinates_without_pick_fom(self):
+        self.write();proj=self.root/'proj/v2';proj.mkdir(parents=True)
+        minimal='data_particles\n\nloop_\n_rlnCoordinateX #1\n_rlnCoordinateY #2\n1 2\n'
+        (proj/'job029_coords_only.star').write_text(minimal)
+        commands=[]
+        def run(*args,**kwargs):
+            commands.append(args[2])
+            (proj/'Extract_arm/particles.star').write_text(minimal)
+            return 0,1
+        with patch.object(run_eval,'_run_in_container',side_effect=run):
+            result=run_eval.run_extract(self.root,'v2')
+        self.assertEqual(result['n_particles'],1)
+        self.assertNotIn('--minimum_pick_fom',commands[0])
+        self.assertEqual(commands[0][commands[0].index('--extract_size')+1],'320')
+
     def test_refine_uses_dataset_and_explicit_gpu(self):
         self.write();(self.root/'proj/v2').mkdir(parents=True)
         commands=[]

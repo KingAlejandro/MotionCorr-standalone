@@ -1,0 +1,162 @@
+# Second-detector evaluation: K3 apoferritin (EMPIAR-10579)
+
+## Current result
+
+**RUNNING — no refinement win/tie/loss conclusion yet.** The pinned v2 defaults
+reach the 80-iteration limit and report very large motion-uncertainty B factors on the K3
+movies processed so far. Those outputs are retained; this evaluation does not tune
+the engine or discard difficult movies.
+
+The experiment uses 64 movies and 3,365 deposited particles. Preprocessing and
+TIFF/MRC row-order nulls pass. The generalised benchmark tests pass (22 tests,
+both local and on 4GPUs). Full three-seed refinement and controls are pending.
+
+## Dataset and design
+
+[EMPIAR-10579](https://www.ebi.ac.uk/empiar/EMPIAR-10579/) is mouse heavy-chain
+apoferritin recorded on a **Gatan K3**, 300 kV, without the energy-filter slit.
+It supplies raw TIFFs, a gain reference, dose metadata and final particle
+coordinates. Octahedral symmetry makes a few thousand particles useful for an
+independent refinement. This is a different detector and voltage from the earlier
+K2, 200 kV tutorial result.
+
+Selection is the first 64 coordinate-bearing TIFF names in normalised basename
+order from grid square 314. It precedes engine comparison and uses no image or
+refinement quality filtering. The selected grid square avoids the documented
+later acquisition affected by room-temperature-related coma. Input URLs and
+particle counts are in [movies.json](eval_dataset2_20261220/movies.json).
+The deposited TIFF dimensions are 11,520 × 8,184 × 76, at 0.1997 Å/super-resolution
+pixel; total exposure is 69 e⁻/Å², hence 69/76 e⁻/Å²/frame. Cs is 2.7 mm and amplitude
+contrast 0.1. Source: the entry's
+[acquisition notes](https://ftp.ebi.ac.uk/empiar/world_availability/10579/data/dataset_details_apoF_set3_noEF.txt).
+
+The raw stack is too large for a comfortable full-resolution v2 run on an 80 GB
+GPU. Both engines therefore receive the **same** float32 MRC movie after common
+gain multiplication and 4 × 4 pixel summation, at **0.7988 Å/pixel**. This changes
+the sampling and does not test native super-resolution correction. TIFF top-down
+rows are reversed once into MRC order. The deposited coordinates already fit the
+2880 × 2046 binned micrographs; dividing them again would be incorrect.
+
+The interface change is one optional `protocol.json` per scratch directory.
+Without it, tutorial settings and paths remain the default. Custom protocols
+supply the movie census, physical metadata, extraction geometry, reference, mask,
+symmetry and SSNR band. Coordinate-only import removes deposited poses, CTFs and
+higher-order aberrations and builds one common optics group from the protocol.
+The separate native TIFF converter exists to avoid Python overhead on thousands
+of two-row TIFF strips; it changes no engine code. On real input its first,
+middle and final frames match the NumPy conversion **exactly**.
+
+## Engine arms and orientation controls
+
+- v1: `031ccc93cc26c00cbb01c69e751c9f618b533774`, CUDA Release, SM80. All 270 source
+  files match the supplied binary's source tree. Binary SHA-256:
+  `71090596112cbcc7730d0d633b0dc1d09f5c26facdc63d4fcde7c3e265a97cf7`.
+- v2: `79e233a6ff2f7de91f19dfb49eaca97fd066b348`, rebuilt from an isolated source
+  export. CUDA library SHA-256:
+  `df03ba17199bc514079e04bacd37fb727ee0f3c9bdf0733c65992a9f9db4c4db`.
+- v1 uses 5 × 5 patches, B-factor 150, CUDA, eight CPU threads; v2 uses its CLI
+  defaults. Both receive the same pixel size, voltage, dose and pre-corrected
+  movie, and write DW and unweighted sums. Default algorithm differences remain.
+- `v1_rerun` repeats correction. `v1_noise05` and `v1_noise20` add independent,
+  deterministic Gaussian noise to DW and noDW micrographs, with variance 5% and
+  20% of the respective image variance, matching the existing benchmark controls.
+- The gain-orientation probe selects identity after the TIFF row conversion.
+  High-pass residual SD is 0.71986 for identity versus 0.72147–0.72204 for the
+  other shape-compatible reflections. See [orientation.json](eval_dataset2_20261220/orientation.json).
+- A five-frame real-input TIFF/MRC null gives relative RMSE 0 for v1 and
+  3.06 × 10⁻⁸ for v2, below the existing 10⁻⁴ image gate. The deposited-coordinate
+  ring contrast is −0.04073 versus −0.00085 after reflecting Y, independently
+  supporting the selected row order. Receipts: [ingest_null.json](eval_dataset2_20261220/ingest_null.json),
+  [coordinate_orientation.json](eval_dataset2_20261220/coordinate_orientation.json).
+
+## Refinement protocol
+
+CTFFIND 4.1.14 runs per arm on unweighted micrographs using the stock container;
+the RELION 5.x accelerated build does not contain CTFFIND. All extraction,
+refinement, reconstruction and postprocessing use **RELION 5.x accelerated build**,
+SIF SHA-256 `96753831916890d2ab689390d12b0ae17341585af3b1cf58e8e09ea70b4117f7`.
+
+Extraction uses the identical deposited coordinate set, 320-pixel boxes scaled
+to 256 pixels (0.9985 Å/pixel), background radius 90, normalisation and inverted
+contrast. The shared reference is EMD-30686 resampled to this grid and filtered with a cosine Fourier low-pass that is zero
+above 1/50 Å⁻¹ before refinement. No deposited particle poses or aberration corrections
+are used. A shared analytic spherical mask is 1 within 70 pixels, with an 8-pixel
+cosine edge. No K2 detector MTF is applied to K3 data; no detector MTF correction
+is supplied for this comparison.
+
+Independent gold-standard `relion_refine_mpi` runs use O symmetry, diameter 140 Å,
+three MPI ranks, six threads, initial resolution 50 Å and seeds 101, 202, 303.
+Seeds 101 and 303 use GPU 3 (`GPU-b2cb2c39-8524-17fb-73a8-80cd61dbf83d`), CPUs 72–119;
+seed 202 uses GPU 1 (`GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d`), CPUs 24–47.
+Each seed has the same GPU across all arms. The runner passes explicit
+`apptainer --env CUDA_VISIBLE_DEVICES=<n>` through `--cleanenv` and checks actual
+`nvidia-smi --query-compute-apps` PIDs and UUIDs against its child processes.
+GPU receipts accompany each refinement log. This uses direct Apptainer commands;
+when using the host wrappers instead, append the same `--env` override to
+`RELION_CONTAINER_RUN_ARGS`.
+
+The predeclared SSNR band is **8–2.5 Å**, with reference corrected FSC ≥ 0.143 and
+at least ten shells. This stays below the 1.997 Å Nyquist limit after extraction.
+Report ρ = median[SSNR(arm)/SSNR(v1)], SSNR = 2·FSC/(1−FSC), paired seed spread,
+d0.143, B-factor, corrected/unmasked/phase-randomised masked FSC, and 64-fold LOMO
+on seed 101. LOMO uncertainty is conditional on the full-data refined poses.
+The historical `pp_all24` directory name denotes the full reconstruction even
+when the protocol contains 64 movies.
+
+## Reproduction
+
+Work on branch `eval/dataset2-20261220`, based on `v2`; the PR target is `v2`.
+The remote workspace is `/mnt/clathrin/alex-research-20261219/dataset2/` on `4GPUs`.
+Scripts live under `tools/mceval/refine/`. Keep the Python checkout in `repo/`, the
+pinned engine export in `v2/`, and run with
+`/home/alex/miniforge3/envs/cil/bin/python3`. Set `RELION_CONTAINER_IMAGE` to the
+SIF whose hash is given above. The supplied v1 executable path is recorded in
+`dataset2_produce.py`; source verification is recorded alongside the results.
+
+1. Export `research/nextgen_mc` **and `src`** from `79e233a6` into the remote `v2/`
+   directory, then run `bash research/nextgen_mc/cuda/build.sh` there.
+2. Compile `bin_k3.cpp`: `g++ -O3 -std=c++17 -fopenmp tools/mceval/refine/bin_k3.cpp -ltiff -o ../bin_k3`
+   from `repo/`.
+3. Run `python -m tools.mceval.refine.dataset2_download` to fetch the fixed subset,
+   gain, coordinates, acquisition notes and EMD-30686 reference.
+4. Run `python -m tools.mceval.refine.dataset2_prepare` to build the shared
+   coordinates, low-resolution reference, mask and `protocol.json`.
+5. Run `python -m tools.mceval.refine.dataset2_produce` for all five arms.
+   It keeps one expanded movie at a time and alternates correction arm order.
+6. Run `python -m tools.mceval.refine.dataset2_evaluate` for per-arm CTF/extraction,
+   paired seeds, LOMO and analysis. It may be started earlier and waits for all
+   five provenance files. `dataset2_ingest_null` and `dataset2_checks` reproduce
+   the supplementary orientation/preprocessing checks.
+7. Tests: `python -m unittest tools.mceval.refine.test_refine_metrics tools.mceval.refine.test_protocol tools.mceval.refine.test_dataset2_prepare -v`.
+
+Launch each long remote job detached, for example:
+
+```sh
+ssh 4GPUs 'setsid nohup bash -c "cd /mnt/clathrin/alex-research-20261219/dataset2/repo && /home/alex/miniforge3/envs/cil/bin/python3 -m tools.mceval.refine.dataset2_produce" > /mnt/clathrin/alex-research-20261219/dataset2/produce.log 2>&1 < /dev/null & echo $!'
+```
+
+Poll with `ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4 4GPUs ...`.
+Scripts wait before new work while `../eff2x/QUIET_REQUEST` exists. The experiment
+uses GPUs 1 and 3 only, and stays within the assigned CPU sets. Keep total scratch
+below 70 GB. LOMO removes temporary half-maps and fold postprocess maps after
+retaining FSC STARs; raw compressed movies and final micrographs are retained.
+
+## Limitations and retained failures
+
+This evaluates one K3 acquisition at reduced sampling, not all K3/Falcon data or
+native EER/super-resolution performance. Gain multiplication precedes correction
+in both arms, so engine-specific raw-gain defect handling is not compared. The
+first 64 movies in one grid square are a fixed convenience subset, not random
+sampling of the full entry. MTF and higher-order aberration refinement are omitted
+in both arms. Per-movie engine wall times exclude common conversion and include
+CLI start-up; the shared host may be active elsewhere, so these are descriptive
+times rather than quiet-host throughput claims.
+
+The workflow pilot retained failed attempts caused by missing CTFFIND in the
+accelerated image, links outside the pilot bind, an optional pick-score column,
+an optics-group naming mismatch,
+and an over-blurred starting reference. The Gaussian-reference pilot reached
+10.22 Å on 348 particles; it is superseded by the declared 50 Å Fourier cutoff
+and is excluded from the full comparison. These are benchmark setup failures, not
+engine results. Failed launcher/preprocessing attempts remain in remote logs.
+No failed attempt is counted as a pass or included in the final census.

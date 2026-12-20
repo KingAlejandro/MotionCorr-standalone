@@ -20,17 +20,26 @@ def main():
     for arm in ARMS:
         quiet_wait()
         run_eval.setup_project(ROOT,arm,ROOT/'arms'/arm)
-        run_eval.run_ctffind_and_extract(ROOT,arm,cpu_range='72-119',ctf_threads=12,sif=image)
+        run_eval.run_ctffind(ROOT,arm,cpu_range='72-119',ctf_threads=12,sif=run_eval.DEFAULT_STOCK_SIF)
+        run_eval.run_extract(ROOT,arm,cpu_range='72-119',sif=image)
+    failures=[]
     def lane(gpu,seeds,cpus):
         for seed in seeds:
             for arm in ARMS:
                 quiet_wait()
-                run_eval.run_refine_seed(ROOT,arm,seed,gpu_index=gpu,
-                    lock_file=Path(f'/tmp/motioncorr-gpu{gpu}-correctness.lock'),cpu_range=cpus,threads=6,sif=image)
+                try:
+                    run_eval.run_refine_seed(ROOT,arm,seed,gpu_index=gpu,
+                        lock_file=Path(f'/tmp/motioncorr-gpu{gpu}-correctness.lock'),cpu_range=cpus,threads=6,sif=image)
+                except Exception as error:
+                    failures.append(dict(arm=arm,seed=seed,error=str(error)))
+                    print('REFINEMENT FAILED',arm,seed,str(error),flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         jobs=[pool.submit(lane,3,[101,303],'72-119'),pool.submit(lane,1,[202],'24-47')]
         for job in jobs:job.result()
+    (ROOT/'refinement_failures.json').write_text(json.dumps(failures,indent=2)+'\n')
     for arm in ARMS:
+        if not (ROOT/'proj'/arm/'PostProcess_seed101/postprocess.star').exists():
+            continue
         quiet_wait()
         run_eval.run_lomo_for_arm(ROOT,arm,'Refine_seed101/run_data.star','LOMO_seed101',
             cpu_range='72-119',workers=12,sif=image)

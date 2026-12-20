@@ -31,6 +31,7 @@ def normal(name):
 
 def main():
     assets = ROOT / 'assets'
+    fetch('https://ftp.ebi.ac.uk/pub/databases/emdb/structures/EMD-30686/map/emd_30686.map.gz', assets/'reference.map.gz')
     fetch(BASE+'run_data.star', assets/'particles.star')
     fetch(BASE+'apoF_set3_noEF_gain.mrc', assets/'gain.mrc')
     fetch(BASE+'dataset_details_apoF_set3_noEF.txt', assets/'dataset10579.txt')

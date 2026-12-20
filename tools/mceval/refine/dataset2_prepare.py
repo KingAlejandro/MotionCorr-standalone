@@ -1,12 +1,9 @@
 """Streaming, common gain correction/binning for the K3 comparison."""
-import concurrent.futures
-import argparse
 import gzip
 import json
 from pathlib import Path
 import struct
 import subprocess
-import time
 import numpy as np
 from scipy.ndimage import gaussian_filter, map_coordinates
 import tifffile
@@ -43,7 +40,7 @@ def orientation():
         for page in list(tif.pages)[:16]:
             summed += page.asarray(maxworkers=1)[::-1]
     # Score fixed-pattern residual at detector pixel scale. All candidates use
-    # identical data; the strong expected anti-correlation checks multiplication.
+    # identical data; lower residual power favours the correct orientation.
     scores={}
     choices={'identity':gain,'flip_y':gain[::-1], 'flip_x':gain[:,::-1], 'rotate180':gain[::-1,::-1]}
     for name,g in choices.items():
@@ -60,6 +57,12 @@ def orientation():
     write_mrc_2d(ROOT/'assets/oriented_gain.mrc',chosen,.1997)
     return chosen
 
+def reference_lowpass_filter(r2, resolution=50.0):
+    """Cosine transition from 0.9/d to 1/d; no reference signal above 1/d."""
+    frequency = np.sqrt(r2)
+    transition = np.clip((frequency - 0.9/resolution)/(0.1/resolution), 0, 1)
+    return 0.5*(1+np.cos(np.pi*transition))
+
 def assets():
     manifest=json.loads((ROOT/'movies.json').read_text())
     cols,rows=read_star_loop(ROOT/'assets/particles.star','particles')
@@ -74,7 +77,7 @@ def assets():
             x,y=float(r[xi]),float(r[yi])
             if not 0<x<2880 or not 0<y<2046:raise ValueError('Coordinates out of bounds')
             out.append([str(x),str(y),'MotionCorr/job002/Movies/'+stem+'.mrc','1'])
-    optics=write_star_table('optics',['_rlnOpticsGroupName','_rlnOpticsGroup','_rlnMicrographOriginalPixelSize','_rlnVoltage','_rlnSphericalAberration','_rlnAmplitudeContrast','_rlnImagePixelSize','_rlnImageSize','_rlnImageDimensionality'],[['group1','1',str(ANGPIX),'300','2.7','0.1','0.9985','256','2']])
+    optics=write_star_table('optics',['_rlnOpticsGroupName','_rlnOpticsGroup','_rlnMicrographOriginalPixelSize','_rlnVoltage','_rlnSphericalAberration','_rlnAmplitudeContrast','_rlnImagePixelSize','_rlnImageSize','_rlnImageDimensionality'],[['opticsGroup1','1',str(ANGPIX),'300','2.7','0.1','0.9985','256','2']])
     coords=write_star_table('particles',['_rlnCoordinateX','_rlnCoordinateY','_rlnMicrographName','_rlnOpticsGroup'],out)
     (ROOT/'assets/coords.star').write_text(optics+'\n'+coords)
     with gzip.open(ROOT/'assets/reference.map.gz','rb') as f:
@@ -84,7 +87,7 @@ def assets():
     mx=struct.unpack_from('<i',hdr,28)[0];px=struct.unpack_from('<f',hdr,40)[0]/mx
     # Resample about the map centre, then low-pass to 50 A before any refinement.
     k=np.fft.fftfreq(nx,d=px);r2=k[:,None,None]**2+k[None,:,None]**2+k[None,None,:]**2
-    filt=np.exp(-0.5*r2*(50/2.355)**2*(2*np.pi)**2)
+    filt=reference_lowpass_filter(r2,50)
     sm=np.fft.ifftn(np.fft.fftn(a)*filt).real.astype(np.float32)
     del a,r2,filt
     q=(np.arange(256)-128)*0.9985/px+nx/2

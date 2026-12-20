@@ -2,19 +2,20 @@
 
 ## Current result
 
-**Primary comparison PENDING: fixed v2 versus diagnostic-selected grouped v1.**
-The fair baseline uses `--group_frames 4`, selected only from v1 local-trajectory
-diagnostics: valid fits on 5/5 probes versus 3/5 with grouping 3. The probes are
-indices 0, 1, 3, 5 and 63. The grouped correction arm is complete, with **1/64
-local-fit fallbacks versus 42/64** for ungrouped v1. Its three paired refinements
-are running. The ungrouped-v1 comparison is secondary.
+**Fixed v2 wins against diagnostic-selected grouped v1 on this K3 set:**
+**ρ = 1.6654 ± 0.0271 SD** over three paired seeds, with a two-sided 95%
+Student-t interval **[1.5980, 1.7328]** and gains in **3/3 seeds**. Mean gold-standard
+d₀.₁₄₃ is **2.185 Å versus 2.443 Å**. The required null and 20%-noise controls pass
+unchanged. The 64-fold LOMO ratio is **1.7087 ± 0.1643 SE** (z = +4.31); its 95% interval is **[1.3803, 2.0370]**.
 
-The completed secondary comparison gives fixed-v2/default-v1 **ρ = 1.7193 ±
-0.0254 SD** over three paired seeds; 64-fold LOMO gives **1.8158 ± 0.1646 SE**.
-All required controls pass their unchanged gates: null LOMO 0.9991 ± 0.0025
-(z = −0.36), 20% noise 0.8200 ± 0.0365 (z = −4.93); 5% noise is reported as
-0.9430 ± 0.0239 (z = −2.38). These do not establish the pending fair-baseline
-headline. The completed five-arm ledger is [results.json](eval_dataset2_20261220/results.json).
+The fair baseline is the pinned v1 binary with `--group_frames 4`, chosen only
+from its own local-trajectory diagnostics: 5/5 valid probes versus 3/5 with
+grouping 3, before any grouped CTF or 3D endpoint. Full production has **1/64
+local-fit fallbacks versus 42/64** for ungrouped v1. The secondary comparison
+against default v1 is **ρ = 1.7193 ± 0.0254 SD**, LOMO **1.8158 ± 0.1646 SE**.
+Thus diagnostic-selected grouping reduces the reported advantage modestly and
+does not account for the fixed-v2 gain. This is a quality result on one fixed
+acquisition; observed correction wall time is higher for fixed v2.
 
 **FAIL for the unfixed v2 defaults on this K3 set.** Across 64 movies,
 CTFFIND's mean fit limit is **23.73 Å for v2 versus 3.52 Å for v1** (mean
@@ -23,8 +24,9 @@ The failure is in Stage 0 capture: weak individual-frame correlations choose
 unrelated noise peaks, whose inconsistent graph produces thousand-pixel shifts.
 It is not a TIFF, gain, binning or broad defect-mask error.
 
-A Stage 0-only adaptive temporal-pooling fix has passed capture validation;
-paired refinement scoring is running. It activates
+## Capture fix and validation
+
+A Stage 0-only adaptive temporal-pooling fix has passed capture validation. It activates
 when a frame's median incident-edge residual exceeds two reduced-grid pixels,
 pools adjacent frames by factors 2, 4, 8, … until the graph is consistent, and
 interpolates back before the existing individual-frame fine refinement. It adds
@@ -50,7 +52,7 @@ remaining subpixel/early-frame error is retained, not presented as exact recover
 | DEV census | 0/24 | 0/24 | Stage 0 exactly unchanged; maximum payload relRMSE 1.9190e-8 against `final_truth/dev` |
 | TEST census | 0/36 | 0/36 | Stage 0 exactly unchanged; maximum payload relRMSE 2.1153e-8 against `final_truth/test` |
 | K3 diagnostic movies | 3/3 | 0/3 | All use groups of four; CTF fits 3.31–3.52 Å |
-| Full K3 subset | 64/64 | 0/64 | All 64 Stage 2 runs converged; paired 3D scoring running |
+| Full K3 subset | 64/64 | 0/64 | All 64 Stage 2 runs converged; all three paired refinements complete |
 
 The tutorial's unfixed repeat floor is 1.9984e-8; the strict acceptance limit
 remains **3e-5**. No trigger fired on either synthetic census, so **no fourth
@@ -68,7 +70,85 @@ is versioned separately as `v2_capture_fix` (engine `288e6381`); unfixed outputs
 and failures remain retained. Its 64 movies use group sizes 4, 8 or 16; the
 complete per-movie receipt is
 [fixed_arm_summary.json](eval_dataset2_20261220/fixed_arm_summary.json).
-There is **no fixed-v2 versus grouped-v1 win/tie/loss conclusion yet**.
+
+
+## Refinement results
+
+The predeclared band is 8–2.5 Å. Seed spread below is sample SD; LOMO uncertainty
+is jackknife SE on seed 101, conditional on that arm's full-data poses. The same
+3,365 particle identities, extraction order, half assignments and mask are used.
+
+| Comparison | Paired-seed ρ, mean ± SD | 64-fold LOMO ρ ± SE | LOMO z versus 1 |
+| --- | ---: | ---: | ---: |
+| **Fixed v2 / grouped v1 (primary)** | **1.6654 ± 0.0271** | **1.7087 ± 0.1643** | **+4.31** |
+| Fixed v2 / default v1 (secondary) | 1.7193 ± 0.0254 | 1.8158 ± 0.1646 | +4.96 |
+| v1 rerun / v1 | 1.0000 ± 0.0006 | 0.9991 ± 0.0025 | −0.36 |
+| v1 + 5% noise / v1 | 0.9591 ± 0.0124 | 0.9430 ± 0.0239 | −2.38 |
+| v1 + 20% noise / v1 | 0.8203 ± 0.0146 | 0.8200 ± 0.0365 | −4.93 |
+
+Primary ρ by seeds 101/202/303: **1.6351 / 1.6735 / 1.6875**. The null gate is
+absolute z ≤ 2; the 20%-noise gate is z ≤ −3. Both pass. The 5% control is
+reported without an acceptance threshold. The two v1 correction runs are
+bitwise identical on all 128 image payloads; the tiny 3D differences measure
+refinement numerical variation. The positive controls have empirical added
+variance 0.0499996 and 0.199993 times image variance.
+
+| Arm | d₀.₁₄₃ (Å), mean ± SD | Auto-B (Å²), mean ± SD |
+| --- | ---: | ---: |
+| Fixed v2 | 2.1849 ± 0.0187 | −43.36 ± 0.20 |
+| Grouped v1 | 2.4425 ± 0.0358 | −54.30 ± 2.05 |
+| Default v1 | 2.4116 ± 0.0228 | −48.59 ± 0.19 |
+| v1 rerun | 2.4116 ± 0.0228 | −48.60 ± 0.24 |
+| v1 + 5% noise | 2.4199 ± 0.0536 | −49.04 ± 1.27 |
+| v1 + 20% noise | 2.4598 ± 0.0865 | −49.20 ± 1.15 |
+
+Grouping improves availability of local fits. Its observed band-SSNR ratio
+against default v1 is 1.0295 ± 0.0187 SD; d₀.₁₄₃ and Auto-B are worse here.
+Baseline choice remains frozen from the
+pre-refinement diagnostic; no movie or particle is removed afterwards.
+
+![Paired K3 quality comparisons](eval_dataset2_20261220/refinement_comparison.png)
+
+The gain survives phase randomisation and appears in unmasked FSC. The following
+are means over three seeds in the **3–2.5 Å** band, entirely beyond every
+randomisation cutoff. Cutoffs are 5.557 Å for default v1, 5.557–6.390 Å for grouped
+v1, and 3.873 Å for fixed v2. The broader 4–2.8 Å band overlaps the fixed-v2 cutoff
+and must not be interpreted as wholly phase-randomised.
+
+| Arm | Corrected FSC | Unmasked FSC | Masked FSC | Phase-randomised masked FSC |
+| --- | ---: | ---: | ---: | ---: |
+| Default v1 | 0.3801 | 0.1118 | 0.3773 | −0.00453 |
+| Grouped v1 | 0.3583 | 0.1043 | 0.3588 | 0.00091 |
+| Fixed v2 | 0.5659 | 0.2184 | 0.5667 | 0.00181 |
+
+CTFFIND mean / median fit limits are default v1 **3.519 / 3.408 Å**, grouped v1
+**3.718 / 3.368 Å**, and fixed v2 **3.311 / 3.298 Å**. One 25 Å grouped-v1 CTF
+outlier remains in the census. CTFFIND is secondary; it neither selects grouping
+nor filters particles or movies for the comparison.
+
+| Correction engine | CLI wall s/movie, mean / median | Actual resources |
+| --- | ---: | --- |
+| Default v1 | 1.365 / 1.300 | GPU 1; CPUs 24–47; eight threads |
+| Grouped v1 | 1.571 / 1.583 | GPU 3; CPUs 72–119; eight threads |
+| Unfixed v2 (failed) | 1.646 / 1.609 | GPU 1; CPUs 24–47 |
+| Fixed v2 | 4.857 / 4.756 | GPU 1; CPUs 24–47 |
+
+These are shared-host descriptive times, excluding common gain/bin conversion.
+Grouped v1 has a different GPU/CPU allocation; these are not controlled throughput
+or speedup claims. All devices are NVIDIA A100 80GB PCIe. The engine files are
+unchanged since `288e6381`; subsequent commits contain harness/reporting work.
+
+Receipts: [primary fair contrast](eval_dataset2_20261220/fair_results.json),
+[six-arm ledger](eval_dataset2_20261220/results_with_grouped.json),
+[phase checks](eval_dataset2_20261220/phase_randomisation_checks.json),
+[diagnostics/timing](eval_dataset2_20261220/diagnostics.json),
+[particle census](eval_dataset2_20261220/grouped_particle_census.json), and
+[observed GPU UUIDs/CPU affinity](eval_dataset2_20261220/grouped_refinement_resources.json).
+The original completed five-arm ledger is retained as
+[results.json](eval_dataset2_20261220/results.json).
+The [completion census](eval_dataset2_20261220/execution_completion.json)
+verifies all 18 refinements, 3,365 unique particles in each, and all 390 LOMO
+postprocess STARs (64 folds plus the full reconstruction for each of six arms).
 
 ## Failure localisation
 
@@ -239,6 +319,11 @@ ceiling, counting already allocated maps once. Raw TIFFs are deleted
 immediately after each grouped output pair is hashed. Completed validation copy
 payloads and superseded 50 Å-start iteration maps are SHA-recorded before removal;
 original reference outputs, failure STARs/logs, and the unfixed K3 sums remain.
+The final workspace is **42.04 GB**, with zero raw TIFFs or transfer prefixes.
+Across 221 admitted operations, the largest projected workspace was 54.964 GB
+and the smallest projected global free space was 65.807 GB. These are admission
+samples and a final census, not continuous filesystem sampling:
+[disk receipt](eval_dataset2_20261220/disk_admission_summary.json).
 
 ## Refinement protocol
 
@@ -297,6 +382,14 @@ SIF whose hash is given above. The supplied v1 executable path is recorded in
    coordinates, low-resolution reference, mask and `protocol.json`.
 5. Run `python -m tools.mceval.refine.dataset2_produce` for the original five arms.
    It keeps one expanded movie at a time and alternates correction arm order.
+   To reproduce the unfixed diagnostic, run `dataset2_diagnose` with
+   `PYTHONPATH` ordered as `v2/:repo/`, while the raw probe movies are available.
+   `dataset2_capture_ablation --mode ablate` reproduces the retained pair-graph
+   census and v1/global-pooling substitution on movie 0; run with
+   `CUDA_VISIBLE_DEVICES=1`, CPUs 24–47 and the GPU-1 correctness lock.
+   Its `--mode ctf` reproduces the five-way causal CTFFIND comparison. This
+   driver packages the numerical steps used in the original diagnostic; the
+   v1 applied-shift sign is reversed into v2's forward-displacement convention.
 6. Export this branch into a separate `candidate/` directory, keeping the pinned CUDA library.
    Run `dataset2_validate_capture --mode diagnose`, `--mode ctf`, `--mode truth`,
    `--mode census --split dev` and `--mode census --split test`, then
@@ -308,6 +401,10 @@ SIF whose hash is given above. The supplied v1 executable path is recorded in
    paired seeds, LOMO and analysis. It may be started earlier and waits for all
    five provenance files. `dataset2_ingest_null` and `dataset2_checks` reproduce
    the supplementary orientation/preprocessing checks.
+   The executed resume path uses `dataset2_finish_lomo`: the same reconstruction
+   and postprocess commands, 36 workers on CPUs 24–47,72–119, one arm at a time.
+   Its receipts skip already completed censuses. The interrupted 12-worker
+   first attempt was unscored; its logs and map hashes remain retained.
 8. Run `dataset2_grouped --mode probe`, then `--mode probe --indices 1 5 --extend`
    to reproduce the diagnostic selection, and `--mode produce` for the final
    grouped arm. Run `dataset2_evaluate_grouped` for its paired refinements and
@@ -323,8 +420,8 @@ ssh 4GPUs 'setsid nohup bash -c "cd /mnt/clathrin/alex-research-20261219/dataset
 
 Poll with `ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4 4GPUs ...`.
 Scripts wait before new work while `../eff2x/QUIET_REQUEST` exists.
-`dataset2_prefetch_fixed` optionally maintains an eight-movie download lookahead
-(two connections). Transfers resume byte ranges after network read errors; every
+`dataset2_prefetch_fixed` optionally maintains a bounded download lookahead
+(two connections; window four for grouped production). Transfers resume byte ranges after network read errors; every
 fixed-arm payload must match its original SHA-256. Network failures and their
 restarts are retained in the remote logs; they do not change the movie census. The experiment
 uses GPUs 1 and 3 only, and stays within the assigned CPU sets. Keep total scratch
@@ -332,8 +429,10 @@ below about 55 GB, with at least 15 GB free on the shared filesystem before each
 retaining FSC STARs; final micrographs and the URL/SHA-256 input manifest are retained. After all
 five arms are hash-verified, `dataset2_cleanup` removes 63 downloaded TIFFs,
 initially keeping movie 0 as a real-data fixture. Grouped production removes each
-re-downloaded TIFF, including movie 0, immediately after output verification. Re-run `dataset2_download` to restore
-the full input subset.
+re-downloaded TIFF, including movie 0, immediately after output verification.
+Use the bounded producer/prefetcher for another raw stream. The full downloader
+is for a fresh workspace; restoring all 20 GB beside retained final outputs
+would exceed the 55 GB workspace ceiling.
 
 ## Limitations and retained failures
 

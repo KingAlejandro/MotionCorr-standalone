@@ -197,6 +197,54 @@ def _pairwise_residual(u: np.ndarray, pairs, deltas: np.ndarray) -> float:
     return max((float(np.median(r)) for r in incident if r), default=0.0)
 
 
+def _capture_temporal_groups_resident(
+    cuda_session,
+    n_frames: int,
+    ds: int,
+    pixel_size: float,
+    gauge_weights: np.ndarray,
+    initial_residual: float,
+):
+    """GPU-resident temporal pooling recovery: mirrors `_capture_temporal_groups`
+    on device using `cuda_session.stage0_pairwise_pooled` without touching `d_s0_ds`.
+    """
+    attempts = [dict(group_size=1, pairwise_residual_px=initial_residual)]
+    group_size = 2
+    while int(np.ceil(n_frames / group_size)) >= 4:
+        starts = np.arange(0, n_frames, group_size)
+        stops = np.minimum(starts + group_size, n_frames)
+        n_groups = len(starts)
+        group_weights = np.array([gauge_weights[a:b].sum() for a, b in zip(starts, stops)])
+        pairs = _build_stage0_pairs(n_groups, band=min(6, n_groups - 1))
+        dx, dy, psr = cuda_session.stage0_pairwise_pooled(
+            group_size=group_size,
+            pixel_size=pixel_size,
+            pairs=pairs,
+            r_search=0,
+        )
+        deltas = np.stack([dx * float(ds), dy * float(ds)], axis=-1)
+        weights = np.maximum(0.05, psr)
+        grouped = _solve_pairwise_irls_huber(
+            n_frames=n_groups,
+            pairs=pairs,
+            deltas=deltas,
+            base_weights=weights,
+            gauge_weights=group_weights,
+            huber_delta=max(0.75, 0.5 * ds),
+        )
+        residual = _pairwise_residual(grouped, pairs, deltas)
+        attempts.append(dict(group_size=group_size, pairwise_residual_px=residual))
+        if residual <= 2.0 * ds:
+            centers = (starts + stops - 1) * 0.5
+            u = np.column_stack(
+                [np.interp(np.arange(n_frames), centers, grouped[:, k]) for k in range(2)]
+            )
+            u -= np.sum(gauge_weights[:, None] * u, axis=0, keepdims=True)
+            return u, len(pairs), group_size, residual
+        group_size *= 2
+    raise Stage0CaptureError(dict(pyramid_factor=ds, residual_limit_px=2.0 * ds, attempts=attempts))
+
+
 def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights, initial_residual):
     """Recover weak-frame capture by pooling adjacent frames, then interpolate.
 
@@ -659,12 +707,17 @@ def run_stage0_global(
         group_size = 1
         n_pairs = len(pairs)
         if residual > 2.0 * ds:
-            # Transfer only the existing reduced grid; preserve resident full
-            # frames and their fine-refinement workspace.
-            ds_frames = cuda_backend.downsample_frames(None, ds)
-            u_coarse, n_pairs, group_size, residual = _capture_temporal_groups(
-                ds_frames, ds, pixel_size, gauge_weights, residual,
-            )
+            if hasattr(cuda_backend, "stage0_pairwise_pooled"):
+                u_coarse, n_pairs, group_size, residual = _capture_temporal_groups_resident(
+                    cuda_backend, n_frames, ds, pixel_size, gauge_weights, residual,
+                )
+            else:
+                # Transfer only the existing reduced grid; preserve resident full
+                # frames and their fine-refinement workspace.
+                ds_frames = cuda_backend.downsample_frames(None, ds)
+                u_coarse, n_pairs, group_size, residual = _capture_temporal_groups(
+                    ds_frames, ds, pixel_size, gauge_weights, residual,
+                )
         if do_fine_refine:
             u_fine, n_fine_iters = _refine_global_fourier_resident(
                 cuda_session=cuda_backend,

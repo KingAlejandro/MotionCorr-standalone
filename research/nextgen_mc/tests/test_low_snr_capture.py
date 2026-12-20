@@ -45,6 +45,46 @@ class TestLowSNRCapture(unittest.TestCase):
         np.testing.assert_allclose(result.shifts[-1] - result.shifts[0],
                                    truth[-1] - truth[0], atol=1.5, rtol=0)
 
+    def test_low_dose_many_frame_known_motion_gpu_matches_cpu(self):
+        """GPU pooled Stage 0 on the #319 low-dose real-drift fixture must match CPU pooled path without CPU fallback."""
+        from unittest.mock import patch
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        recipe = dict(schema='mceval-truth-movie/1', condition='dataset2_capture_regression',
+                      nx=512, ny=512, frames=76, dose=69/76, pedestal=69/76,
+                      scale=1, texture_rms=.04, oversample=2, pixel_size=.7988,
+                      voltage=300, motion='inmodel', scene_seed=8123, noise_seed=9123,
+                      control=None, poisson_control=True, margin=32, defects=None)
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            expectation = directory / 'expectation.npy'
+            build_expectation(recipe, expectation)
+            generate_movie(recipe, expectation, directory)
+            frames = np.array(
+                np.memmap(directory / 'movie.mrcs', mode='r', offset=1024,
+                          dtype='<f4', shape=(76, 512, 512)),
+                copy=True,
+            )
+
+        cpu_res = run_stage0_global(frames, pixel_size=.7988, cuda_backend=None)
+        self.assertGreater(cpu_res.temporal_group_size, 1, "Expected fixture to trigger temporal pooling")
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=False)
+            with patch.object(sess, "downsample_frames", side_effect=AssertionError("GPU pooled path fell back to CPU D2H")):
+                gpu_res = run_stage0_global(None, pixel_size=.7988, cuda_backend=sess)
+        finally:
+            sess.destroy()
+
+        self.assertEqual(gpu_res.temporal_group_size, cpu_res.temporal_group_size)
+        self.assertAlmostEqual(gpu_res.pairwise_residual_px, cpu_res.pairwise_residual_px, delta=1e-3)
+        np.testing.assert_allclose(gpu_res.coarse_shifts, cpu_res.coarse_shifts, atol=1e-3, rtol=0)
+        np.testing.assert_allclose(gpu_res.shifts, cpu_res.shifts, atol=1e-3, rtol=0)
+
 
 if __name__ == '__main__':
     unittest.main()

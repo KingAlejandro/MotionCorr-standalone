@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve, cholesky, eigh, solve_triangular
-from scipy.linalg.lapack import dpotri, dtrtri
+from scipy.linalg import cholesky, eigh, solve_triangular
+from scipy.linalg.lapack import dpotrf, dpotri, dpotrs, dtrtri, dtrtrs
 
 from .basis import DisplacementBasis
 from .stage1_weights import Stage1Data
@@ -207,19 +207,28 @@ def build_fisher_hessian(
         H_gl = np.einsum("m,gr->gmr", s_sum, QFP1).reshape(ng, -1)
         S_gram = (Phi_s * bw2[:, None]).T @ Phi_s  # (Ms, Ms)
         PFP1 = Psi.T @ F1 @ Psi  # (Rt, Rt)
-        H_ll = np.kron(S_gram, PFP1)
+        H_ll = (S_gram[:, None, :, None] * PFP1[None, :, None, :]).reshape(
+            S_gram.shape[0] * PFP1.shape[0], S_gram.shape[1] * PFP1.shape[1]
+        )
 
         if outlier_tiles.size > 0:
-            for w in outlier_tiles.tolist():
-                rw = rho_wt[w]
-                phi_w = Phi_s[w]
+            r_out = rho_wt[outlier_tiles]  # (M, N)
+            phi_out = Phi_s[outlier_tiles]  # (M, Ms)
+            bw2_out = bw2[outlier_tiles]  # (M,)
+            for i in range(outlier_tiles.size):
+                rw = r_out[i]
+                phi_w = phi_out[i]
                 d_w = rw * (K_mat @ rw)
-                dF = np.diag(d_w) - (rw[:, None] * K_mat * rw[None, :]) - bw2[w] * F1
+                dF = -(rw[:, None] * K_mat * rw[None, :]) - bw2_out[i] * F1
+                dF.flat[:: n_frames + 1] += d_w
                 H_gg += Q.T @ dF @ Q
                 QFP_d = Q.T @ dF @ Psi
-                H_gl += np.einsum("m,gr->gmr", phi_w, QFP_d).reshape(ng, -1)
+                H_gl += (phi_w[None, :, None] * QFP_d[:, None, :]).reshape(ng, -1)
                 PFP_d = Psi.T @ dF @ Psi
-                H_ll += np.kron(np.outer(phi_w, phi_w), PFP_d)
+                oo = np.outer(phi_w, phi_w)
+                H_ll += (oo[:, None, :, None] * PFP_d[None, :, None, :]).reshape(
+                    H_ll.shape
+                )
 
         H_blk = np.empty((na, na), dtype=np.float64)
         H_blk[:ng, :ng] = H_gg
@@ -493,11 +502,11 @@ def run_stage2_solver(
             H_total = H_fi + Lambda
             # Slight diagonal floor for numerical stability on zero-signal edge cases
             diag_floor = max(1e-8, 1e-10 * float(np.trace(H_total)) / max(1, basis.n_params))
-            H_solve = H_total + diag_floor * np.eye(basis.n_params)
-            try:
-                cho_H_solve = cho_factor(H_solve, lower=True, check_finite=False)
-            except np.linalg.LinAlgError:
-                cho_H_solve = None
+            H_solve = np.asfortranarray(H_total)
+            H_solve.flat[:: basis.n_params + 1] += diag_floor
+            L_H_solve, info_h = dpotrf(H_solve, lower=1, overwrite_a=0)
+            if info_h != 0:
+                L_H_solve = None
 
             obj_data, g_data, scores_wt = eval_data(theta, rho_wt)
             L_th = Lambda @ theta
@@ -515,8 +524,10 @@ def run_stage2_solver(
                     inner_reason = "grad_tol"
                     final_step_px = 0.0
                     break
-                if damping == 0.0 and cho_H_solve is not None:
-                    step = cho_solve(cho_H_solve, grad, check_finite=False)
+                if damping == 0.0 and L_H_solve is not None:
+                    step, info_s = dpotrs(L_H_solve, grad, lower=1, overwrite_b=0)
+                    if info_s != 0:
+                        step = np.linalg.lstsq(H_solve, grad, rcond=None)[0]
                 else:
                     H_cur = H_solve if damping == 0.0 else (H_solve + damping * np.eye(basis.n_params))
                     try:
@@ -525,8 +536,14 @@ def run_stage2_solver(
                         step = np.linalg.lstsq(H_cur, grad, rcond=None)[0]
 
                 # Guard against huge single-step jumps outside the Fourier phase basin
-                u_step = basis.eval_field_with_phi(step, Phi_s, gauge="centroid")
-                max_u_step = float(np.max(np.hypot(u_step[..., 0], u_step[..., 1])))
+                tgx_s, tlx_s, tgy_s, tly_s = basis.unpack(step)
+                ux_s = (basis.Q_global @ tgx_s)[:, None] + (
+                    basis.Psi @ tlx_s.reshape(basis.n_spatial, basis.n_temporal).T
+                ) @ Phi_s.T
+                uy_s = (basis.Q_global @ tgy_s)[:, None] + (
+                    basis.Psi @ tly_s.reshape(basis.n_spatial, basis.n_temporal).T
+                ) @ Phi_s.T
+                max_u_step = float(np.sqrt(np.max(ux_s * ux_s + uy_s * uy_s)))
                 if max_u_step > 2.5:
                     step *= 2.5 / max_u_step
                     max_u_step = 2.5
@@ -609,13 +626,17 @@ def run_stage2_solver(
                 if R_loc_axis is not None:
                     try:
                         A_mat = H_fi + Lambda_glob + diag_floor * np.eye(basis.n_params)
-                        A_gg = A_mat[np.ix_(glob_idx, glob_idx)]
-                        A_gl = A_mat[np.ix_(glob_idx, loc_idx)]
+                        A_gg = np.asfortranarray(A_mat[np.ix_(glob_idx, glob_idx)])
+                        A_gl = np.asfortranarray(A_mat[np.ix_(glob_idx, loc_idx)])
                         A_ll = A_mat[np.ix_(loc_idx, loc_idx)]
-                        cho_gg = cho_factor(A_gg, lower=True, check_finite=False)
-                        S_loc = A_ll - A_gl.T @ cho_solve(cho_gg, A_gl, check_finite=False)
+                        L_gg, info_gg = dpotrf(A_gg, lower=1, overwrite_a=1)
+                        if info_gg != 0:
+                            raise np.linalg.LinAlgError("dpotrf A_gg failed")
+                        sol_gl, _ = dpotrs(L_gg, A_gl, lower=1, overwrite_b=0)
+                        S_loc = A_ll - A_gl.T @ sol_gl
                         S_loc = 0.5 * (S_loc + S_loc.T)
-                        r_loc = rhs_lin[loc_idx] - A_gl.T @ cho_solve(cho_gg, rhs_lin[glob_idx], check_finite=False)
+                        sol_rg, _ = dpotrs(L_gg, rhs_lin[glob_idx], lower=1, overwrite_b=0)
+                        r_loc = rhs_lin[loc_idx] - A_gl.T @ sol_rg
                         # Block-diagonal whitening: R_loc = block_diag(R_loc_axis, R_loc_axis)
                         W_m = np.empty_like(S_loc)
                         W_m[:nl, :] = solve_triangular(R_loc_axis, S_loc[:nl, :], trans="T", lower=False, check_finite=False)
@@ -627,20 +648,22 @@ def run_stage2_solver(
                         r_tilde = np.empty_like(r_loc)
                         r_tilde[:nl] = solve_triangular(R_loc_axis, r_loc[:nl], trans="T", lower=False, check_finite=False)
                         r_tilde[nl:] = solve_triangular(R_loc_axis, r_loc[nl:], trans="T", lower=False, check_finite=False)
-                        # Exact MacKay fixed-point via in-place Cholesky + dtrtri (3-5x faster than eigh)
+                        # Exact MacKay fixed-point via F-order dpotrf + dtrtri (zero upper tri once)
                         n_loc = len(loc_idx)
                         diag_idx = np.arange(n_loc)
-                        tril_mask = np.tril(np.ones((n_loc, n_loc), dtype=bool))
+                        M_f = np.asfortranarray(np.tril(M_loc))
                         for _ in range(8):
-                            M_a = M_loc.copy()
+                            M_a = M_f.copy(order="F")
                             M_a[diag_idx, diag_idx] += alpha_eb
-                            L_a, _ = cho_factor(M_a, lower=True, overwrite_a=True, check_finite=False)
-                            y_vec = solve_triangular(L_a, r_tilde, lower=True, check_finite=False)
-                            x_vec = solve_triangular(L_a, y_vec, trans="T", lower=True, check_finite=False)
+                            L_a, info = dpotrf(M_a, lower=1, overwrite_a=1)
+                            if info != 0:
+                                raise np.linalg.LinAlgError("dpotrf failed")
+                            y_vec, _ = dtrtrs(L_a, r_tilde, lower=1, trans=0, overwrite_b=0)
+                            x_vec, _ = dtrtrs(L_a, y_vec, lower=1, trans=1, overwrite_b=1)
                             inv_L, info = dtrtri(L_a, lower=1, overwrite_c=1)
                             if info != 0:
                                 raise np.linalg.LinAlgError("dtrtri failed")
-                            tr_inv = float(np.sum(inv_L[tril_mask] ** 2))
+                            tr_inv = float(np.einsum("ij,ij->", inv_L, inv_L))
                             gamma_eff = float(n_loc - alpha_eb * tr_inv)
                             quad = float(x_vec @ x_vec)
                             if gamma_eff > 1e-3:
@@ -698,9 +721,12 @@ def run_stage2_solver(
         Lambda = Lambda_glob + alpha_local * Lambda_unit_full
         H_final = H_fi + Lambda
         diag_floor = max(1e-8, 1e-10 * float(np.trace(H_final)) / max(1, basis.n_params))
-        H_fin_reg = H_final + diag_floor * np.eye(basis.n_params)
+        H_fin_reg = np.asfortranarray(H_final)
+        H_fin_reg.flat[:: basis.n_params + 1] += diag_floor
         try:
-            L_fin, _ = cho_factor(H_fin_reg, lower=True, overwrite_a=True, check_finite=False)
+            L_fin, info = dpotrf(H_fin_reg, lower=1, overwrite_a=1)
+            if info != 0:
+                raise np.linalg.LinAlgError("dpotrf final failed")
             Sigma_lo, info = dpotri(L_fin, lower=1, overwrite_c=1)
             if info != 0:
                 raise np.linalg.LinAlgError("dpotri failed")

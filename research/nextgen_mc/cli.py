@@ -3,22 +3,53 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 # Prevent OpenBLAS/MKL/OMP thread-pool futex thrashing on tiny 300x300 solves
 # when running alongside the C++ ingest pool under tight CPU affinity caps.
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
+    from .pipeline import MotionCorrConfig
 
-from .io import load_movie, parse_movies_star, read_mrc, transform_gain, unique_output_stems, write_mrc_2d
+# Lazily populated so `python -m research.nextgen_mc.cli` can overlap CUDA
+# context initialization (~250 ms) with numpy/scipy/pipeline imports, while
+# keeping `patch.object(cli_mod, "run_motion_correction_on_session", ...)` working.
+run_motion_correction_on_session = None
+
+
+def __getattr__(name: str):
+    if name in ("load_movie", "parse_movies_star", "read_mrc", "transform_gain", "unique_output_stems", "write_mrc_2d"):
+        from . import io as _io
+
+        return getattr(_io, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _preinit_cuda_device(device_id: int) -> None:
+    """Warm up CUDA primary context in a background thread before numpy/scipy imports."""
+    try:
+        env_lib = os.environ.get("NEXTGEN_MC_CUDA_LIB")
+        candidates = [Path(env_lib)] if env_lib else []
+        candidates.append(Path(__file__).resolve().parent / "cuda" / "libnextgen_mc_cuda.so")
+        for p in candidates:
+            if p.exists():
+                lib = ctypes.CDLL(str(p))
+                lib.ngmc_set_device.argtypes = [ctypes.c_int]
+                lib.ngmc_set_device.restype = ctypes.c_int
+                lib.ngmc_set_device(int(device_id))
+                return
+    except Exception:
+        pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,15 +94,17 @@ def _write_movie_outputs(
     pixel_size: float,
     dose_weighting: bool,
     save_noDW: bool,
-    micrograph_dw: Optional[np.ndarray],
-    micrograph_nodw: Optional[np.ndarray],
-    coverage_mask: Optional[np.ndarray],
-    b_mot_grid: np.ndarray,
+    micrograph_dw: Optional["np.ndarray"],
+    micrograph_nodw: Optional["np.ndarray"],
+    coverage_mask: Optional["np.ndarray"],
+    b_mot_grid: "np.ndarray",
     rec: Dict[str, object],
     stats: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
     backend=None,
 ) -> None:
     """Write per-movie MRC outputs and JSON metadata (runs on async writer thread)."""
+    from .io import write_mrc_2d
+
     writer = backend.write_mrc_2d_fast if (backend is not None and hasattr(backend, "write_mrc_2d_fast")) else write_mrc_2d
     st = stats or {}
     if micrograph_dw is not None and dose_weighting:
@@ -84,8 +117,45 @@ def _write_movie_outputs(
     (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
 
 
+def _write_movie_outputs_parallel(
+    io_pool: ThreadPoolExecutor,
+    outdir: Path,
+    stem: str,
+    pixel_size: float,
+    dose_weighting: bool,
+    save_noDW: bool,
+    micrograph_dw: Optional["np.ndarray"],
+    micrograph_nodw: Optional["np.ndarray"],
+    coverage_mask: Optional["np.ndarray"],
+    b_mot_grid: "np.ndarray",
+    rec: Dict[str, object],
+    stats: Dict[str, Tuple[float, float, float, float]],
+    backend,
+) -> List[Future]:
+    """Submit per-movie MRC & JSON writes in parallel so the last movie drains ~3x faster."""
+    from .io import write_mrc_2d
+
+    writer = backend.write_mrc_2d_fast if (backend is not None and hasattr(backend, "write_mrc_2d_fast")) else write_mrc_2d
+    futs: List[Future] = []
+    if micrograph_dw is not None and dose_weighting:
+        futs.append(io_pool.submit(writer, outdir / f"{stem}_DW.mrc", micrograph_dw, pixel_size, stats.get("dw")))
+    if micrograph_nodw is not None and (save_noDW or not dose_weighting):
+        futs.append(io_pool.submit(writer, outdir / f"{stem}.mrc", micrograph_nodw, pixel_size, stats.get("nodw")))
+    if coverage_mask is not None:
+        futs.append(io_pool.submit(writer, outdir / f"{stem}_coverage.mrc", coverage_mask, pixel_size, stats.get("cov")))
+
+    def _write_small() -> None:
+        writer(outdir / f"{stem}_Bmot.mrc", b_mot_grid, pixel_size=pixel_size, stats=None)
+        (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
+
+    futs.append(io_pool.submit(_write_small))
+    return futs
+
+
 def _output_stems(movie_paths: List[Path]) -> List[str]:
     """Alias to shared `io.unique_output_stems`."""
+    from .io import unique_output_stems
+
     return unique_output_stems(movie_paths)
 
 
@@ -112,6 +182,13 @@ def run_movie_batch_cuda(
     - Bounded async output writer for MRCs & JSON (Movie n-1)
     """
     from .cuda.wrapper import get_cuda_backend
+    from .io import load_movie, read_mrc, transform_gain
+
+    global run_motion_correction_on_session
+    if run_motion_correction_on_session is None:
+        from .pipeline import run_motion_correction_on_session as _default_run_on_sess
+
+        run_motion_correction_on_session = _default_run_on_sess
 
     backend = get_cuda_backend(device_id=cfg.device_id)
     if backend is None:
@@ -130,9 +207,15 @@ def run_movie_batch_cuda(
 
     ingest_pool = backend.create_ingest_pool(n_threads=ingest_threads)
     ingest_pool.set_direct_mrc(True)
-    session = backend.create_resident_session(use_pinned_output_ring=True)
-    writer_pool = ThreadPoolExecutor(max_workers=4)
+    use_async_d2h = bool(n_movies > 1)
+    session = backend.create_resident_session(
+        use_pinned_output_ring=True, async_stage3_d2h=use_async_d2h
+    )
+    writer_pool = ThreadPoolExecutor(max_workers=6)
+    coord_pool = ThreadPoolExecutor(max_workers=1)
     pending_writes: deque[Future] = deque()
+    prev_d2h_fut: Optional[Future] = None
+    ingest_close_fut: Optional[Future] = None
     records: List[Dict[str, object]] = []
     use_prefetch = bool(enable_prefetch and n_movies > 1)
     prefetch_in_flight = False
@@ -212,12 +295,15 @@ def run_movie_batch_cuda(
 
             # 3. Current host slot is now free: launch Movie n+1 C++ decode into alternate slot
             #    while GPU executes Stages 0..2 for Movie n!
+            #    If this is the last movie, close ingest_pool in the background during compute.
             if use_prefetch and (idx + 1) < n_movies:
                 slot_next = (idx + 1) & 1
                 ingest_pool.prefetch_start(
                     movie_paths[idx + 1], first_frame=1, last_frame=-1, slot_idx=slot_next
                 )
                 prefetch_in_flight = True
+            elif (idx + 1) == n_movies and ingest_close_fut is None:
+                ingest_close_fut = writer_pool.submit(ingest_pool.close)
 
             # Hook invoked right before Stage 2 of Movie n (Stage 2 only uses Stage 1's
             # cropped tile spectra and never reads d_frames): start Movie n+1's async H2D
@@ -247,7 +333,8 @@ def run_movie_batch_cuda(
 
             # Ensure at most 3 pending writes so the 4-slot output ring never collides
             while len(pending_writes) >= 4:
-                pending_writes.popleft().result()
+                for wf in pending_writes.popleft().result():
+                    wf.result()
 
             # 4. Run Stages 0..3 on resident GPU session.
             # Overlap scheduling: uncompressed MRC has ~0 ms host decode and ~150 ms H2D, so
@@ -267,14 +354,24 @@ def run_movie_batch_cuda(
             )
             if _next_is_mrc:
                 _kick_next_async_h2d()
+
+            def _before_stage3() -> None:
+                nonlocal prev_d2h_fut
+                if prev_d2h_fut is not None:
+                    # Wait for Movie n-1's async D2H + stats capture (already done ~170ms ago)
+                    # before Movie n enters Stage 3 and overwrites d_s3_out_*.
+                    prev_d2h_fut.result()
+                    prev_d2h_fut = None
+                if _next_is_other:
+                    _kick_next_async_h2d()
+
             defect_mask = None
             defect_stats = None
             if not skip_defect:
                 defect_stats = session.get_defect_stats()
                 if defect_stats["n_total"] > 0:
                     defect_mask = session.get_defect_coords()
-            from .pipeline import run_motion_correction_on_session as _run_on_sess
-            res = _run_on_sess(
+            res = run_motion_correction_on_session(
                 session=session,
                 pixel_size=movie_apix,
                 voltage=voltage,
@@ -285,10 +382,10 @@ def run_movie_batch_cuda(
                 frames=None,
                 defect_mask=defect_mask,
                 on_before_stage2=None,
-                on_before_stage3=_kick_next_async_h2d if _next_is_other else None,
+                on_before_stage3=_before_stage3,
             )
 
-            # 5. Enqueue bounded async output writes (max 2 in flight)
+            # 5. Enqueue bounded async output writes (parallel MRC writes per movie)
             rec = res.summary_dict()
             rec["movie"] = str(mpath)
             rec["hot_pixel_count"] = int(n_hot)
@@ -300,23 +397,39 @@ def run_movie_batch_cuda(
 
             stem = out_stems[idx]
             if res.stage3 is not None:
-                stats_copy = dict(session._last_stage3_stats)
-                fut = writer_pool.submit(
-                    _write_movie_outputs,
-                    outdir,
-                    stem,
-                    movie_apix,
-                    cfg.do_dose_weighting,
-                    save_noDW,
-                    res.stage3.micrograph_dw,
-                    res.stage3.micrograph_nodw,
-                    res.stage3.coverage_mask,
-                    res.stage2.b_mot_grid,
-                    rec,
-                    stats_copy,
-                    backend,
-                )
-                pending_writes.append(fut)
+                if use_async_d2h:
+                    def _wait_and_submit_writes(
+                        _outdir=outdir,
+                        _stem=stem,
+                        _apix=movie_apix,
+                        _dw=cfg.do_dose_weighting,
+                        _nodw=save_noDW,
+                        _m_dw=res.stage3.micrograph_dw,
+                        _m_nodw=res.stage3.micrograph_nodw,
+                        _cov=res.stage3.coverage_mask,
+                        _bmot=res.stage2.b_mot_grid,
+                        _rec=rec,
+                    ) -> List[Future]:
+                        st = session.wait_stage3_d2h()
+                        return _write_movie_outputs_parallel(
+                            writer_pool, _outdir, _stem, _apix, _dw, _nodw,
+                            _m_dw, _m_nodw, _cov, _bmot, _rec, st, backend,
+                        )
+                    fut = coord_pool.submit(_wait_and_submit_writes)
+                    prev_d2h_fut = fut
+                    pending_writes.append(fut)
+                else:
+                    stats_copy = dict(session._last_stage3_stats)
+                    futs = _write_movie_outputs_parallel(
+                        writer_pool, outdir, stem, movie_apix,
+                        cfg.do_dose_weighting, save_noDW,
+                        res.stage3.micrograph_dw, res.stage3.micrograph_nodw,
+                        res.stage3.coverage_mask, res.stage2.b_mot_grid,
+                        rec, stats_copy, backend,
+                    )
+                    done_f: Future = Future()
+                    done_f.set_result(futs)
+                    pending_writes.append(done_f)
             else:
                 (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
 
@@ -329,9 +442,17 @@ def run_movie_batch_cuda(
                     flush=True,
                 )
 
-        # Drain all pending async writes before returning
+        # Wait for last movie's async D2H to finish (~10ms), then free GPU buffers
+        # concurrently while writer_pool finishes the last movie's parallel MRC writes!
+        if prev_d2h_fut is not None:
+            prev_d2h_fut.result()
+            prev_d2h_fut = None
+        session.release_gpu()
+
+        # Drain all pending async writes before freeing host output ring
         while pending_writes:
-            pending_writes.popleft().result()
+            for wf in pending_writes.popleft().result():
+                wf.result()
 
         (outdir / "run_summary.json").write_text(json.dumps(records, indent=2) + "\n")
         return records
@@ -343,17 +464,36 @@ def run_movie_batch_cuda(
                 pass
         for fut in pending_writes:
             try:
-                fut.result()
+                for wf in fut.result():
+                    wf.result()
             except Exception:
                 pass
+        if ingest_close_fut is not None:
+            try:
+                ingest_close_fut.result()
+            except Exception:
+                pass
+        else:
+            ingest_pool.close()
+        coord_pool.shutdown(wait=True)
         writer_pool.shutdown(wait=True)
         session.destroy()
-        ingest_pool.close()
 
 
 def main() -> None:
     args = build_parser().parse_args()
     args.outdir.mkdir(parents=True, exist_ok=True)
+
+    # Start CUDA device context init (~250 ms, releases GIL) BEFORE importing
+    # numpy/scipy/io/pipeline (~210 ms) so both run concurrently!
+    cuda_fut = None
+    cuda_exec = None
+    if not args.no_cuda and not args.write_relion_star and not args.refine_gain:
+        cuda_exec = ThreadPoolExecutor(max_workers=1)
+        cuda_fut = cuda_exec.submit(_preinit_cuda_device, args.gpu)
+
+    from .io import load_movie, parse_movies_star, write_mrc_2d
+    from .pipeline import MotionCorrConfig, run_motion_correction
 
     if args.input_path.suffix.lower() == ".star":
         optics, movie_paths = parse_movies_star(args.input_path)
@@ -363,17 +503,6 @@ def main() -> None:
         movie_paths = [args.input_path]
         apix = args.angpix if args.angpix > 0 else 1.0
         voltage = args.voltage
-
-    # Overlap CUDA device init (~230 ms, releases GIL) with scipy/pipeline import (~65 ms)
-    cuda_fut = None
-    cuda_exec = None
-    if not args.no_cuda and not args.write_relion_star and not args.refine_gain:
-        from .cuda.wrapper import get_cuda_backend
-
-        cuda_exec = ThreadPoolExecutor(max_workers=1)
-        cuda_fut = cuda_exec.submit(get_cuda_backend, device_id=args.gpu)
-
-    from .pipeline import MotionCorrConfig, run_motion_correction
 
     cfg = MotionCorrConfig(
         spatial_kind=args.spatial_basis,
@@ -393,8 +522,11 @@ def main() -> None:
     )
 
     if cuda_fut is not None:
-        backend = cuda_fut.result()
+        cuda_fut.result()
         cuda_exec.shutdown(wait=False)
+        from .cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=args.gpu)
         if backend is not None:
             run_movie_batch_cuda(
                 movie_paths=movie_paths,

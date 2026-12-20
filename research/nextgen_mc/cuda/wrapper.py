@@ -409,6 +409,26 @@ class CudaBackend:
         ]
         self.lib.ngmc_session_stage3_reconstruct_pinned.restype = ctypes.c_int
 
+        self.lib.ngmc_session_stage3_reconstruct_pinned_ex.argtypes = [
+            ctypes.c_void_p,
+            _c_int_p, _c_int_p, ctypes.c_int,
+            _c_float_p, _c_float_p, _c_int_p, _c_float_p, _c_float_p, _c_float_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            _c_float_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(_c_float_p), ctypes.POINTER(_c_float_p), ctypes.POINTER(_c_float_p),
+            _c_float_p, _c_float_p, _c_float_p,
+        ]
+        self.lib.ngmc_session_stage3_reconstruct_pinned_ex.restype = ctypes.c_int
+
+        self.lib.ngmc_session_stage3_wait_d2h.argtypes = [
+            ctypes.c_void_p, _c_float_p, _c_float_p, _c_float_p,
+        ]
+        self.lib.ngmc_session_stage3_wait_d2h.restype = ctypes.c_int
+
+        self.lib.ngmc_session_release_gpu.argtypes = [ctypes.c_void_p]
+        self.lib.ngmc_session_release_gpu.restype = None
+
         self.lib.ngmc_session_coverage_mask.argtypes = [
             ctypes.c_void_p, _c_float_p, ctypes.c_int, ctypes.c_int,
             ctypes.c_int, ctypes.c_int, _c_float_p, _c_float_p,
@@ -750,9 +770,17 @@ class CudaBackend:
     # ------------------------------------------------------------------
     # Resident MovieSession management (reusable across movies!)
     # ------------------------------------------------------------------
-    def create_resident_session(self, use_pinned_output_ring: bool = False) -> "MovieSession":
+    def create_resident_session(
+        self, use_pinned_output_ring: bool = False, async_stage3_d2h: bool = False
+    ) -> "MovieSession":
         """Create a persistent GPU session reused across multiple movies."""
-        return MovieSession(self, frames=None, pooled=False, use_pinned_output_ring=use_pinned_output_ring)
+        return MovieSession(
+            self,
+            frames=None,
+            pooled=False,
+            use_pinned_output_ring=use_pinned_output_ring,
+            async_stage3_d2h=async_stage3_d2h,
+        )
 
     def open_session(self, frames: np.ndarray) -> "MovieSession":
         """Lease the backend's resident session (or open a fresh one if busy) and load frames."""
@@ -787,10 +815,12 @@ class MovieSession:
         frames: Optional[np.ndarray] = None,
         pooled: bool = False,
         use_pinned_output_ring: bool = False,
+        async_stage3_d2h: bool = False,
     ) -> None:
         self.backend = backend
         self._pooled = pooled
         self.use_pinned_output_ring = use_pinned_output_ring
+        self.async_stage3_d2h = bool(async_stage3_d2h and use_pinned_output_ring)
         self.ptr = backend.lib.ngmc_session_create_empty()
         if not self.ptr:
             raise RuntimeError("ngmc_session_create_empty failed")
@@ -799,9 +829,35 @@ class MovieSession:
         self.nx = 0
         self.n_tiles = 0
         self._hdose_key: Optional[tuple] = None
+        self._s3_plan_key: Optional[tuple] = None
+        self._s3_plan_cache: Optional[tuple] = None
         self._last_stage3_stats: Dict[str, Tuple[float, float, float, float]] = {}
         if frames is not None:
             self.load_frames_f32(frames)
+
+    def release_gpu(self) -> None:
+        if self.ptr:
+            self.backend.lib.ngmc_session_release_gpu(ctypes.c_void_p(self.ptr))
+
+    def wait_stage3_d2h(self) -> Dict[str, Tuple[float, float, float, float]]:
+        stats_nodw = np.empty(4, dtype=np.float32)
+        stats_dw = np.empty(4, dtype=np.float32)
+        stats_cov = np.empty(4, dtype=np.float32)
+        rc = self.backend.lib.ngmc_session_stage3_wait_d2h(
+            ctypes.c_void_p(self.ptr),
+            stats_nodw.ctypes.data_as(_c_float_p),
+            stats_dw.ctypes.data_as(_c_float_p),
+            stats_cov.ctypes.data_as(_c_float_p),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_stage3_wait_d2h failed: rc={rc}")
+        st = {
+            "nodw": (float(stats_nodw[0]), float(stats_nodw[1]), float(stats_nodw[2]), float(stats_nodw[3])),
+            "dw": (float(stats_dw[0]), float(stats_dw[1]), float(stats_dw[2]), float(stats_dw[3])),
+            "cov": (float(stats_cov[0]), float(stats_cov[1]), float(stats_cov[2]), float(stats_cov[3])),
+        }
+        self._last_stage3_stats = st
+        return st
 
     def destroy(self) -> None:
         if self.ptr:
@@ -1369,16 +1425,38 @@ class MovieSession:
         fft_size: int = 256,
         pad: int = 32,
     ) -> Stage3Result:
-        c0y_arr, c0x_arr, syn_win, fft_size, pad = _build_recon_tile_plan(
-            self.ny, self.nx, fft_size=fft_size, pad=pad
-        )
+        plan_key = (id(basis), self.ny, self.nx, int(fft_size), int(pad))
+        if plan_key != self._s3_plan_key:
+            c0y_arr, c0x_arr, syn_win, fft_size_eff, pad_eff = _build_recon_tile_plan(
+                self.ny, self.nx, fft_size=fft_size, pad=pad
+            )
+            c0y_i32 = np.ascontiguousarray(c0y_arr, dtype=np.int32)
+            c0x_i32 = np.ascontiguousarray(c0x_arr, dtype=np.int32)
+            syn_f32 = np.ascontiguousarray(syn_win, dtype=np.float32)
+            hann_w = fft_size_eff - 2 * pad_eff
+            centers_x = c0x_arr.astype(np.float64) + 0.5 * hann_w
+            centers_y = c0y_arr.astype(np.float64) + 0.5 * hann_w
+            Phi_centers = basis.eval_spatial(centers_x, centers_y)
+            gx = min(65, self.nx)
+            gy = min(65, self.ny)
+            xs = np.linspace(0.0, self.nx - 1.0, gx)
+            ys = np.linspace(0.0, self.ny - 1.0, gy)
+            xx, yy = np.meshgrid(xs, ys, indexing="xy")
+            Phi_cov65 = basis.eval_spatial(xx.ravel(), yy.ravel())
+            self._s3_plan_key = plan_key
+            self._s3_plan_cache = (
+                c0y_i32, c0x_i32, syn_f32, fft_size_eff, pad_eff,
+                centers_x, centers_y, Phi_centers, Phi_cov65, gy, gx,
+            )
+        (
+            c0y_i32, c0x_i32, syn_f32, fft_size, pad,
+            centers_x, centers_y, Phi_centers, Phi_cov65, gy, gx,
+        ) = self._s3_plan_cache
         hann_w = fft_size - 2 * pad
         stride = hann_w // 2
-        n_tiles = len(c0y_arr)
-        centers_x = c0x_arr.astype(np.float64) + 0.5 * hann_w
-        centers_y = c0y_arr.astype(np.float64) + 0.5 * hann_w
+        n_tiles = len(c0y_i32)
 
-        u_wn = basis.eval_field(theta, centers_x, centers_y, gauge=gauge).transpose(1, 0, 2)
+        u_wn = basis.eval_field_with_phi(theta, Phi_centers, gauge=gauge).transpose(1, 0, 2)
         u_int = np.ascontiguousarray(np.rint(u_wn), dtype=np.int32)
         u_frac = np.ascontiguousarray(u_wn - u_int.astype(np.float64), dtype=np.float32)
         if use_velocity_blur:
@@ -1437,12 +1515,7 @@ class MovieSession:
         stats_dw = np.empty(4, dtype=np.float32)
 
         if self.use_pinned_output_ring:
-            gx = min(65, self.nx)
-            gy = min(65, self.ny)
-            xs = np.linspace(0.0, self.nx - 1.0, gx)
-            ys = np.linspace(0.0, self.ny - 1.0, gy)
-            xx, yy = np.meshgrid(xs, ys, indexing="xy")
-            u_grid = basis.eval_field(theta, xx.ravel(), yy.ravel(), gauge=gauge).reshape(
+            u_grid = basis.eval_field_with_phi(theta, Phi_cov65, gauge=gauge).reshape(
                 basis.n_frames, gy, gx, 2
             )
             max_ux = int(np.ceil(float(np.max(np.abs(u_grid[..., 0]))))) + 2
@@ -1453,12 +1526,12 @@ class MovieSession:
             p_cov = _c_float_p()
             stats_cov_arr = np.empty(4, dtype=np.float32)
 
-            rc = self.backend.lib.ngmc_session_stage3_reconstruct_pinned(
+            rc = self.backend.lib.ngmc_session_stage3_reconstruct_pinned_ex(
                 ctypes.c_void_p(self.ptr),
-                np.ascontiguousarray(c0y_arr, dtype=np.int32).ctypes.data_as(_c_int_p),
-                np.ascontiguousarray(c0x_arr, dtype=np.int32).ctypes.data_as(_c_int_p),
+                c0y_i32.ctypes.data_as(_c_int_p),
+                c0x_i32.ctypes.data_as(_c_int_p),
                 n_tiles,
-                np.ascontiguousarray(syn_win, dtype=np.float32).ctypes.data_as(_c_float_p),
+                syn_f32.ctypes.data_as(_c_float_p),
                 _c_float_p(),
                 u_int.ctypes.data_as(_c_int_p),
                 u_frac.ctypes.data_as(_c_float_p),
@@ -1467,13 +1540,14 @@ class MovieSession:
                 fft_size, pad, 1 if use_velocity_blur else 0, use_unc_flag,
                 ug32.ctypes.data_as(_c_float_p), int(gy), int(gx),
                 min(self.ny, max(0, max_uy)), min(self.nx, max(0, max_ux)),
+                1 if self.async_stage3_d2h else 0,
                 ctypes.byref(p_nodw), ctypes.byref(p_dw), ctypes.byref(p_cov),
                 stats_nodw.ctypes.data_as(_c_float_p),
                 stats_dw.ctypes.data_as(_c_float_p),
                 stats_cov_arr.ctypes.data_as(_c_float_p),
             )
             if rc != 0:
-                raise RuntimeError(f"ngmc_session_stage3_reconstruct_pinned failed: rc={rc}")
+                raise RuntimeError(f"ngmc_session_stage3_reconstruct_pinned_ex failed: rc={rc}")
 
             n_pix = self.ny * self.nx
             out_nodw = np.ctypeslib.as_array(p_nodw, shape=(n_pix,)).reshape((self.ny, self.nx))
@@ -1485,10 +1559,10 @@ class MovieSession:
             out_dw = np.empty((self.ny, self.nx), dtype=np.float32)
             rc = self.backend.lib.ngmc_session_stage3_reconstruct_ex(
                 ctypes.c_void_p(self.ptr),
-                np.ascontiguousarray(c0y_arr, dtype=np.int32).ctypes.data_as(_c_int_p),
-                np.ascontiguousarray(c0x_arr, dtype=np.int32).ctypes.data_as(_c_int_p),
+                c0y_i32.ctypes.data_as(_c_int_p),
+                c0x_i32.ctypes.data_as(_c_int_p),
                 n_tiles,
-                np.ascontiguousarray(syn_win, dtype=np.float32).ctypes.data_as(_c_float_p),
+                syn_f32.ctypes.data_as(_c_float_p),
                 _c_float_p(),  # reuse cached d_s3_H_dose
                 u_int.ctypes.data_as(_c_int_p),
                 u_frac.ctypes.data_as(_c_float_p),

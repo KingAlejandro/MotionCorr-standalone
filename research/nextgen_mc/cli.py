@@ -83,7 +83,7 @@ def _write_movie_outputs(
     if micrograph_dw is not None and dose_weighting:
         writer(outdir / (f"{stem}.mrc" if write_relion_star else f"{stem}_DW.mrc"), micrograph_dw, pixel_size=pixel_size, stats=st.get("dw"))
     if micrograph_nodw is not None and (save_noDW or not dose_weighting):
-        writer(outdir / (f"{stem}_noDW.mrc" if write_relion_star else f"{stem}.mrc"), micrograph_nodw, pixel_size=pixel_size, stats=st.get("nodw"))
+        writer(outdir / (f"{stem}_noDW.mrc" if write_relion_star and dose_weighting else f"{stem}.mrc"), micrograph_nodw, pixel_size=pixel_size, stats=st.get("nodw"))
     if coverage_mask is not None:
         writer(outdir / f"{stem}_coverage.mrc", coverage_mask, pixel_size=pixel_size, stats=st.get("cov"))
     writer(outdir / f"{stem}_Bmot.mrc", b_mot_grid, pixel_size=pixel_size, stats=None)
@@ -377,7 +377,7 @@ def run_movie_batch_cuda(
                 star_entries.append(_write_relion_metadata(
                     outdir, stem, mpath, basis, theta, movie_apix, voltage,
                     dose_per_frame, pre_exposure, gain_path, cfg.output_gauge,
-                    save_noDW, rec,
+                    save_noDW and cfg.do_dose_weighting, rec,
                 ))
                 (outdir / f"{stem}_nextgen.json").write_text(json.dumps(rec, indent=2) + "\n")
             write_corrected_micrographs_star(
@@ -510,7 +510,7 @@ def main() -> None:
             star_entries.append(_write_relion_metadata(
                 args.outdir, stem, mpath, res.basis, res.stage2.theta, movie.pixel_size, movie.voltage,
                 movie.dose_per_frame, movie.pre_exposure, eff_gain, args.gauge,
-                args.save_noDW, rec,
+                args.save_noDW and args.dose_weighting, rec,
             ))
 
         rec["io_sec"] = t_io

@@ -598,6 +598,16 @@ class TestNextGenMC(unittest.TestCase):
                     before, _ = read_mrc(outdir / original)
                     after, _ = read_mrc(star_out / emitted)
                     np.testing.assert_allclose(after, before, rtol=3e-5, atol=3e-5)
+            from dataclasses import replace
+            no_dw = tdp / "no_dw"
+            run_movie_batch_cuda(
+                movie_paths[:1], no_dw, replace(cfg_gpu, do_dose_weighting=False),
+                .885, 300., 1.2, save_noDW=True, quiet=True, write_relion_star=True,
+            )
+            self.assertTrue((no_dw / "movie.mrc").is_file())
+            self.assertFalse((no_dw / "movie_noDW.mrc").exists())
+            self.assertIn(str((no_dw / "movie.mrc").resolve()),
+                          (no_dw / "corrected_micrographs.star").read_text())
             sl = np.s_[16:-16, 16:-16]
             for idx, ref in enumerate(cpu_refs):
                 dw_path = outdir / f"s0{idx}_movie_DW.mrc"

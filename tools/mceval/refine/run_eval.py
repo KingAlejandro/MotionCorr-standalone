@@ -1182,7 +1182,8 @@ def render_scoreboard_md(res: Dict[str, Any], scratch: Path) -> str:
         if "rho" in cv:
             zstr = f"{cv['z_vs_1']:+.2f}" if cv["z_vs_1"] is not None else "—"
             status = "PASS" if cv["pass"] else "FAIL"
-            lines.append(f"| `{cname}` | {cv['criterion']} | {cv['rho']:.4f} ± {cv['se']:.4f} | {zstr} | {status} |")
+            criterion = cv['criterion'].replace('|', r'\|')
+            lines.append(f"| `{cname}` | {criterion} | {cv['rho']:.4f} ± {cv['se']:.4f} | {zstr} | {status} |")
         else:
             lines.append(f"| `{cname}` | — | — | — | FAIL ({cv.get('error', 'missing')}) |")
 

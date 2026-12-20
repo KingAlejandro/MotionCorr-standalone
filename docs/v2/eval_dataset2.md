@@ -5,8 +5,16 @@
 **Primary comparison PENDING: fixed v2 versus diagnostic-selected grouped v1.**
 The fair baseline uses `--group_frames 4`, selected only from v1 local-trajectory
 diagnostics: valid fits on 5/5 probes versus 3/5 with grouping 3. The probes are
-indices 0, 1, 3, 5 and 63. The grouped arm and its three paired refinements are
-being produced. The ungrouped-v1 comparison is secondary.
+indices 0, 1, 3, 5 and 63. The grouped correction arm is complete, with **1/64
+local-fit fallbacks versus 42/64** for ungrouped v1. Its three paired refinements
+are running. The ungrouped-v1 comparison is secondary.
+
+The completed secondary comparison gives fixed-v2/default-v1 **ρ = 1.7193 ±
+0.0254 SD** over three paired seeds; 64-fold LOMO gives **1.8158 ± 0.1646 SE**.
+All required controls pass their unchanged gates: null LOMO 0.9991 ± 0.0025
+(z = −0.36), 20% noise 0.8200 ± 0.0365 (z = −4.93); 5% noise is reported as
+0.9430 ± 0.0239 (z = −2.38). These do not establish the pending fair-baseline
+headline. The completed five-arm ledger is [results.json](eval_dataset2_20261220/results.json).
 
 **FAIL for the unfixed v2 defaults on this K3 set.** Across 64 movies,
 CTFFIND's mean fit limit is **23.73 Å for v2 versus 3.52 Å for v1** (mean
@@ -54,7 +62,8 @@ retained outputs; it did not score against hidden truth. Receipts:
 [native tests](eval_dataset2_20261220/failure_native_integration.log).
 
 The experiment uses 64 movies and 3,365 deposited particles. Downloaded movie
-payload is 20.143 GB (plus gain, coordinates and reference). The fixed v2 arm
+payload is 20.143 GB (plus gain, coordinates and reference), with URL/byte/hash
+receipts in [input_checksums.json](eval_dataset2_20261220/input_checksums.json). The fixed v2 arm
 is versioned separately as `v2_capture_fix` (engine `288e6381`); unfixed outputs
 and failures remain retained. Its 64 movies use group sizes 4, 8 or 16; the
 complete per-movie receipt is
@@ -205,6 +214,8 @@ frozen before any grouped-v1 refinement. The eight completed group-3 movies are
 retained as `v1_group3_partial`, calibration only; they are not a scored arm.
 Receipts: [choice](eval_dataset2_20261220/grouping_choice.json) and
 [initial tie](eval_dataset2_20261220/grouping_choice_initial3.json).
+Full production has 63/64 valid local fits; the remaining fallback is retained
+in the 64-movie arm, without further grouping selection or quality filtering.
 
 Grouped-v1 uses the same 64 movies, deposited particle set, per-arm CTFFIND,
 extraction, mask and paired seed→GPU mapping. The primary contrast is fixed v2

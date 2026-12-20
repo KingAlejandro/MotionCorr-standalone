@@ -1,0 +1,109 @@
+test_cpu_three_movie_batch_retains_neighbours_and_star_census (test_capture_failures.TestCaptureFailures.test_cpu_three_movie_batch_retains_neighbours_and_star_census) ... [nextgen_mc:cpu] first.mrcs: compute=1.276s wall=1.296s iters=8 conv=True(rel_obj_tol) alpha=5e+03 B_mot=0.012 A^2
+[nextgen_mc:cpu] last.mrcs: compute=1.251s wall=1.265s iters=8 conv=True(rel_obj_tol) alpha=5e+03 B_mot=0.012 A^2
+[nextgen_mc:cpu] first.mrcs: compute=1.087s wall=1.100s iters=8 conv=True(rel_obj_tol) alpha=5e+03 B_mot=0.012 A^2
+[nextgen_mc:WARNING] /tmp/tmp7q8dtgja/noise.mrcs: Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling; no corrected output; see failed_movies.json
+[nextgen_mc:cpu] last.mrcs: compute=1.064s wall=1.078s iters=8 conv=True(rel_obj_tol) alpha=5e+03 B_mot=0.012 A^2
+ok
+test_native_prefetched_batch_retains_neighbours (test_capture_failures.TestCaptureFailures.test_native_prefetched_batch_retains_neighbours) ... [nextgen_mc:WARNING] /tmp/tmpqmdzcpx7/noise.mrcs: Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling; no corrected output; see failed_movies.json
+[nextgen_mc:WARNING] /tmp/tmpqmdzcpx7/noise.mrcs: Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling; no corrected output; see failed_movies.json
+ok
+test_noise_only_cli_records_failure_and_exits_nonzero (test_capture_failures.TestCaptureFailures.test_noise_only_cli_records_failure_and_exits_nonzero) ... [nextgen_mc:WARNING] /tmp/tmpl27k7hem/noise.mrcs: Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling; no corrected output; see failed_movies.json
+ok
+test_low_dose_many_frame_known_motion (test_low_snr_capture.TestLowSNRCapture.test_low_dose_many_frame_known_motion) ... ok
+test_weak_zero_motion_does_not_capture_noise_peaks (test_low_snr_capture.TestLowSNRCapture.test_weak_zero_motion_does_not_capture_noise_peaks) ... ok
+test_analytic_gradient_matches_finite_difference (test_nextgen_mc.TestNextGenMC.test_analytic_gradient_matches_finite_difference) ... ok
+test_basis_centroid_gauge_and_orthonormality (test_nextgen_mc.TestNextGenMC.test_basis_centroid_gauge_and_orthonormality) ... ok
+test_cuda_parity_if_available (test_nextgen_mc.TestNextGenMC.test_cuda_parity_if_available)
+If libnextgen_mc_cuda.so is built, verify CPU fp64 oracle vs CUDA parity. ... ok
+test_fixed_pattern_removal (test_nextgen_mc.TestNextGenMC.test_fixed_pattern_removal)
+Static detector stripes on a moving movie must be isolated and removed. ... ok
+test_gpu_hot_pixel_clean_matches_cpu (test_nextgen_mc.TestNextGenMC.test_gpu_hot_pixel_clean_matches_cpu)
+GPU radix-median hot-pixel cleaning must match CPU clean_hot_pixels exactly. ... ok
+test_large_drift_capture_exceeding_search_range_50 (test_nextgen_mc.TestNextGenMC.test_large_drift_capture_exceeding_search_range_50)
+Stage 0 must capture >70 px drift where MotionCorr search_range=50 fails. ... ok
+test_native_ingest_rejects_multisample_tiff (test_nextgen_mc.TestNextGenMC.test_native_ingest_rejects_multisample_tiff)
+An RGB (SamplesPerPixel=3) TIFF must fail, not decode channels into rows. ... ok
+test_native_ingest_tiff_and_mrc_equivalence (test_nextgen_mc.TestNextGenMC.test_native_ingest_tiff_and_mrc_equivalence)
+Native C++ TIFF (uncompressed, deflate, LZW) & MRC (modes 0/1/2/6) ingest ... ok
+test_odd_height_fixed_pattern_cuda_matches_numpy (test_nextgen_mc.TestNextGenMC.test_odd_height_fixed_pattern_cuda_matches_numpy)
+Odd heights: the CUDA fixed-pattern separation must use NumPy's frequency signs. ... ok
+test_output_stems_never_collide (test_nextgen_mc.TestNextGenMC.test_output_stems_never_collide)
+Distinct movies must get distinct output stems, including a/movie vs a_movie. ... ok
+test_resident_batch_driver_overlapped_parity (test_nextgen_mc.TestNextGenMC.test_resident_batch_driver_overlapped_parity)
+Multi-movie overlapped CUDA driver (prefetch + async H2D + fast MRC write + ... ok
+test_stage0_cuda_matches_numpy (test_nextgen_mc.TestNextGenMC.test_stage0_cuda_matches_numpy)
+Full GPU Stage 0 (pairwise + fine LOO Fourier refine) must match NumPy Stage 0. ... ok
+test_stage0_resident_odd_width_falls_back_to_host (test_nextgen_mc.TestNextGenMC.test_stage0_resident_odd_width_falls_back_to_host)
+ds == 1 with odd width cannot use resident Stage 0; frames=None must still work. ... ok
+test_stage3_single_pass_nyquist_mtf (test_nextgen_mc.TestNextGenMC.test_stage3_single_pass_nyquist_mtf)
+Stage 3 tiled Fourier warp must preserve high-k amplitude (MTF ~ 1.0). ... ok
+test_zero_motion_negative_control (test_nextgen_mc.TestNextGenMC.test_zero_motion_negative_control)
+Zero-motion noisy movie must produce ~0 motion (within CRLB) and zero fixed-pattern bias. ... ok
+test_boundary_ring_threshold_tie_cpu_gpu_agree (test_v2_engine.TestV2Engine.test_boundary_ring_threshold_tie_cpu_gpu_agree)
+Integer-count ring exactly at q25 == 16 over 49 frames must pass the >= 16 guard. ... ok
+test_cpu_vs_gpu_raw_defect_detection_parity_low_dose_cluster (test_v2_engine.TestV2Engine.test_cpu_vs_gpu_raw_defect_detection_parity_low_dose_cluster)
+Review #4: CPU and GPU-resident raw detection must agree on 0.8-count + 400-px cluster. ... ok
+test_cuda_parity_with_defects (test_v2_engine.TestV2Engine.test_cuda_parity_with_defects)
+CPU fp64 vs CUDA parity must hold with defect masking and convergence criterion. ... ok
+test_dead_cluster_anchoring_eliminated_known_drift (test_v2_engine.TestV2Engine.test_dead_cluster_anchoring_eliminated_known_drift)
+Known-drift movie with K2-like dead cluster: unmasked anchors toward 0, masked recovers truth. ... Stage 3 max intra-tile displacement spread 15.979 px exceeds 0.55 px threshold (fft_size=384, pad=32, core=320); high-k strain attenuation possible. Use --stage3_adaptive_tiles to shrink tile cores.
+ok
+test_dead_cluster_in_bright_bg_is_masked (test_v2_engine.TestV2Engine.test_dead_cluster_in_bright_bg_is_masked)
+Re-review #1 contrast: same 20x20 geometry as a real dead cluster inside lambda=20 must be masked. ... ok
+test_dead_cluster_zero_motion_control (test_v2_engine.TestV2Engine.test_dead_cluster_zero_motion_control)
+Zero-motion movie with K2-like dead cluster must stay near zero without false FP. ... ok
+test_defect_overflow_is_per_class_not_cancelling_dead_pixels (test_v2_engine.TestV2Engine.test_defect_overflow_is_per_class_not_cancelling_dead_pixels)
+Review #1: large hot-pixel count must never cancel dead or gain<=0 repairs. ... ok
+test_detect_defect_mask_catches_gain_zero_and_all_zero_cluster (test_v2_engine.TestV2Engine.test_detect_defect_mask_catches_gain_zero_and_all_zero_cluster) ... ok
+test_detect_defect_mask_poisson_guard_low_dose (test_v2_engine.TestV2Engine.test_detect_defect_mask_poisson_guard_low_dose)
+Ultra-low-dose counting movie must not falsely flag valid Poisson zeros. ... ok
+test_dim_patch_in_bright_bg_not_masked (test_v2_engine.TestV2Engine.test_dim_patch_in_bright_bg_not_masked)
+Re-review #1: 20x20 valid patch at lambda=0.05 inside lambda=20 bg must not be masked. ... ok
+test_dim_patch_not_falsely_masked_as_dead (test_v2_engine.TestV2Engine.test_dim_patch_not_falsely_masked_as_dead)
+Review #2: local Poisson guard must not mask a dim 20x20 patch at lambda=0.05. ... ok
+test_gain_refinement_unique_stems_no_collision (test_v2_engine.TestV2Engine.test_gain_refinement_unique_stems_no_collision)
+Review #3: a/movie.mrcs and b/movie.mrcs must not collide in LOO gain cache/keys. ... ok
+test_gpu_resident_dead_cluster_inpaint (test_v2_engine.TestV2Engine.test_gpu_resident_dead_cluster_inpaint)
+Resident #320 GPU defect path must detect and inpaint K2-like all-zero dead clusters. ... ok
+test_hessian_exact_for_tiny_weight_variation (test_v2_engine.TestV2Engine.test_hessian_exact_for_tiny_weight_variation)
+Re-review #3: tiny weight variations (1e-13..1e-11) must not be dropped by a tolerance. ... ok
+test_inpaint_defects_preserves_gradient_and_valid_pixels (test_v2_engine.TestV2Engine.test_inpaint_defects_preserves_gradient_and_valid_pixels) ... ok
+test_intratile_spread_affine_analytic_and_adaptive_tiles (test_v2_engine.TestV2Engine.test_intratile_spread_affine_analytic_and_adaptive_tiles)
+Diagnostic must match analytic affine spread and adaptive tiles must restore high-k transfer. ... ok
+test_large_nan_block_no_nonfinite_survives_gpu (test_v2_engine.TestV2Engine.test_large_nan_block_no_nonfinite_survives_gpu)
+Re-review #2: central 300x300 NaN block (> 2*128 peel rings) must leave zero non-finite pixels. ... ok
+test_native_batch_passes_defect_mask_to_stage1 (test_v2_engine.TestV2Engine.test_native_batch_passes_defect_mask_to_stage1)
+Review #5: run_movie_batch_cuda must pass session defect_mask so tile_valid_frac < 1. ... [nextgen_mc:cuda] m1.mrcs: compute=0.093s io=0.000s wall=0.093s iters=7 alpha=5e+03 B_mot=0.084 A^2
+ok
+test_radial_gate_boundary_and_empty_shell (test_v2_engine.TestV2Engine.test_radial_gate_boundary_and_empty_shell)
+Verify radial_gate='auto' turns on at n_frames=10 and off at n_frames=11, and handles empty shells. ... ok
+test_relion_star_and_mrc_roundtrip (test_v2_engine.TestV2Engine.test_relion_star_and_mrc_roundtrip)
+Written RELION motion STAR must parse cleanly and match polynomial fit. ... ok
+test_spatial_warp_attribution_helper (test_v2_engine.TestV2Engine.test_spatial_warp_attribution_helper)
+Sanity check: ng_field+cubic retains more high-k power than ng_field+bilinear. ... ok
+test_stage2_convergence_criterion (test_v2_engine.TestV2Engine.test_stage2_convergence_criterion)
+Steep early-jump radial motion must converge under tolerance criterion. ... ok
+test_stage2_lm_damping_exhaustion_reports_not_converged (test_v2_engine.TestV2Engine.test_stage2_lm_damping_exhaustion_reports_not_converged)
+Review #6: exhausting LM damping must report converged=False, stop_reason='stalled'. ... ok
+test_tile_valid_fraction_excludes_corrupted_tiles (test_v2_engine.TestV2Engine.test_tile_valid_fraction_excludes_corrupted_tiles) ... ok
+
+----------------------------------------------------------------------
+Ran 44 tests in 28.337s
+
+OK
+test_cpu_three_movie_batch_retains_neighbours_and_star_census (research.nextgen_mc.tests.test_capture_failures.TestCaptureFailures.test_cpu_three_movie_batch_retains_neighbours_and_star_census) ... [nextgen_mc:cpu] first.mrcs: compute=1.071s wall=1.087s iters=8 conv=True(rel_obj_tol) alpha=5e+03 B_mot=0.012 A^2
+[nextgen_mc:cpu] last.mrcs: compute=1.061s wall=1.075s iters=8 conv=True(rel_obj_tol) alpha=5e+03 B_mot=0.012 A^2
+[nextgen_mc:cpu] first.mrcs: compute=1.060s wall=1.073s iters=8 conv=True(rel_obj_tol) alpha=5e+03 B_mot=0.012 A^2
+[nextgen_mc:WARNING] /tmp/tmpuy1iyspa/noise.mrcs: Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling; no corrected output; see failed_movies.json
+[nextgen_mc:cpu] last.mrcs: compute=1.057s wall=1.072s iters=8 conv=True(rel_obj_tol) alpha=5e+03 B_mot=0.012 A^2
+ok
+test_native_prefetched_batch_retains_neighbours (research.nextgen_mc.tests.test_capture_failures.TestCaptureFailures.test_native_prefetched_batch_retains_neighbours) ... [nextgen_mc:WARNING] /tmp/tmp4veqz89j/noise.mrcs: Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling; no corrected output; see failed_movies.json
+[nextgen_mc:WARNING] /tmp/tmp4veqz89j/noise.mrcs: Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling; no corrected output; see failed_movies.json
+ok
+test_noise_only_cli_records_failure_and_exits_nonzero (research.nextgen_mc.tests.test_capture_failures.TestCaptureFailures.test_noise_only_cli_records_failure_and_exits_nonzero) ... [nextgen_mc:WARNING] /tmp/tmp8vr09ek6/noise.mrcs: Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling; no corrected output; see failed_movies.json
+ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 6.446s
+
+OK

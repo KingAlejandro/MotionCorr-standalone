@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -24,6 +25,43 @@ from .pipeline import (
     run_motion_correction,
     run_motion_correction_on_session,
 )
+from .stage0_global import Stage0CaptureError
+
+
+def _record_capture_failure(outdir, stem, movie, error):
+    """Publish an explicit exclusion, preserving stale outputs in quarantine."""
+    quarantined = []
+    paths = [outdir / (stem + suffix) for suffix in
+             ('.mrc', '_DW.mrc', '_noDW.mrc', '_coverage.mrc', '_Bmot.mrc', '.star')]
+    paths.append(outdir / 'corrected_micrographs.star')
+    for path in paths:
+        if path.exists() and path.resolve() != Path(movie).resolve():
+            target = outdir / 'failed_outputs' / f'{stem}_{time.time_ns()}' / path.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(target)
+            quarantined.append(str(target))
+    record = dict(movie=str(movie), status='failed', stage0_capture='incoherent',
+                  stage0_diagnostics=error.diagnostics, error=str(error),
+                  quarantined_outputs=quarantined)
+    (outdir / f'{stem}_nextgen.json').write_text(json.dumps(record, indent=2) + '\n')
+    print(f'[nextgen_mc:WARNING] {movie}: {error}; no corrected output; see failed_movies.json',
+          file=sys.stderr, flush=True)
+    return record
+
+
+def _write_run_records(outdir, records):
+    (outdir / 'run_summary.json').write_text(json.dumps(records, indent=2) + '\n')
+    failed = [r for r in records if r.get('status') == 'failed']
+    (outdir / 'failed_movies.json').write_text(json.dumps(failed, indent=2) + '\n')
+    star = outdir / 'corrected_micrographs.star'
+    if failed and star.exists():
+        with star.open('a') as handle:
+            handle.write('\n# Excluded movies and residual diagnostics: failed_movies.json\n')
+
+
+def _exit_if_all_failed(records):
+    if records and all(r.get('status') == 'failed' for r in records):
+        raise SystemExit(1)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -274,19 +312,25 @@ def run_movie_batch_cuda(
                 defect_stats = session.get_defect_stats()
                 if defect_stats["n_total"] > 0:
                     defect_mask = session.get_defect_coords()
-            res = run_motion_correction_on_session(
-                session=session,
-                pixel_size=movie_apix,
-                voltage=voltage,
-                dose_per_frame=dose_per_frame,
-                pre_exposure=pre_exposure,
-                config=cfg,
-                upload_sec=t_upload,
-                frames=None,
-                defect_mask=defect_mask,
-                on_before_stage2=_kick_next_async_h2d if _next_is_mrc else None,
-                on_before_stage3=_kick_next_async_h2d if _next_is_other else None,
-            )
+            try:
+                res = run_motion_correction_on_session(
+                    session=session,
+                    pixel_size=movie_apix,
+                    voltage=voltage,
+                    dose_per_frame=dose_per_frame,
+                    pre_exposure=pre_exposure,
+                    config=cfg,
+                    upload_sec=t_upload,
+                    frames=None,
+                    defect_mask=defect_mask,
+                    on_before_stage2=_kick_next_async_h2d if _next_is_mrc else None,
+                    on_before_stage3=_kick_next_async_h2d if _next_is_other else None,
+                )
+            except Stage0CaptureError as error:
+                record = _record_capture_failure(outdir, out_stems[idx], mpath, error)
+                records.append(record)
+                _write_run_records(outdir, records)
+                continue
 
             # 5. Enqueue bounded async output writes (max 2 in flight)
             rec = res.summary_dict()
@@ -333,7 +377,7 @@ def run_movie_batch_cuda(
         while pending_writes:
             pending_writes.popleft().result()
 
-        (outdir / "run_summary.json").write_text(json.dumps(records, indent=2) + "\n")
+        _write_run_records(outdir, records)
         return records
     finally:
         if prefetch_in_flight:
@@ -385,7 +429,7 @@ def main() -> None:
         from .cuda.wrapper import get_cuda_backend
 
         if get_cuda_backend(device_id=cfg.device_id) is not None:
-            run_movie_batch_cuda(
+            records = run_movie_batch_cuda(
                 movie_paths=movie_paths,
                 outdir=args.outdir,
                 cfg=cfg,
@@ -401,6 +445,7 @@ def main() -> None:
                 ingest_threads=args.ingest_threads,
                 enable_prefetch=not args.no_prefetch,
             )
+            _exit_if_all_failed(records)
             return
 
     # Single-movie / RELION STAR / LOO-gain path (still uses CUDA if enabled).
@@ -435,7 +480,12 @@ def main() -> None:
             use_native=False,
         )
         t_io = time.perf_counter() - t0
-        res = run_motion_correction(movie, cfg)
+        try:
+            res = run_motion_correction(movie, cfg)
+        except Stage0CaptureError as error:
+            records.append(_record_capture_failure(args.outdir, stem, mpath, error))
+            _write_run_records(args.outdir, records)
+            continue
 
         dw_path = args.outdir / (f"{stem}_DW.mrc" if not args.write_relion_star else f"{stem}.mrc")
         nodw_path = args.outdir / (f"{stem}.mrc" if not args.write_relion_star else f"{stem}_noDW.mrc")
@@ -511,7 +561,8 @@ def main() -> None:
             voltage=voltage,
         )
 
-    (args.outdir / "run_summary.json").write_text(json.dumps(records, indent=2) + "\n")
+    _write_run_records(args.outdir, records)
+    _exit_if_all_failed(records)
 
 
 if __name__ == "__main__":

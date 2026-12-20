@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import subprocess
 import numpy as np
 from .dataset2_download import ROOT, quiet_wait
 from .dataset2_prepare import prepare_movie, ANGPIX
@@ -44,6 +45,25 @@ def diagnose():
         folder = ROOT/'diagnose_fixed'/f'movie{i:02d}'
         run_v2(stack, folder, False)
         stack.unlink()
+
+
+def ctf():
+    """Same CTFFIND inputs as the retained causal ablation, on fixed probes."""
+    from concurrent.futures import ThreadPoolExecutor
+    sif='/home/alex/relion-container-tests/sifs/relion-5.1.0-cuda12.8-sm80-full-plus-tomo-r2.sif'
+    output=ROOT/'diagnose_fixed/ctf';output.mkdir(exist_ok=True)
+    def run(index):
+        quiet_wait();source=ROOT/'diagnose_fixed'/f'movie{index:02d}/noDW.mrc'
+        target=output/f'movie{index:02d}.ctf'
+        stdin='\n'.join([str(source),str(target),'.7988','300','2.7','.1','512','30','5','2000','15000','500','no','no','yes','100','no','no','no'])+'\n'
+        command=['taskset','-c','72-119','apptainer','exec','--cleanenv','--env','OMP_NUM_THREADS=8',
+                 '--bind',str(ROOT)+':'+str(ROOT),sif,'/usr/local/bin/ctffind']
+        with (output/f'movie{index:02d}.log').open('w') as log:
+            subprocess.run(command,input=stdin,text=True,stdout=log,stderr=subprocess.STDOUT,check=True)
+        row=[x for x in target.with_suffix('.txt').read_text().splitlines() if x and not x.startswith('#')][-1].split()
+        return dict(movie=index,CC=float(row[5]),maxres_A=float(row[6]))
+    with ThreadPoolExecutor(max_workers=3) as pool:records=list(pool.map(run,[0,3,63]))
+    save(ROOT/'diagnose_fixed/ctf.json',records);print('FIXED_CTF',records,flush=True)
 
 
 def census(split):
@@ -137,8 +157,8 @@ def truth():
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--mode',choices=['diagnose','census','truth'],required=True)
+    p=argparse.ArgumentParser();p.add_argument('--mode',choices=['diagnose','census','truth','ctf'],required=True)
     p.add_argument('--split',choices=['dev','test'],default='dev');a=p.parse_args()
-    {'diagnose':diagnose,'census':lambda:census(a.split),'truth':truth}[a.mode]()
+    {'diagnose':diagnose,'census':lambda:census(a.split),'truth':truth,'ctf':ctf}[a.mode]()
 
 if __name__=='__main__':main()

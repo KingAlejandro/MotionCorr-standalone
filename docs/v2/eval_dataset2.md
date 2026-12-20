@@ -23,11 +23,28 @@ The new independent #319 Poisson known-motion regression (76 frames,
 deformation) changes Stage 0 RMS error from **74.34 px to 0.402 px**, using groups
 of four; maximum error falls from 152.98 to 0.773 px. A weak zero-motion regression
 also fails before the fix. The existing 78 px drift test passes. Local regression
-and benchmark tests: **25 PASS**. Native GPU tests, the full-geometry synthetic
-check, trigger counts on 24 tutorial/24 DEV/36 TEST/64 K3 movies, tutorial payload
-parity ≤3e-5, and fixed-arm refinements remain **PENDING**. TEST has not been
-rescored for this fix. If any census trigger fires, DEV must be scored first and
-TEST scored once as the fourth evaluation, explicitly recorded.
+and benchmark tests: **25 PASS**; expanded native engine suite: **44 PASS, no
+skips**. The full K3 geometry/dose synthetic probe (2046 × 2880 × 76,
+texture RMS 0.01, the same independent generator) reduces Stage 0 RMS error
+**420.87 → 0.851 px**, maximum 790.68 → 1.773 px, using groups of eight. The
+remaining subpixel/early-frame error is retained, not presented as exact recovery.
+
+| Set | Pooling trigger | Incoherent capture failures | Output comparison |
+| --- | ---: | ---: | --- |
+| Tutorial | 0/24 | 0/24 | 48 payloads: maximum relRMSE 1.9974e-8 against `v2_candidate3` |
+| DEV census | 0/24 | 0/24 | Stage 0 exactly unchanged; maximum payload relRMSE 1.9190e-8 against `final_truth/dev` |
+| TEST census | 0/36 | 0/36 | Stage 0 exactly unchanged; maximum payload relRMSE 2.1153e-8 against `final_truth/test` |
+| K3 diagnostic movies | 3/3 | 0/3 | All use groups of four; CTF fits 3.31–3.52 Å |
+| Full K3 subset | PENDING/64 | PENDING/64 | Versioned fixed arm pending |
+
+The tutorial's unfixed repeat floor is 1.9984e-8; the strict acceptance limit
+remains **3e-5**. No trigger fired on either synthetic census, so **no fourth
+TEST scoring was performed**. Census execution compared numerical outputs with
+retained outputs; it did not score against hidden truth. Receipts:
+[census](eval_dataset2_20261220/capture_census.json),
+[tutorial parity](eval_dataset2_20261220/tutorial_capture_parity.json),
+[matched truth](eval_dataset2_20261220/matched_truth_capture.json),
+[native tests](eval_dataset2_20261220/failure_native_integration.log).
 
 The experiment uses 64 movies and 3,365 deposited particles. Downloaded movie
 payload is 20.143 GB (plus gain, coordinates and reference). The fixed v2 arm
@@ -66,6 +83,39 @@ all v2 Stage 1/2/3 settings: the final path becomes 39.7 pixels, stops by
 reaches CC 0.1602 and 3.32 Å. These are diagnostic initialisations, not benchmark
 arms. The weak 4.32 Å reported with `skip_defect` does not establish recovery:
 its CC remains 0.0417 and its trajectory is still catastrophically wrong.
+
+## Unalignable movies and batch behaviour
+
+An incoherent graph after every permitted pooling attempt produces **no corrected
+micrograph or motion STAR**. A dedicated `Stage0CaptureError` carries the pyramid
+factor, residual limit and residual for each attempted group size. Both CLI paths
+catch this per movie, write `<stem>_nextgen.json` with `status: failed` and
+`stage0_capture: incoherent`, print a warning and retain an explicit
+`failed_movies.json`. A mixed batch continues; the CLI exits nonzero only when
+all input movies fail capture. Other fatal errors retain their existing handling.
+
+Successful movies alone enter `corrected_micrographs.star`; the STAR points
+readers to the explicit failure list. Prior same-stem outputs and prior dataset
+STARs are moved to `failed_outputs/` on failure so a rerun cannot reuse stale
+results. This preserves evidence while avoiding invented trajectories for an
+unalignable movie. It is an intentional change to failure/publication behaviour.
+
+Tests cover a pure-noise movie alone and a three-movie batch with noise in the
+middle, on CPU and native CUDA. The two neighbours match their single-movie DW
+and noDW payloads within 3e-5. A temporary three-way CLI merge with polishing
+PR #325 head `39896ff4` also passes all three failure tests, including the
+resident batch STAR census: two valid entries and no dangling failed motion STAR.
+That merge has one conflict: retain #325's successful `star_models` emission,
+then call `_write_run_records`. The exception `continue` precedes
+`star_models.append`, so failed movies never reach its deferred STAR writer.
+
+Exact CLI hunks owned here: `sys`/exception imports; three failure/manifest/exit
+helpers; a `Stage0CaptureError` catch around each pipeline call; the final batch
+manifest call; and CLI exit handling. #325 owns motion-STAR emission and #327
+owns performance changes. The existing mask-transport test now supplies stationary
+texture, because a pure noise-only movie is deliberately unalignable; its dead
+cluster and all mask assertions remain unchanged. Initial harness/import and
+noise-only fixture failures remain in the remote logs and are not counted as passes.
 
 ## Dataset and design
 
@@ -181,13 +231,20 @@ SIF whose hash is given above. The supplied v1 executable path is recorded in
    gain, coordinates, acquisition notes and EMD-30686 reference.
 4. Run `python -m tools.mceval.refine.dataset2_prepare` to build the shared
    coordinates, low-resolution reference, mask and `protocol.json`.
-5. Run `python -m tools.mceval.refine.dataset2_produce` for all five arms.
+5. Run `python -m tools.mceval.refine.dataset2_produce` for the original five arms.
    It keeps one expanded movie at a time and alternates correction arm order.
-6. Run `python -m tools.mceval.refine.dataset2_evaluate` for per-arm CTF/extraction,
+6. Export this branch into a separate `candidate/` directory, keeping the pinned CUDA library.
+   Run `dataset2_validate_capture --mode diagnose`, `--mode ctf`, `--mode truth`,
+   `--mode census --split dev` and `--mode census --split test`, then
+   `dataset2_tutorial_parity`. Run the native engine suite including
+   `test_low_snr_capture` and `test_capture_failures`. Only after those gates pass,
+   run `python -m tools.mceval.refine.dataset2_produce_fixed`; it records a separate
+   `v2_capture_fix` arm and preserves the unfixed `v2` arm.
+7. Run `python -m tools.mceval.refine.dataset2_evaluate --v2-arm v2_capture_fix` for per-arm CTF/extraction,
    paired seeds, LOMO and analysis. It may be started earlier and waits for all
    five provenance files. `dataset2_ingest_null` and `dataset2_checks` reproduce
    the supplementary orientation/preprocessing checks.
-7. Tests: `python -m unittest tools.mceval.refine.test_refine_metrics tools.mceval.refine.test_protocol tools.mceval.refine.test_dataset2_prepare -v`.
+8. Benchmark tests: `python -m unittest tools.mceval.refine.test_refine_metrics tools.mceval.refine.test_protocol tools.mceval.refine.test_dataset2_prepare -v`.
 
 Launch each long remote job detached, for example:
 
@@ -223,8 +280,8 @@ and an over-blurred starting reference. The Gaussian-reference pilot reached
 around 10.2 Å on the full v1 set (seeds 101 and 202); those owned jobs were
 stopped and retained as `*_ini50_partial`, before any v2 refinement. The final
 common protocol uses a 20 Å cutoff/start to retain apoferritin orientational
-detail, still entirely outside the 8–2.5 Å endpoint band. Neither engine nor any
-scoring threshold was tuned. These attempts are excluded from the final census. These are benchmark setup failures, not
+detail, still entirely outside the 8–2.5 Å endpoint band. These starting-reference repairs did not change the engines or scoring thresholds.
+The later Stage 0 robustness fix is reported separately above. These attempts are excluded from the final census. These are benchmark setup failures, not
 engine results. Failed launcher/preprocessing attempts remain in remote logs.
 No failed attempt is counted as a pass or included in the final census.
 

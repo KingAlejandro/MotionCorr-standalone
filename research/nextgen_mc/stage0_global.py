@@ -15,6 +15,14 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 
+class Stage0CaptureError(RuntimeError):
+    """No consistent capture graph; callers must record this movie's failure."""
+
+    def __init__(self, diagnostics):
+        super().__init__('Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling')
+        self.diagnostics = diagnostics
+
+
 @dataclass
 class Stage0Result:
     """Output of Stage 0 global alignment."""
@@ -189,7 +197,7 @@ def _pairwise_residual(u: np.ndarray, pairs, deltas: np.ndarray) -> float:
     return max((float(np.median(r)) for r in incident if r), default=0.0)
 
 
-def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights):
+def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights, initial_residual):
     """Recover weak-frame capture by pooling adjacent frames, then interpolate.
 
     Pool only after the original graph fails its consistency check. Retain at
@@ -198,6 +206,7 @@ def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights):
     still uses every original frame, and no displacement search limit is added.
     """
     n_frames = len(ds_frames)
+    attempts = [dict(group_size=1, pairwise_residual_px=initial_residual)]
     group_size = 2
     while int(np.ceil(n_frames / group_size)) >= 4:
         starts = np.arange(0, n_frames, group_size)
@@ -210,13 +219,14 @@ def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights):
             diagnostics=diagnostics,
         )
         residual = diagnostics['pairwise_residual_px']
+        attempts.append(dict(group_size=group_size, pairwise_residual_px=residual))
         if residual <= 2.0 * ds:
             centers = (starts + stops - 1) * .5
             u = np.column_stack([np.interp(np.arange(n_frames), centers, grouped[:, k]) for k in range(2)])
             u -= np.sum(gauge_weights[:, None] * u, axis=0, keepdims=True)
             return u, n_pairs, group_size, residual
         group_size *= 2
-    raise RuntimeError('Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling')
+    raise Stage0CaptureError(dict(pyramid_factor=ds, residual_limit_px=2.0*ds, attempts=attempts))
 
 
 def _pairwise_pyramid_level(
@@ -653,7 +663,7 @@ def run_stage0_global(
             # frames and their fine-refinement workspace.
             ds_frames = cuda_backend.downsample_frames(None, ds)
             u_coarse, n_pairs, group_size, residual = _capture_temporal_groups(
-                ds_frames, ds, pixel_size, gauge_weights,
+                ds_frames, ds, pixel_size, gauge_weights, residual,
             )
         if do_fine_refine:
             u_fine, n_fine_iters = _refine_global_fourier_resident(
@@ -706,7 +716,7 @@ def run_stage0_global(
     group_size = 1
     if residual > 2.0 * ds:
         u_coarse, n_pairs, group_size, residual = _capture_temporal_groups(
-            ds_frames, ds, pixel_size, gauge_weights,
+            ds_frames, ds, pixel_size, gauge_weights, residual,
         )
 
     # Level 2: Direct continuous Fourier leave-one-out refinement (Stage 2 then

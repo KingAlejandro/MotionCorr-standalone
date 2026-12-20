@@ -2,6 +2,12 @@
 
 ## Current result
 
+**Primary comparison PENDING: fixed v2 versus diagnostic-selected grouped v1.**
+The fair baseline uses `--group_frames 4`, selected only from v1 local-trajectory
+diagnostics: valid fits on 5/5 probes versus 3/5 with grouping 3. The probes are
+indices 0, 1, 3, 5 and 63. The grouped arm and its three paired refinements are
+being produced. The ungrouped-v1 comparison is secondary.
+
 **FAIL for the unfixed v2 defaults on this K3 set.** Across 64 movies,
 CTFFIND's mean fit limit is **23.73 Å for v2 versus 3.52 Å for v1** (mean
 cross-correlation 0.0325 versus 0.1414). No useful v2 refinement was launched.
@@ -53,7 +59,7 @@ is versioned separately as `v2_capture_fix` (engine `288e6381`); unfixed outputs
 and failures remain retained. Its 64 movies use group sizes 4, 8 or 16; the
 complete per-movie receipt is
 [fixed_arm_summary.json](eval_dataset2_20261220/fixed_arm_summary.json).
-There is **no fixed-v2 refinement win/tie/loss conclusion yet**.
+There is **no fixed-v2 versus grouped-v1 win/tie/loss conclusion yet**.
 
 ## Failure localisation
 
@@ -187,6 +193,34 @@ middle and final frames match the NumPy conversion **exactly**.
   supporting the selected row order. Receipts: [ingest_null.json](eval_dataset2_20261220/ingest_null.json),
   [coordinate_orientation.json](eval_dataset2_20261220/coordinate_orientation.json).
 
+## Fair baseline selection
+
+The primary baseline is `v1_grouped`, the same pinned v1 binary and all previous
+settings plus `--group_frames 4`. Selection uses v1's own local-fit diagnostics,
+not CTF or 3D quality. Groups 3 and 4 both passed on indices 0, 3 and 63; the
+predeclared smaller-group tie-break initially selected 3. Early production exposed
+fallbacks on indices 1 and 5. Extending the same diagnostic check to those cases
+gave **3/5 valid local fits for group 3 versus 5/5 for group 4**, so group 4 was
+frozen before any grouped-v1 refinement. The eight completed group-3 movies are
+retained as `v1_group3_partial`, calibration only; they are not a scored arm.
+Receipts: [choice](eval_dataset2_20261220/grouping_choice.json) and
+[initial tie](eval_dataset2_20261220/grouping_choice_initial3.json).
+
+Grouped-v1 uses the same 64 movies, deposited particle set, per-arm CTFFIND,
+extraction, mask and paired seed→GPU mapping. The primary contrast is fixed v2
+versus grouped v1. The default-v1 contrast is secondary. Calibration controls
+remain relative to their actual unperturbed source, default v1; no control verdict
+is recalibrated against a different image arm. `dataset2_fair_metrics` reuses the
+unchanged SSNR/paired-seed/jackknife helpers; a test distinguishes the grouped
+reference from the default reference and rejects fewer than three distinct seeds.
+
+For the extra raw stream, `df` is recorded before every download batch; admission
+requires at least 15 GB free afterwards. Workspace admission reserves 10 GB for
+running map jobs within the approximately 55 GB ceiling. Raw TIFFs are deleted
+immediately after each grouped output pair is hashed. Completed validation copy
+payloads and superseded 50 Å-start iteration maps are SHA-recorded before removal;
+original reference outputs, failure STARs/logs, and the unfixed K3 sums remain.
+
 ## Refinement protocol
 
 CTFFIND 4.1.14 runs per arm on unweighted micrographs using the stock container;
@@ -255,7 +289,12 @@ SIF whose hash is given above. The supplied v1 executable path is recorded in
    paired seeds, LOMO and analysis. It may be started earlier and waits for all
    five provenance files. `dataset2_ingest_null` and `dataset2_checks` reproduce
    the supplementary orientation/preprocessing checks.
-8. Benchmark tests: `python -m unittest tools.mceval.refine.test_refine_metrics tools.mceval.refine.test_protocol tools.mceval.refine.test_dataset2_prepare -v`.
+8. Run `dataset2_grouped --mode probe`, then `--mode probe --indices 1 5 --extend`
+   to reproduce the diagnostic selection, and `--mode produce` for the final
+   grouped arm. Run `dataset2_evaluate_grouped` for its paired refinements and
+   64-fold LOMO, after the default matrix finishes. `fair_results.json` holds the
+   primary contrast; `results_with_grouped.json` keeps the six-arm calibration ledger.
+9. Benchmark tests: `python -m unittest tools.mceval.refine.test_refine_metrics tools.mceval.refine.test_protocol tools.mceval.refine.test_dataset2_prepare -v`.
 
 Launch each long remote job detached, for example:
 
@@ -270,7 +309,7 @@ Scripts wait before new work while `../eff2x/QUIET_REQUEST` exists.
 fixed-arm payload must match its original SHA-256. Network failures and their
 restarts are retained in the remote logs; they do not change the movie census. The experiment
 uses GPUs 1 and 3 only, and stays within the assigned CPU sets. Keep total scratch
-below 70 GB. LOMO removes temporary half-maps and fold postprocess maps after
+below about 55 GB, with at least 15 GB free on the shared filesystem before each download batch. LOMO removes temporary half-maps and fold postprocess maps after
 retaining FSC STARs; final micrographs and the URL/SHA-256 input manifest are retained. After all
 five arms are hash-verified, `dataset2_cleanup` removes 63 downloaded TIFFs,
 keeping movie 0 as a real-data fixture. Re-run `dataset2_download` to restore

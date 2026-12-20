@@ -627,7 +627,7 @@ def run_lomo_for_arm(
     keep_fold_stars: bool = False,
     sif: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """24-fold leave-one-movie-out jackknife using fixed poses in data_star_rel."""
+    """Leave-one-movie-out jackknife using fixed poses in data_star_rel."""
     protocol = load_protocol(scratch)
 
     proj = scratch / "proj" / arm
@@ -719,7 +719,7 @@ def run_lomo_for_arm(
         for p in work.glob("lomo_*.star"):
             p.unlink(missing_ok=True)
     wall = time.monotonic() - t0
-    print(f"[lomo] {arm}/{out_subdir}: completed all24 + 24 folds in {wall:.1f}s", flush=True)
+    print(f"[lomo] {arm}/{out_subdir}: completed full data + {len(protocol.movie_ids)} folds in {wall:.1f}s", flush=True)
     return {"arm": arm, "subdir": out_subdir, "wall_s": round(wall, 2)}
 
 

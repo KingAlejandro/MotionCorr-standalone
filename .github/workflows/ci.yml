@@ -54,6 +54,7 @@ jobs:
           research.nextgen_mc.tests.test_capture_failures.TestCaptureFailures.test_noise_only_cli_records_failure_and_exits_nonzero
           research.nextgen_mc.tests.test_capture_failures.TestCaptureFailures.test_cpu_three_movie_batch_retains_neighbours_and_star_census
           tools.mceval.refine.test_dataset2_download
+          tools.mceval.refine.test_dataset2_fair_metrics
 
       - name: Log toolchain & dependency telemetry
         run: |

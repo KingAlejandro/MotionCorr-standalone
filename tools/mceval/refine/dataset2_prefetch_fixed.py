@@ -6,14 +6,15 @@ its .part file. Every payload is checked against the original retained hash.
 from concurrent.futures import ThreadPoolExecutor
 import json
 import fcntl
+import argparse
 import time
 import subprocess
 from .dataset2_download import ROOT,fetch,quiet_wait
 from .common import sha256_file
 
 
-def _prefetch():
-    movies=json.loads((ROOT/'movies.json').read_text());arm=ROOT/'arms/v2_capture_fix'
+def _prefetch(arm_name,window):
+    movies=json.loads((ROOT/'movies.json').read_text());arm=ROOT/'arms'/arm_name
     def done(m):return (arm/(m['stem']+'.json')).exists()
     def download(m):
         raw=ROOT/'raw'/m['file']
@@ -41,14 +42,21 @@ def _prefetch():
         while not all(done(m) for m in movies):
             pending=[i for i,m in enumerate(movies) if not done(m)]
             first=pending[0]
-            list(pool.map(download,movies[first:min(first+8,len(movies))]))
+            batch=movies[first:min(first+window,len(movies))]
+            if arm_name!='v2_capture_fix':
+                from .dataset2_storage import wait_for_budget
+                incoming=sum(400_000_000 for m in batch if not (ROOT/'raw'/m['file']).exists() and not done(m))
+                wait_for_budget(incoming+2.3e9)
+            list(pool.map(download,batch))
             time.sleep(5)
     print('PREFETCH_COMPLETE',flush=True)
 
 
 def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--arm',default='v2_capture_fix')
+    parser.add_argument('--window',type=int,default=8);args=parser.parse_args()
     with open('/tmp/motioncorr-dataset2-prefetch.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        _prefetch()
+        _prefetch(args.arm,args.window)
 
 if __name__=='__main__':main()

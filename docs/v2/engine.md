@@ -87,19 +87,25 @@ For an existing per-arm refinement and its postprocessing STAR:
 ```bash
 relion_motion_refine --i Refine_seed101/run_data.star \
   --f PostProcess_seed101/postprocess.star \
-  --corr_mic corrected_micrographs.star --o Polish/ \
-  --s_vel 0.5 --s_div 5000 --s_acc 2 --combine_frames --j 24
+  --corr_mic MotionCorr_v2/corrected_micrographs.star --o Polish/ \
+  --s_vel 0.5 --s_div 5000 --s_acc 2 --angpix_ref 1.24453125 \
+  --combine_frames --j 12
 ```
 
 These are the documented default motion parameters; parameter training is
-**UNRUN**. The 24-movie evaluation uses each arm's own seed-101 reference halves,
+**UNRUN**. Pass the particle pixel size explicitly with `--angpix_ref`: the
+reference MRC header says 1.24484 Å/pixel, whereas the extraction used
+0.885 × 360 / 256 = 1.24453125 Å/pixel. The default-header attempt was retained
+and excluded from the final comparison; a one-movie native smoke run confirms
+the explicit setting produces the intended sampling. The 24-movie evaluation uses each arm's own seed-101 reference halves,
 particles and CTF estimates, a shared mask, and unchanged original micrographs.
 The post-polish refinements retain the reference half-set assignments to avoid
 mixing particles between the halves used for polishing. Poses, origins and
 normalisation are removed before independent refinement. Matching pre-polish
 refinements use the same retained assignments. Seeds 101, 202 and 303 all run on
 physical GPU 2 (`GPU-063e5232-7fc5-f1e6-7a0d-260577c4e598`), CPUs 48–71;
-pre/post runs are paired concurrently, with four threads per MPI worker.
+polishing runs concurrently with 12 threads per arm, and pre/post refinements
+are paired concurrently, with four threads per MPI worker.
 This measures refinement variation conditional on one polishing reference/split,
 not three independent polishing reference splits. The container is the
 **RELION 5.x accelerated build**; it receives explicit
@@ -171,4 +177,4 @@ Scored **twice** on TEST (`36` movies, `14` classes; 1st evaluation at `95a166c2
 - **Single real dataset:** 24 K2 200 kV tutorial movies (`4,452` particles). LOO gain refinement (`--refine_gain`) may help on larger sessions (`M ≳ 200–500`) where broadband gain SNR rises; leave off by default until tested there.
 - **Floating-point atomic non-determinism:** float atomics in frame statistics, Stage 2 objective accumulation, and `#320`'s `k_stage3_overlap_add` make outputs differ between identical runs, so they are not bit-identical across repeats. Two identical runs of the 24 tutorial movies (`4GPUs` GPU 0) differ by median DW relRMSE `2.0e-8`, but by `2–3e-5` on 2/24 movies (`00046`, `00028`), where the noise flips a discrete decision (e.g. `stage0_fine_iters` 7↔8). Compare candidates against that floor, not against `1e-7`.
 - **Velocity-blur envelope:** `use_velocity_blur = False` by default based on 24 moderate-drift K2 movies; benchmark on high-flux/high-drift K3 or Falcon 4 datasets before changing default.
-- **`--write_relion_star` and `--refine_gain` CLI modes:** currently route through the single-movie/non-overlapped loop (still using CUDA if enabled) rather than `run_movie_batch_cuda`.
+- **`--refine_gain` CLI mode:** still uses the per-movie loop. `--write_relion_star` now supports the resident batch driver; see the polishing integration above.

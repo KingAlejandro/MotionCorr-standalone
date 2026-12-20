@@ -1,0 +1,38 @@
+[
+  {
+    "attempt": "initial native test staging",
+    "status": "FAIL environment",
+    "reason": "tools.refine_gain was missing from scratch copy; restored before native suite passed",
+    "evidence": "scratch tests.log and tests_retry.log"
+  },
+  {
+    "attempt": "metadata launch",
+    "status": "FAIL invocation",
+    "reason": "Package has no __main__; restarted via research.nextgen_mc.cli",
+    "evidence": "scratch run.log and v2_mc.log"
+  },
+  {
+    "attempt": "first v2 tutorial run",
+    "status": "EXCLUDED configuration",
+    "reason": "CLI defaults to 300 kV; tutorial requires explicit --voltage 200",
+    "evidence": "scratch pixel_parity_wrong_voltage.json"
+  },
+  {
+    "attempt": "initial polishing import",
+    "status": "FAIL container mount",
+    "reason": "Read-only reference directory was not bound; restarted with explicit /mnt/clathrin bind",
+    "evidence": "scratch run_bind_retry.log and run_explicit_bind.log"
+  },
+  {
+    "attempt": "synchronous STAR fitting",
+    "status": "SUPERSEDED",
+    "reason": "Median pixel relRMSE 1.94e-8 but max 5.28e-5 versus retained v2; deferred fit restores measured flag-off floor",
+    "evidence": "pixel_parity.json and deferred_pixel_parity.json"
+  },
+  {
+    "attempt": "default-header v1 polishing",
+    "status": "EXCLUDED sampling",
+    "reason": "Completed polishing at reference-header pixel size 1.24484 rather than extraction 1.24453125; subsequent seed101 pre/post refinements were explicitly stopped. Restarted both polishing arms with --angpix_ref 1.24453125.",
+    "evidence": "scratch proj/v1_header_default, proj/v1_polish_header_default, logs/v1_header_default and logs/v1_polish_header_default; sampling_smoke_rc.json"
+  }
+]

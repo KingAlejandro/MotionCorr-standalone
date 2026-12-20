@@ -4,7 +4,7 @@ from .metrics import parse_postprocess_star,compute_rho,extract_endpoints,paired
 
 
 def compare(scratch,candidate,reference,seeds,movie_ids,reader=parse_postprocess_star,band=(8,2.5)):
-    if len(set(seeds))<3:raise ValueError('At least three paired seeds are required')
+    if len(seeds)<3 or len(set(seeds))!=len(seeds):raise ValueError('At least three paired distinct seeds are required')
     scratch=Path(scratch)
     def pp(arm,relative):return reader(scratch/'proj'/arm/relative/'postprocess.star')
     def rho(a,b):

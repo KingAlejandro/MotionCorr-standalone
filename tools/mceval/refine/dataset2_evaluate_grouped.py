@@ -35,7 +35,9 @@ def main():
         raise RuntimeError('Grouped extraction identity/order mismatch')
     # Avoid simultaneous LOMO map censuses and keep the 55 GB scratch bound.
     while not (ROOT/'results.json').exists():time.sleep(10)
-    wait_for_budget(9e9,headroom_gb=0)
+    # Three simultaneous refinements retain iteration maps until completion;
+    # reserve their observed scale plus final backprojection/postprocess buffers.
+    wait_for_budget(14e9,headroom_gb=0)
     def run(seed,gpu,cpus,lock):
         quiet_wait();meta=project/f'Refine_seed{seed}/refine_meta.json'
         if meta.exists():
@@ -62,9 +64,18 @@ def main():
         if maps[0]!=maps[1]:raise RuntimeError(f'Grouped paired-half mismatch {seed}')
         half_receipt[str(seed)]='equal'
     save(ROOT/'grouped_particle_census.json',dict(n_particles=3365,extraction_order_equal=True,paired_halves=half_receipt))
-    wait_for_budget(11e9,headroom_gb=0)
-    run_eval.run_lomo_for_arm(ROOT,'v1_grouped','Refine_seed101/run_data.star','LOMO_seed101',
-                             cpu_range='24-47,72-119',workers=36,sif=image)
+    receipt=project/'LOMO_seed101/lomo_meta.json'
+    if receipt.exists():
+        meta=json.loads(receipt.read_text())
+        if meta['n_movies']!=64 or meta['sif_sha256']!=SIF_SHA:raise RuntimeError('Grouped LOMO cache mismatch')
+        if len(list(receipt.parent.glob('pp_*/postprocess.star')))!=65:raise RuntimeError('Incomplete grouped LOMO receipt')
+    else:
+        wait_for_budget(11e9,headroom_gb=0)
+        result=run_eval.run_lomo_for_arm(ROOT,'v1_grouped','Refine_seed101/run_data.star','LOMO_seed101',
+                                 cpu_range='24-47,72-119',workers=36,sif=image)
+        save(receipt,{**result,'n_movies':64,'workers':36,'cpu_range':'24-47,72-119','sif_sha256':SIF_SHA,
+                      'protocol_sha256':sha256_file(ROOT/'protocol.json'),
+                      'data_star_sha256':sha256_file(project/'Refine_seed101/run_data.star')})
     # Keep calibration controls relative to their actual unperturbed v1 source.
     # The six-arm ledger uses v1; the primary fair contrast has an explicit,
     # separate grouped reference and never overwrites a control verdict.

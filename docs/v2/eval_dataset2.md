@@ -218,7 +218,8 @@ The headline quality call uses the paired-seed mean and its two-sided 95%
 Student-t interval (three distinct seeds), with the original control gates
 unchanged. An interval wholly above/below 1 supports a win/loss; an interval
 including 1 is a tie within seed variation. LOMO is reported separately as
-conditional-on-poses uncertainty, and does not replace seed uncertainty.
+conditional-on-poses uncertainty, and does not replace seed uncertainty. A failed
+required calibration control makes the quality claim inconclusive.
 
 For the extra raw stream, `df` is recorded before every download batch; admission
 requires at least 15 GB projected free afterwards. Workspace admission reserves

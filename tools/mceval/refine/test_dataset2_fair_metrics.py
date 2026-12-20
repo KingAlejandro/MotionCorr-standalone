@@ -26,7 +26,7 @@ class FairMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(default['rho_by_seed']['mean'],2.2)
 
     def test_missing_paired_seed_is_not_a_pass(self):
-        for seeds in [[101,202],[101,101,202]]:
+        for seeds in [[101,202],[101,101,202],[101,101,202,303]]:
             with self.assertRaisesRegex(ValueError,'three paired'):
                 compare(Path('/unused'),'v2_capture_fix','v1_grouped',seeds,['a','b'])
 

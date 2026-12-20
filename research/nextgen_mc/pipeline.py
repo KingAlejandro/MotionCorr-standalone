@@ -125,6 +125,8 @@ class MotionCorrResult:
             "n_tiles_align": int(len(self.stage1.geometry.y0s)),
             "stage0_pyramid_factor": self.stage0.pyramid_factor,
             "stage0_fine_iters": self.stage0.n_fine_iters,
+            "stage0_temporal_group_size": getattr(self.stage0, "temporal_group_size", 1),
+            "stage0_pairwise_residual_px": getattr(self.stage0, "pairwise_residual_px", 0.0),
             "fixed_pattern_rms_rel": float(self.stage1.fixed_pattern_rms_rel),
             "stage2_iters": self.stage2.n_iters,
             "stage2_converged": bool(self.stage2.converged),

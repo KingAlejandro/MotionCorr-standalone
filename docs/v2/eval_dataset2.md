@@ -2,15 +2,70 @@
 
 ## Current result
 
-**RUNNING — no refinement win/tie/loss conclusion yet.** The pinned v2 defaults
-reach the 80-iteration limit and report very large motion-uncertainty B factors on the K3
-movies processed so far. Those outputs are retained; this evaluation does not tune
-the engine or discard difficult movies.
+**FAIL for the unfixed v2 defaults on this K3 set.** Across 64 movies,
+CTFFIND's mean fit limit is **23.73 Å for v2 versus 3.52 Å for v1** (mean
+cross-correlation 0.0325 versus 0.1414). No useful v2 refinement was launched.
+The failure is in Stage 0 capture: weak individual-frame correlations choose
+unrelated noise peaks, whose inconsistent graph produces thousand-pixel shifts.
+It is not a TIFF, gain, binning or broad defect-mask error.
 
-The experiment uses 64 movies and 3,365 deposited particles. The downloaded
-movie payload is 20.143 GB (plus gain, coordinates and reference). Preprocessing and
-TIFF/MRC row-order nulls pass. The generalised benchmark tests pass (23 tests,
-both local and on 4GPUs). Full three-seed refinement and controls are pending.
+A Stage 0-only adaptive temporal-pooling fix is under validation. It activates
+when a frame's median incident-edge residual exceeds two reduced-grid pixels,
+pools adjacent frames by factors 2, 4, 8, … until the graph is consistent, and
+interpolates back before the existing individual-frame fine refinement. It adds
+no displacement limit. A graph still inconsistent with fewer than four groups
+fails explicitly. Defaults in the other stages are unchanged. The engine files
+shared with the performance track are `stage0_global.py` (capture only) and
+`pipeline.py` (two diagnostic JSON fields only).
+
+The new independent #319 Poisson known-motion regression (76 frames,
+69/76 e⁻/Å²/frame, 0.7988 Å/pixel, 512² unit grid, real exponential drift and local
+deformation) changes Stage 0 RMS error from **74.34 px to 0.402 px**, using groups
+of four; maximum error falls from 152.98 to 0.773 px. A weak zero-motion regression
+also fails before the fix. The existing 78 px drift test passes. Local regression
+and benchmark tests: **25 PASS**. Native GPU tests, the full-geometry synthetic
+check, trigger counts on 24 tutorial/24 DEV/36 TEST/64 K3 movies, tutorial payload
+parity ≤3e-5, and fixed-arm refinements remain **PENDING**. TEST has not been
+rescored for this fix. If any census trigger fires, DEV must be scored first and
+TEST scored once as the fourth evaluation, explicitly recorded.
+
+The experiment uses 64 movies and 3,365 deposited particles. Downloaded movie
+payload is 20.143 GB (plus gain, coordinates and reference). The fixed v2 arm
+will be versioned separately; unfixed outputs and failures remain retained.
+There is **no fixed-v2 refinement win/tie/loss conclusion yet**.
+
+## Failure localisation
+
+Three representative movies (indices 0, 3 and 63 in the fixed manifest) all
+fail before Stage 2. Movie 0 has a Stage 0 coarse range of 1546 × 949 pixels;
+movie 3, 1586 × 985; movie 63, 1773 × 891. v1 shifts are only a few pixels.
+Movie 0's final cumulative path is 18,863 pixels and stops at `max_iters` (80),
+with a 2.5-pixel final step. Disabling defects still yields a 17,711-pixel path.
+The three default masks contain only 132, 8 and 6 pixels respectively out of
+5,892,480; none has broad all-zero/gain-zero masking.
+
+Both arms receive float32 76 × 2046 × 2880 MRC data, pixel size 0.7988 Å,
+dose 69/76 and no further `--bin`. The raw 11520 × 8184 uint8 TIFFs use LZW;
+the converter reverses Y once, multiplies the gain and sums 4 × 4 pixels.
+v1 metadata confirms binning 1, 76 frames and this sampling/dose. Actual native
+v2 input without defect correction matches the canonical first-four-frame sum
+exactly (correlation 1). The first raw frame has mean 0.0600 versus ~0.0316 in
+later frames; this count difference exists in the deposited data. EER is not
+supported by this v2 input path and is not used.
+
+On movie 0, the unrestricted pair graph has median residual 679 pixels and
+worst-node median residual 1119 pixels; PSR medians around 4.7 reflect noise
+maxima rather than reliable capture. Pooling four adjacent frames reduces the
+residuals to 0.66 and 1.31 pixels and the coarse range to 4.33 × 1.25 pixels.
+Pooling two frames is insufficient (worst-node median 1055 pixels).
+
+A causal ablation substitutes **only** the v1 global initialisation, retaining
+all v2 Stage 1/2/3 settings: the final path becomes 39.7 pixels, stops by
+`rel_obj_tol`, and CTFFIND CC improves from 0.0234 to 0.1581, with fit limit
+717 Å → 3.12 Å (v1: 0.1361, 3.52 Å). A pooled 16-frame initialisation similarly
+reaches CC 0.1602 and 3.32 Å. These are diagnostic initialisations, not benchmark
+arms. The weak 4.32 Å reported with `skip_defect` does not establish recovery:
+its CC remains 0.0417 and its trajectory is still catastrophically wrong.
 
 ## Dataset and design
 

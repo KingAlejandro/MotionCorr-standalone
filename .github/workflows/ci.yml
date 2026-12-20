@@ -48,6 +48,9 @@ jobs:
       - name: Comparator failure controls
         run: python3 tools/test_compare_motioncorr.py -v
 
+      - name: Weak-frame Stage 0 capture regressions (CPU)
+        run: python3 -m unittest research.nextgen_mc.tests.test_low_snr_capture -v
+
       - name: Log toolchain & dependency telemetry
         run: |
           echo "=== Compilers & Build Tools ==="

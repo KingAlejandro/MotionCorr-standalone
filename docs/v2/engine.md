@@ -103,9 +103,19 @@ The post-polish refinements retain the reference half-set assignments to avoid
 mixing particles between the halves used for polishing. Poses, origins and
 normalisation are removed before independent refinement. Matching pre-polish
 refinements use the same retained assignments. Seeds 101, 202 and 303 all run on
-physical GPU 2 (`GPU-063e5232-7fc5-f1e6-7a0d-260577c4e598`), CPUs 48–71;
+physical GPU 2 (`GPU-063e5232-7fc5-f1e6-7a0d-260577c4e598`). CPU allocation was
+48–71, with the MPI caveat below;
 polishing runs concurrently with 12 threads per arm, and pre/post refinements
 are paired concurrently, with four threads per MPI worker.
+**MPI allocation caveat:** the first eight completed refinements used Open MPI's
+socket-binding default, which overrides an outer `taskset`. They are **not clean
+CPU-resource passes**; GPU pairing was retained, so their scientific scores are
+retained. Two subsequent default-bound seed-202 attempts were stopped and archived
+with observed rank masks `0–61` / `62–123`. Remaining runs and the benchmark
+launcher now use `mpirun --bind-to none`; live masks are recorded per rank in
+`cpu_masks_seed*.json`. Timings are operational records, not a performance
+comparison under the assigned CPU allocation.
+
 This measures refinement variation conditional on one polishing reference/split,
 not three independent polishing reference splits. The container is the
 **RELION 5.x accelerated build**; it receives explicit
@@ -116,14 +126,22 @@ Native build and all **39/39 tests PASS**, with zero skips, including independen
 per-movie/batch motion-model agreement, identical serialized STARs for the same
 model, duplicate stems, manifest resolution and non-dose-weighted output. The
 expanded batch regression fails on `79e233a6` because it lacks the new flag.
+Existing refinement-scoring tests also PASS (12/12) after the MPI launcher fix.
+Here relRMSE is `||candidate − reference||₂ / ||reference||₂`.
 Across all 48 tutorial outputs, the final flag-on/default comparison has median
 relRMSE `1.94e-8`, maximum `3.03153e-5`; a repeat with the flag off has median
 `1.95e-8`, maximum `3.03153e-5`. An earlier synchronous-fit implementation had a
 `5.28e-5` outlier; that evidence is retained. No numerical tolerance was changed.
 
-Polishing/refinement results are pending. Evidence lives in
+Both polishing arms completed with exit code 0, all 4,452 particles and the
+intended pixel size (v1: 637.6 s; v2: 619.7 s, concurrent, 12 threads each).
+The container lacks Ghostscript, so its diagnostic PDF is empty; particle STAR
+and MRCS outputs are present. Refinement scores are pending. Evidence lives in
 `docs/v2/polish_20261220/`; full outputs and logs are under the allocated
-`/mnt/clathrin/alex-research-20261219/polish/` scratch tree.
+`/mnt/clathrin/alex-research-20261219/polish/` scratch tree. Completed parity-control
+MRCs are archived losslessly as `.mrc.gz`; `compressed_artifacts.json` records
+byte-identical restoration hashes. Scientific particle and map outputs remain
+uncompressed.
 
 ## Key Results
 

@@ -9,7 +9,7 @@ the engine or discard difficult movies.
 
 The experiment uses 64 movies and 3,365 deposited particles. The downloaded
 movie payload is 20.143 GB (plus gain, coordinates and reference). Preprocessing and
-TIFF/MRC row-order nulls pass. The generalised benchmark tests pass (22 tests,
+TIFF/MRC row-order nulls pass. The generalised benchmark tests pass (23 tests,
 both local and on 4GPUs). Full three-seed refinement and controls are pending.
 
 ## Dataset and design
@@ -39,7 +39,8 @@ rows are reversed once into MRC order. The deposited coordinates already fit the
 2880 × 2046 binned micrographs; dividing them again would be incorrect.
 
 The interface change is one optional `protocol.json` per scratch directory.
-Without it, tutorial settings and paths remain the default. Custom protocols
+Without it, tutorial settings and paths remain the default. The fixed-pose
+secondary tier remains tutorial-only and rejects custom protocols. Custom protocols
 supply the movie census, physical metadata, extraction geometry, reference, mask,
 symmetry and SSNR band. Coordinate-only import removes deposited poses, CTFs and
 higher-order aberrations and builds one common optics group from the protocol.
@@ -92,7 +93,10 @@ seed 202 uses GPU 1 (`GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d`), CPUs 24–47.
 Each seed has the same GPU across all arms. The runner passes explicit
 `apptainer --env CUDA_VISIBLE_DEVICES=<n>` through `--cleanenv` and checks actual
 `nvidia-smi --query-compute-apps` PIDs and UUIDs against its child processes.
-GPU receipts accompany each refinement log. This uses direct Apptainer commands;
+GPU/CPU receipts accompany each refinement log. MPI uses `--bind-to none` so
+its default socket binding cannot override the outer `taskset` allocation.
+The remaining runs use at most two simultaneous refinements on GPU 3, within
+CPUs 72–119 and one outer exclusive GPU lock; GPU 1 has one job on CPUs 24–47. This uses direct Apptainer commands;
 when using the host wrappers instead, append the same `--env` override to
 `RELION_CONTAINER_RUN_ARGS`.
 
@@ -133,7 +137,7 @@ SIF whose hash is given above. The supplied v1 executable path is recorded in
 Launch each long remote job detached, for example:
 
 ```sh
-ssh 4GPUs 'setsid nohup bash -c "cd /mnt/clathrin/alex-research-20261219/dataset2/repo && /home/alex/miniforge3/envs/cil/bin/python3 -m tools.mceval.refine.dataset2_produce" > /mnt/clathrin/alex-research-20261219/dataset2/produce.log 2>&1 < /dev/null & echo $!'
+ssh 4GPUs 'setsid nohup bash -c "cd /mnt/clathrin/alex-research-20261219/dataset2/repo && taskset -c 24-47 /home/alex/miniforge3/envs/cil/bin/python3 -m tools.mceval.refine.dataset2_produce" > /mnt/clathrin/alex-research-20261219/dataset2/produce.log 2>&1 < /dev/null & echo $!'
 ```
 
 Poll with `ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4 4GPUs ...`.
@@ -168,3 +172,15 @@ detail, still entirely outside the 8–2.5 Å endpoint band. Neither engine nor 
 scoring threshold was tuned. These attempts are excluded from the final census. These are benchmark setup failures, not
 engine results. Failed launcher/preprocessing attempts remain in remote logs.
 No failed attempt is counted as a pass or included in the final census.
+
+
+The initial MPI launch policy overrode `taskset`: this was observed on the two
+null-control refinements as CPU masks `0–61` and `62–123`. Both live ranks and
+all their threads were repaired to the assigned CPU sets. Initial baseline CPU
+affinity was not sampled and is therefore unverified, despite the requested
+ranges in its metadata. Their GPU UUIDs were verified. The launcher was paused,
+existing jobs allowed to finish under device locks, and the remaining launches
+changed to `mpirun --bind-to none`, with actual rank-affinity validation. The
+original affinity and live-repair receipts are retained. This is a resource
+control failure in the initial runs; it does not alter the scientific parameters,
+but their refinement wall times are not evidence for matching resource conditions.

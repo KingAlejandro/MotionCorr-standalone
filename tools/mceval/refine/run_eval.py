@@ -151,6 +151,12 @@ def _run_in_container(
         observed = []
         gpu = (env_extra or {}).get('CUDA_VISIBLE_DEVICES')
         expected = None
+        expected_cpus = None
+        if cpu_range:
+            expected_cpus = set()
+            for part in cpu_range.split(','):
+                bounds = part.split('-')
+                expected_cpus.update(range(int(bounds[0]), int(bounds[-1])+1))
         if gpu is not None:
             expected = subprocess.check_output(['nvidia-smi', '-i', gpu,
                 '--query-gpu=uuid', '--format=csv,noheader'], text=True).strip()
@@ -171,7 +177,12 @@ def _run_in_container(
                         except (OSError, AttributeError):
                             ancestor = 0
                     if ancestor == proc.pid:
-                        record = {'pid': pid, 'gpu_uuid': parts[1].strip()}
+                        try:
+                            actual_cpus = sorted(os.sched_getaffinity(pid))
+                        except ProcessLookupError:
+                            continue
+                        record = {'pid': pid, 'gpu_uuid': parts[1].strip(),
+                                  'cpu_allowed': actual_cpus}
                         if record not in observed:
                             observed.append(record)
             try:
@@ -180,9 +191,13 @@ def _run_in_container(
                 pass
         if gpu is not None:
             log_path.with_suffix('.gpu.json').write_text(json.dumps(
-                {'expected_uuid': expected, 'compute_apps': observed}, indent=2) + '\n')
+                {'expected_uuid': expected, 'expected_cpus': sorted(expected_cpus) if expected_cpus else None, 'compute_apps': observed}, indent=2) + '\n')
             if proc.returncode == 0 and (not observed or any(r['gpu_uuid'] != expected for r in observed)):
                 raise RuntimeError(f'GPU execution not verified for {log_path}: {observed}')
+            if proc.returncode == 0 and expected_cpus is not None and any(
+                not set(record['cpu_allowed']).issubset(expected_cpus) for record in observed
+            ):
+                raise RuntimeError(f'CPU affinity escaped the allocation for {log_path}: {observed}')
     wall = time.monotonic() - t0
     return int(proc.returncode), wall
 
@@ -462,7 +477,7 @@ def run_refine_seed(
     pp_dir.mkdir(parents=True)
 
     refine_cmd = [
-        "mpirun", "-n", "3", "relion_refine_mpi",
+        "mpirun", "--bind-to", "none", "-n", "3", "relion_refine_mpi",
         "--o", f"Refine_{tag}/run",
         "--auto_refine",
         "--split_random_halves",
@@ -816,6 +831,8 @@ def run_secondary_fixed_pose(
     sif: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Secondary screening tier: fixed Refine3D/job029 poses (biased toward v1)."""
+    if (scratch / "protocol.json").exists():
+        raise ValueError("The secondary fixed-pose tier supports the tutorial only; use independent refinement for custom protocols")
     proj = scratch / "proj" / arm
     mode = "sec_job029_origreg" if register_origins else "sec_job029_unreg"
     ext_dir = proj / f"Extract_{mode}"

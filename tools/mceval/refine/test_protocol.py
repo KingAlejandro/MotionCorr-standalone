@@ -85,6 +85,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn('--minimum_pick_fom',commands[0])
         self.assertEqual(commands[0][commands[0].index('--extract_size')+1],'320')
 
+    def test_custom_protocol_rejects_tutorial_only_secondary(self):
+        self.write()
+        with self.assertRaisesRegex(ValueError,'tutorial only'):
+            run_eval.run_secondary_fixed_pose(self.root,'v2',self.root/'v1',self.root/'v2')
+
     def test_refine_uses_dataset_and_explicit_gpu(self):
         self.write(ini_high=20);(self.root/'proj/v2').mkdir(parents=True)
         commands=[]
@@ -92,6 +97,7 @@ class ProtocolTests(unittest.TestCase):
         with patch.object(run_eval,'_run_in_container',side_effect=run),patch.object(run_eval,'parse_postprocess_star',return_value={}),patch.object(run_eval,'extract_endpoints',return_value=dict(d143_A=3.,bfactor_A2=-20.,fsc_band_4_2p8A=.5)),patch.object(run_eval.subprocess,'check_output',return_value='GPU-test'):
             run_eval.run_refine_seed(self.root,'v2',101,gpu_index=1)
         refine,opts=commands[0];pp,_=commands[1]
+        self.assertEqual(refine[refine.index('--bind-to')+1],'none')
         self.assertEqual(refine[refine.index('--sym')+1],'O')
         self.assertEqual(refine[refine.index('--ini_high')+1],'20')
         self.assertEqual(refine[refine.index('--particle_diameter')+1],'140')

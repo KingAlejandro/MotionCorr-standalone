@@ -7,7 +7,8 @@ reach the 80-iteration limit and report very large motion-uncertainty B factors 
 movies processed so far. Those outputs are retained; this evaluation does not tune
 the engine or discard difficult movies.
 
-The experiment uses 64 movies and 3,365 deposited particles. Preprocessing and
+The experiment uses 64 movies and 3,365 deposited particles. The downloaded
+movie payload is 20.143 GB (plus gain, coordinates and reference). Preprocessing and
 TIFF/MRC row-order nulls pass. The generalised benchmark tests pass (22 tests,
 both local and on 4GPUs). Full three-seed refinement and controls are pending.
 
@@ -79,13 +80,13 @@ SIF SHA-256 `96753831916890d2ab689390d12b0ae17341585af3b1cf58e8e09ea70b4117f7`.
 Extraction uses the identical deposited coordinate set, 320-pixel boxes scaled
 to 256 pixels (0.9985 Å/pixel), background radius 90, normalisation and inverted
 contrast. The shared reference is EMD-30686 resampled to this grid and filtered with a cosine Fourier low-pass that is zero
-above 1/50 Å⁻¹ before refinement. No deposited particle poses or aberration corrections
+above 1/20 Å⁻¹ before refinement. No deposited particle poses or aberration corrections
 are used. A shared analytic spherical mask is 1 within 70 pixels, with an 8-pixel
 cosine edge. No K2 detector MTF is applied to K3 data; no detector MTF correction
 is supplied for this comparison.
 
 Independent gold-standard `relion_refine_mpi` runs use O symmetry, diameter 140 Å,
-three MPI ranks, six threads, initial resolution 50 Å and seeds 101, 202, 303.
+three MPI ranks, six threads, initial resolution 20 Å and seeds 101, 202, 303.
 Seeds 101 and 303 use GPU 3 (`GPU-b2cb2c39-8524-17fb-73a8-80cd61dbf83d`), CPUs 72–119;
 seed 202 uses GPU 1 (`GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d`), CPUs 24–47.
 Each seed has the same GPU across all arms. The runner passes explicit
@@ -139,7 +140,10 @@ Poll with `ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4 4GPUs ...`.
 Scripts wait before new work while `../eff2x/QUIET_REQUEST` exists. The experiment
 uses GPUs 1 and 3 only, and stays within the assigned CPU sets. Keep total scratch
 below 70 GB. LOMO removes temporary half-maps and fold postprocess maps after
-retaining FSC STARs; raw compressed movies and final micrographs are retained.
+retaining FSC STARs; final micrographs and the URL/SHA-256 input manifest are retained. After all
+five arms are hash-verified, `dataset2_cleanup` removes 63 downloaded TIFFs,
+keeping movie 0 as a real-data fixture. Re-run `dataset2_download` to restore
+the full input subset.
 
 ## Limitations and retained failures
 
@@ -156,7 +160,11 @@ The workflow pilot retained failed attempts caused by missing CTFFIND in the
 accelerated image, links outside the pilot bind, an optional pick-score column,
 an optics-group naming mismatch,
 and an over-blurred starting reference. The Gaussian-reference pilot reached
-10.22 Å on 348 particles; it is superseded by the declared 50 Å Fourier cutoff
-and is excluded from the full comparison. These are benchmark setup failures, not
+10.22 Å on 348 particles. A subsequent 50 Å Fourier-cutoff start also stalled
+around 10.2 Å on the full v1 set (seeds 101 and 202); those owned jobs were
+stopped and retained as `*_ini50_partial`, before any v2 refinement. The final
+common protocol uses a 20 Å cutoff/start to retain apoferritin orientational
+detail, still entirely outside the 8–2.5 Å endpoint band. Neither engine nor any
+scoring threshold was tuned. These attempts are excluded from the final census. These are benchmark setup failures, not
 engine results. Failed launcher/preprocessing attempts remain in remote logs.
 No failed attempt is counted as a pass or included in the final census.

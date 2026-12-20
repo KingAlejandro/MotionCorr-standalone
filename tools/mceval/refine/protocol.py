@@ -14,6 +14,7 @@ class Protocol:
     extract_size: int = common.EXTRACT_SIZE_PX
     scale_size: int = common.SCALE_SIZE_PX
     bg_radius: int = common.BG_RADIUS_PX
+    ini_high: float = 50.0
     diameter: float = 200
     symmetry: str = 'D2'
     reference: str = 'Class3D/job016/run_it025_class002_box256.mrc'

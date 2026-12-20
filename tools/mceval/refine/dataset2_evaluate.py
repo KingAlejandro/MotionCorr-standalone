@@ -20,8 +20,10 @@ def main():
     for arm in ARMS:
         quiet_wait()
         run_eval.setup_project(ROOT,arm,ROOT/'arms'/arm)
-        run_eval.run_ctffind(ROOT,arm,cpu_range='72-119',ctf_threads=12,sif=run_eval.DEFAULT_STOCK_SIF)
-        run_eval.run_extract(ROOT,arm,cpu_range='72-119',sif=image)
+        if not (ROOT/'proj'/arm/'CtfFind_arm/micrographs_ctf_DW.star').exists():
+            run_eval.run_ctffind(ROOT,arm,cpu_range='72-119',ctf_threads=12,sif=run_eval.DEFAULT_STOCK_SIF)
+        if not (ROOT/'proj'/arm/'Extract_arm/particles.star').exists():
+            run_eval.run_extract(ROOT,arm,cpu_range='72-119',sif=image)
     failures=[]
     def lane(gpu,seeds,cpus):
         for seed in seeds:

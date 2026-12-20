@@ -438,7 +438,7 @@ def run_refine_seed(
     lock_file: Path = Path("/tmp/motioncorr-gpu3-correctness.lock"),
     cpu_range: str = "72-119",
     threads: int = 6,
-    ini_high: float = 50.0,
+    ini_high: Optional[float] = None,
     pad: int = 2,
     healpix_order: int = 2,
     auto_local_healpix_order: int = 4,
@@ -447,6 +447,7 @@ def run_refine_seed(
 ) -> Dict[str, Any]:
     """Run one 3D auto-refine + postprocess with explicit --random_seed."""
     protocol = load_protocol(scratch)
+    ini_high = protocol.ini_high if ini_high is None else ini_high
 
     proj = scratch / "proj" / arm
     tag = f"seed{seed}"
@@ -678,6 +679,14 @@ def run_lomo_for_arm(
             sif=sif,
             cpu_range=cpu_range,
         )
+        if rc == 0:
+            # Each fold is independent. Release its maps immediately after its
+            # FSC STAR is safely written, avoiding a second full map census.
+            for half in (1, 2):
+                (work / f"{name}_half{half}_class001_unfil.mrc").unlink(missing_ok=True)
+            if name != 'all24':
+                for path in pp_d.glob('postprocess*.mrc'):
+                    path.unlink(missing_ok=True)
         return name, rc
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, 12)) as ex:
@@ -915,6 +924,8 @@ def analyze_results(
         return compute_rho(a, b, band_A=protocol.band_A)
     results: Dict[str, Any] = {
         "schema_version": 1,
+        "dataset": {"n_movies": len(protocol.movie_stems), "movie_stems": list(protocol.movie_stems),
+                    "symmetry": protocol.symmetry, "angpix": protocol.angpix},
         "reference_arm": ref_arm,
         "relion_build": {
             "label": relion_sif_label,
@@ -1102,6 +1113,7 @@ def analyze_results(
 
 def render_scoreboard_md(res: Dict[str, Any], scratch: Path) -> str:
     ref = res["reference_arm"]
+    n_movies = res.get("dataset", {}).get("n_movies", len(MOVIE_IDS))
     rb = res.get("relion_build", {})
     rb_line = rb.get("label", "RELION 5.x")
     if rb.get("sif_sha256"):
@@ -1109,7 +1121,7 @@ def render_scoreboard_md(res: Dict[str, Any], scratch: Path) -> str:
     lines = [
         "# RELION 5 Real-Refinement Benchmark Scoreboard",
         "",
-        f"Reference arm: `{ref}`. LOMO jackknife seed: `{res['lomo_seed']}` (24 folds, own refined poses). "
+        f"Reference arm: `{ref}`. LOMO jackknife seed: `{res['lomo_seed']}` ({n_movies} folds, own refined poses). "
         f"RELION build: {rb_line}. Scratch: `{scratch}`.",
         "",
         "## Primary Endpoint (per-arm CTFFIND4 + re-extract + `relion_refine_mpi`)",
@@ -1246,7 +1258,7 @@ def main() -> None:
     pr.add_argument("--lock", type=Path, default=Path("/tmp/motioncorr-gpu3-correctness.lock"))
     pr.add_argument("--cpu-range", default="72-119")
     pr.add_argument("--j", type=int, default=6)
-    pr.add_argument("--ini-high", type=float, default=50.0)
+    pr.add_argument("--ini-high", type=float, default=None, help="Initial resolution (default: dataset protocol)")
     pr.add_argument("--pad", type=int, default=2)
     pr.add_argument("--relion-sif", type=Path, default=None)
 

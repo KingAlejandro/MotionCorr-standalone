@@ -87,7 +87,7 @@ def assets():
     mx=struct.unpack_from('<i',hdr,28)[0];px=struct.unpack_from('<f',hdr,40)[0]/mx
     # Resample about the map centre, then low-pass to 50 A before any refinement.
     k=np.fft.fftfreq(nx,d=px);r2=k[:,None,None]**2+k[None,:,None]**2+k[None,None,:]**2
-    filt=reference_lowpass_filter(r2,50)
+    filt=reference_lowpass_filter(r2,20)
     sm=np.fft.ifftn(np.fft.fftn(a)*filt).real.astype(np.float32)
     del a,r2,filt
     q=(np.arange(256)-128)*0.9985/px+nx/2
@@ -100,13 +100,13 @@ def assets():
         struct.pack_into('<3f',header,40,*([n*.9985]*3));struct.pack_into('<3f',header,52,90,90,90)
         struct.pack_into('<3i',header,64,1,2,3);header[208:212]=b'MAP ';header[212:216]=b'DD\0\0'
         with path.open('wb') as f:f.write(header);data.astype('<f4').tofile(f)
-    write_volume(ROOT/'assets/reference.mrc',ref)
+    write_volume(ROOT/'assets/reference20.mrc',ref)
     q=np.arange(256)-128;r=np.sqrt(q[:,None,None]**2+q[None,:,None]**2+q[None,None,:]**2)
     mask=np.where(r<70,1,np.where(r<78,0.5*(1+np.cos(np.pi*(r-70)/8)),0)).astype(np.float32)
     write_volume(ROOT/'assets/mask.mrc',mask)
     protocol=dict(movie_stems=[m['stem'] for m in manifest],angpix=ANGPIX,voltage=300,cs=2.7,
       extract_size=320,scale_size=256,bg_radius=90,diameter=140,symmetry='O',
-      reference='reference.mrc',mask='mask.mrc',mtf='',coordinates='coords.star',assets=str(ROOT/'assets'),band_A=[8,2.5],defocus_min=2000,defocus_max=15000)
+      reference='reference20.mrc',ini_high=20,mask='mask.mrc',mtf='',coordinates='coords.star',assets=str(ROOT/'assets'),band_A=[8,2.5],defocus_min=2000,defocus_max=15000)
     (ROOT/'protocol.json').write_text(json.dumps(protocol,indent=2)+'\n')
     print('ASSETS READY',len(out),'particles',flush=True)
 

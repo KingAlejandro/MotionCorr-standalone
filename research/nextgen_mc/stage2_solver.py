@@ -144,17 +144,58 @@ def _compute_K_blocks(
         K_yy = np.full((n_frames, n_frames), float(np.sum(k_yy)), dtype=np.float64)
     else:
         a2_key = (id(dose_amp), dose_amp.shape)
-        a2_full = _A2_CACHE.get(a2_key)
+        # Entry holds dose_amp so its id() cannot be reused while cached.
+        hit = _A2_CACHE.get(a2_key)
+        a2_full = hit[1] if hit is not None and hit[0] is dose_amp else None
         if a2_full is None:
             a2_full = (dose_amp.astype(np.float64) ** 2).reshape(n_frames, -1)
             if len(_A2_CACHE) >= 8:
                 _A2_CACHE.clear()
-            _A2_CACHE[a2_key] = a2_full
+            _A2_CACHE[a2_key] = (dose_amp, a2_full)
         a2 = a2_full[:, act]
         K_xx = (a2 * k_xx[None, :]) @ a2.T  # (N, N)
         K_xy = (a2 * k_xy[None, :]) @ a2.T
         K_yy = (a2 * k_yy[None, :]) @ a2.T
     return K_xx, K_xy, K_yy
+
+
+def _prior_blocks(basis, lambda_global_accel, local_ridge, local_bend):
+    """Cached unit local and global prior precision blocks for one basis."""
+    na = basis.n_axis
+    ng = basis.n_global_axis
+    nl = basis.n_local_axis
+    prior_key = (id(basis), float(lambda_global_accel), float(local_ridge), float(local_bend))
+    # Entries keep the keyed object alive so its id() cannot be reused by
+    # another movie's object while the entry exists; check identity on hit.
+    hit = _PRIOR_CACHE.get(prior_key)
+    if hit is not None and hit[0] is basis:
+        return hit[1]
+    Lambda_glob = basis.build_prior_precision(
+        lambda_global_accel=lambda_global_accel,
+        alpha_local=0.0,
+        local_ridge=local_ridge,
+        local_bend=local_bend,
+    )
+    Lambda_unit_full = basis.build_prior_precision(
+        lambda_global_accel=0.0,
+        alpha_local=1.0,
+        local_ridge=local_ridge,
+        local_bend=local_bend,
+    )
+    glob_idx = np.r_[np.arange(0, ng), np.arange(na, na + ng)]
+    loc_idx = np.r_[np.arange(ng, na), np.arange(na + ng, 2 * na)]
+    L0_loc = Lambda_unit_full[np.ix_(loc_idx, loc_idx)]
+    R_loc_axis = None
+    if nl > 0:
+        try:
+            R_loc_axis = np.asfortranarray(cholesky(L0_loc[:nl, :nl], lower=False))
+        except np.linalg.LinAlgError:
+            R_loc_axis = None
+    blocks = (Lambda_glob, Lambda_unit_full, glob_idx, loc_idx, L0_loc, R_loc_axis)
+    if len(_PRIOR_CACHE) >= 16:
+        _PRIOR_CACHE.clear()
+    _PRIOR_CACHE[prior_key] = (basis, blocks)
+    return blocks
 
 
 def build_fisher_hessian(
@@ -421,36 +462,9 @@ def run_stage2_solver(
     na = basis.n_axis
     ng = basis.n_global_axis
     nl = basis.n_local_axis
-    prior_key = (id(basis), float(lambda_global_accel), float(local_ridge), float(local_bend))
-    cached_prior = _PRIOR_CACHE.get(prior_key)
-    if cached_prior is None:
-        Lambda_glob = basis.build_prior_precision(
-            lambda_global_accel=lambda_global_accel,
-            alpha_local=0.0,
-            local_ridge=local_ridge,
-            local_bend=local_bend,
-        )
-        Lambda_unit_full = basis.build_prior_precision(
-            lambda_global_accel=0.0,
-            alpha_local=1.0,
-            local_ridge=local_ridge,
-            local_bend=local_bend,
-        )
-        glob_idx = np.r_[np.arange(0, ng), np.arange(na, na + ng)]
-        loc_idx = np.r_[np.arange(ng, na), np.arange(na + ng, 2 * na)]
-        L0_loc = Lambda_unit_full[np.ix_(loc_idx, loc_idx)]
-        R_loc_axis = None
-        if nl > 0:
-            try:
-                R_loc_axis = np.asfortranarray(cholesky(L0_loc[:nl, :nl], lower=False))
-            except np.linalg.LinAlgError:
-                R_loc_axis = None
-        cached_prior = (Lambda_glob, Lambda_unit_full, glob_idx, loc_idx, L0_loc, R_loc_axis)
-        if len(_PRIOR_CACHE) >= 16:
-            _PRIOR_CACHE.clear()
-        _PRIOR_CACHE[prior_key] = cached_prior
-    else:
-        Lambda_glob, Lambda_unit_full, glob_idx, loc_idx, L0_loc, R_loc_axis = cached_prior
+    Lambda_glob, Lambda_unit_full, glob_idx, loc_idx, L0_loc, R_loc_axis = _prior_blocks(
+        basis, lambda_global_accel, local_ridge, local_bend
+    )
 
     total_iters = 0
     final_obj = 0.0

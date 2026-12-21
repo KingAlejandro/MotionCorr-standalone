@@ -305,7 +305,10 @@ def _finalize_fisher_weights(
         float(ky[0]),
         float(ky[-1]),
     )
-    cached = _FINALIZE_W_CACHE.get(cache_key)
+    # Entries keep the keyed object alive so its id() cannot be reused by
+    # another movie's object while the entry exists; check identity on hit.
+    hit = _FINALIZE_W_CACHE.get(cache_key)
+    cached = hit[1] if hit is not None and hit[0] is dose_amp else None
     if cached is None:
         if float(dose_amp.min()) == 1.0 and float(dose_amp.max()) == 1.0:
             A_k = np.full(S_raw.shape, float(n_frames), dtype=np.float64)
@@ -339,7 +342,7 @@ def _finalize_fisher_weights(
         cached = (A_k, A2_minus_A4, ky_order, inv_order, k_mag, hp_mask, c_mult, ix0, iy0)
         if len(_FINALIZE_W_CACHE) >= 16:
             _FINALIZE_W_CACHE.clear()
-        _FINALIZE_W_CACHE[cache_key] = cached
+        _FINALIZE_W_CACHE[cache_key] = (dose_amp, cached)
     else:
         A_k, A2_minus_A4, ky_order, inv_order, k_mag, hp_mask, c_mult, ix0, iy0 = cached
 

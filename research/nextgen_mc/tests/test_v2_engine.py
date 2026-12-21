@@ -1034,6 +1034,59 @@ class TestV2Engine(unittest.TestCase):
             sess_sync.destroy()
             sess_async.destroy()
 
+    def test_id_keyed_caches_never_serve_a_reused_id(self) -> None:
+        """A cache keyed on id(obj) must not serve a later object that reuses the id.
+
+        CPython can hand a freed object's address to the next object, so id()
+        is shadowed to a constant here to force that collision deterministically.
+        """
+        from unittest.mock import patch
+
+        from research.nextgen_mc import stage2_solver, stage3_reconstruct
+
+        def same_id(_obj):
+            return 0
+
+        lam = (1.0, 1e-3, 1e-2)
+        with patch.object(stage2_solver, "id", same_id, create=True):
+            stage2_solver._PRIOR_CACHE.clear()
+            a = build_displacement_basis(n_frames=8, nx=256, ny=256, dose_per_frame=1.0)
+            stage2_solver._prior_blocks(a, *lam)
+            b = build_displacement_basis(n_frames=8, nx=256, ny=256, dose_per_frame=4.0)
+            got = stage2_solver._prior_blocks(b, *lam)[0]
+            want = b.build_prior_precision(lambda_global_accel=lam[0], alpha_local=0.0,
+                                           local_ridge=lam[1], local_bend=lam[2])
+            self.assertGreater(np.abs(want - a.build_prior_precision(
+                lambda_global_accel=lam[0], alpha_local=0.0,
+                local_ridge=lam[1], local_bend=lam[2])).max(), 1.0)
+            np.testing.assert_array_equal(got, want)
+
+            n, ky, kx = 6, 9, 5
+            kxv = np.linspace(0.0, 0.5, kx)
+            kyv = np.fft.fftfreq(ky)
+            rng = np.random.default_rng(0)
+            s_cross = rng.random((ky, kx))
+            w_eff = rng.random((ky, kx))
+            stage2_solver._A2_CACHE.clear()
+            da = np.full((n, ky, kx), 0.5, dtype=np.float32)
+            stage2_solver._compute_K_blocks(n, kxv, kyv, da, s_cross, w_eff)
+            db = np.full((n, ky, kx), 0.9, dtype=np.float32)
+            got = stage2_solver._compute_K_blocks(n, kxv, kyv, db, s_cross, w_eff)[0]
+            stage2_solver._A2_CACHE.clear()
+            want = stage2_solver._compute_K_blocks(n, kxv, kyv, db, s_cross, w_eff)[0]
+            np.testing.assert_array_equal(got, want)
+
+        with patch.object(stage3_reconstruct, "id", same_id, create=True):
+            stage3_reconstruct._SPREAD_PHI_CACHE.clear()
+            a = build_displacement_basis(n_frames=8, nx=512, ny=512, bspline_grid=5)
+            theta_a = np.random.default_rng(1).normal(scale=0.5, size=a.n_params)
+            first = stage3_reconstruct.compute_intratile_displacement_spread(a, theta_a)
+            b = build_displacement_basis(n_frames=8, nx=512, ny=512, bspline_grid=4)
+            theta_b = np.random.default_rng(2).normal(scale=0.5, size=b.n_params)
+            got = stage3_reconstruct.compute_intratile_displacement_spread(b, theta_b)
+            stage3_reconstruct._SPREAD_PHI_CACHE.clear()
+            self.assertEqual(got, stage3_reconstruct.compute_intratile_displacement_spread(b, theta_b))
+            self.assertEqual(first, stage3_reconstruct.compute_intratile_displacement_spread(a, theta_a))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -831,6 +831,7 @@ class MovieSession:
         self._hdose_key: Optional[tuple] = None
         self._s3_plan_key: Optional[tuple] = None
         self._s3_plan_cache: Optional[tuple] = None
+        self._s3_plan_basis = None  # keeps id(basis) in _s3_plan_key unique
         self._last_stage3_stats: Dict[str, Tuple[float, float, float, float]] = {}
         if frames is not None:
             self.load_frames_f32(frames)
@@ -1426,7 +1427,7 @@ class MovieSession:
         pad: int = 32,
     ) -> Stage3Result:
         plan_key = (id(basis), self.ny, self.nx, int(fft_size), int(pad))
-        if plan_key != self._s3_plan_key:
+        if plan_key != self._s3_plan_key or self._s3_plan_basis is not basis:
             c0y_arr, c0x_arr, syn_win, fft_size_eff, pad_eff = _build_recon_tile_plan(
                 self.ny, self.nx, fft_size=fft_size, pad=pad
             )
@@ -1444,6 +1445,7 @@ class MovieSession:
             xx, yy = np.meshgrid(xs, ys, indexing="xy")
             Phi_cov65 = basis.eval_spatial(xx.ravel(), yy.ravel())
             self._s3_plan_key = plan_key
+            self._s3_plan_basis = basis
             self._s3_plan_cache = (
                 c0y_i32, c0x_i32, syn_f32, fft_size_eff, pad_eff,
                 centers_x, centers_y, Phi_centers, Phi_cov65, gy, gx,

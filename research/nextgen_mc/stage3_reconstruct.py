@@ -116,7 +116,10 @@ def compute_intratile_displacement_spread(
     """
     ny, nx = basis.ny, basis.nx
     key = (id(basis), ny, nx, int(fft_size), int(pad))
-    cached = _SPREAD_PHI_CACHE.get(key)
+    # Entries keep the keyed object alive so its id() cannot be reused by
+    # another movie's object while the entry exists; check identity on hit.
+    hit = _SPREAD_PHI_CACHE.get(key)
+    cached = hit[1] if hit is not None and hit[0] is basis else None
     if cached is None:
         c0y_arr, c0x_arr, _, fft_size_eff, pad_eff = _build_recon_tile_plan(
             ny, nx, fft_size=fft_size, pad=pad
@@ -138,7 +141,7 @@ def compute_intratile_displacement_spread(
         if len(_SPREAD_PHI_CACHE) >= 16:
             _SPREAD_PHI_CACHE.clear()
         cached = (Phi_c, Phi_p, n_tiles)
-        _SPREAD_PHI_CACHE[key] = cached
+        _SPREAD_PHI_CACHE[key] = (basis, cached)
     else:
         Phi_c, Phi_p, n_tiles = cached
 

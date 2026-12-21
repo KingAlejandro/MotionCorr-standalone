@@ -872,8 +872,12 @@ __global__ void k_stage3_overlap_add(
     float wv = syn_win[rem];
     size_t dst_idx = (size_t)gy * W + gx;
 
-    atomicAdd(&out_nodw[dst_idx], wv * tiles_nodw[src_idx] * inv_n);
-    atomicAdd(&out_dw[dst_idx], wv * tiles_dw[src_idx] * inv_n);
+    if (out_nodw != nullptr) {
+        atomicAdd(&out_nodw[dst_idx], wv * tiles_nodw[src_idx] * inv_n);
+    }
+    if (out_dw != nullptr) {
+        atomicAdd(&out_dw[dst_idx], wv * tiles_dw[src_idx] * inv_n);
+    }
     if (w_sum != nullptr) {
         atomicAdd(&w_sum[dst_idx], wv);
     }
@@ -888,8 +892,8 @@ __global__ void k_divide_by_weight(
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_pix) return;
     float w = fmaxf(w_sum[i], 1e-12f);
-    out_nodw[i] /= w;
-    out_dw[i] /= w;
+    if (out_nodw != nullptr) out_nodw[i] /= w;
+    if (out_dw != nullptr) out_dw[i] /= w;
 }
 
 // ---------------------------------------------------------------------------
@@ -1560,6 +1564,13 @@ static int chunked_h2d_copy_on_stream(
         CUDA_CHECK(cudaMemcpyAsync(d_dst, h_src, n_bytes, cudaMemcpyHostToDevice, st));
         return 0;
     }
+    // Direct zero-bounce DMA when caller passes pinned/registered host memory (~22 GB/s PCIe Gen4).
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, h_src) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
+        CUDA_CHECK(cudaMemcpyAsync(d_dst, h_src, n_bytes, cudaMemcpyHostToDevice, st));
+        return 0;
+    }
+    (void)cudaGetLastError();
     const uint8_t* src = reinterpret_cast<const uint8_t*>(h_src);
     uint8_t* dst = reinterpret_cast<uint8_t*>(d_dst);
     size_t off = 0;
@@ -1626,6 +1637,7 @@ static void d2h_worker_loop(MovieGPUSession* s) {
     for (;;) {
         float *p_nodw = nullptr, *p_dw = nullptr, *p_cov = nullptr;
         size_t img_pix = 0;
+        int out_mask = 3;
         {
             std::unique_lock<std::mutex> lk(s->d2h_m);
             s->d2h_cv.wait(lk, [&] { return s->d2h_stop || s->d2h_busy; });
@@ -1634,6 +1646,7 @@ static void d2h_worker_loop(MovieGPUSession* s) {
             p_dw = s->d2h_p_dw;
             p_cov = s->d2h_p_cov;
             img_pix = s->d2h_img_pix;
+            out_mask = s->d2h_output_mask;
         }
         int rc = 0;
         cudaError_t err = cudaStreamWaitEvent(s->d2h_stream, s->s3_compute_done_ev, 0);
@@ -1641,12 +1654,12 @@ static void d2h_worker_loop(MovieGPUSession* s) {
             rc = -20;
         } else {
             size_t bytes = img_pix * sizeof(float);
-            if (chunked_d2h_copy_on_stream(s, s->d2h_stream, p_nodw, s->d_s3_out_nodw.ptr, bytes) != 0) rc = -8;
-            else if (chunked_d2h_copy_on_stream(s, s->d2h_stream, p_dw, s->d_s3_out_dw.ptr, bytes) != 0) rc = -9;
+            if ((out_mask & 1) && chunked_d2h_copy_on_stream(s, s->d2h_stream, p_nodw, s->d_s3_out_nodw.ptr, bytes) != 0) rc = -8;
+            else if ((out_mask & 2) && chunked_d2h_copy_on_stream(s, s->d2h_stream, p_dw, s->d_s3_out_dw.ptr, bytes) != 0) rc = -9;
             else if (chunked_d2h_copy_on_stream(s, s->d2h_stream, p_cov, s->d_s3_cov_mask.ptr, bytes) != 0) rc = -10;
             if (rc == 0) {
-                ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 0, s->h_s3_sv.ptr + 0, s->d2h_stats_nodw);
-                ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 2, s->h_s3_sv.ptr + 3, s->d2h_stats_dw);
+                if (out_mask & 1) ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 0, s->h_s3_sv.ptr + 0, s->d2h_stats_nodw);
+                if (out_mask & 2) ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 2, s->h_s3_sv.ptr + 3, s->d2h_stats_dw);
                 ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 4, s->h_s3_sv.ptr + 6, s->d2h_stats_cov);
             }
         }
@@ -2201,8 +2214,6 @@ void* ngmc_session_create_empty() {
         delete s;
         return nullptr;
     }
-    s->h2d_thread = std::thread(h2d_worker_loop, s);
-    s->d2h_thread = std::thread(d2h_worker_loop, s);
     return (void*)s;
 }
 
@@ -2244,6 +2255,9 @@ int ngmc_session_load_raw(
     s->H = H;
     s->W = W;
     s->has_resident_bmap = false;
+    s->s1_bmap_is_ds2 = false;
+    s->has_s1_ds2 = false;
+    s->s0_F_valid_unpooled = false;
 
     size_t frame_pix = (size_t)H * W;
     size_t total_pix = (size_t)n_frames * frame_pix;
@@ -2288,6 +2302,9 @@ int ngmc_session_load_fd(
     s->H = H;
     s->W = W;
     s->has_resident_bmap = false;
+    s->s1_bmap_is_ds2 = false;
+    s->has_s1_ds2 = false;
+    s->s0_F_valid_unpooled = false;
 
     size_t frame_pix = (size_t)H * W;
     size_t total_pix = (size_t)n_frames * frame_pix;
@@ -2344,6 +2361,7 @@ int ngmc_session_begin_async_load(
 
     {
         std::unique_lock<std::mutex> lk(s->h2d_m);
+        if (!s->h2d_thread.joinable()) s->h2d_thread = std::thread(h2d_worker_loop, s);
         s->h2d_cv.wait(lk, [s] { return !s->h2d_busy; });
         s->h2d_target_bank = next_bank;
         s->h2d_src = h_raw;
@@ -2394,6 +2412,7 @@ int ngmc_session_begin_async_load_fd(
 
     {
         std::unique_lock<std::mutex> lk(s->h2d_m);
+        if (!s->h2d_thread.joinable()) s->h2d_thread = std::thread(h2d_worker_loop, s);
         s->h2d_cv.wait(lk, [s] { return !s->h2d_busy; });
         s->h2d_target_bank = next_bank;
         s->h2d_src = nullptr;
@@ -2441,6 +2460,9 @@ int ngmc_session_finish_async_load(
     s->H = H;
     s->W = W;
     s->has_resident_bmap = false;
+    s->s1_bmap_is_ds2 = false;
+    s->has_s1_ds2 = false;
+    s->s0_F_valid_unpooled = false;
     // Run hot-pixel cleaning & frame stats on h2d_stream so they overlap with
     // Movie n's Stage 3 on s->stream (touches only d_frames_bank[bank] & defect scratch).
     cudaStream_t saved_stream = s->stream;
@@ -2573,7 +2595,7 @@ int ngmc_session_downsample(void* vs, int ds, float* h_out_ds) {
 static int run_stage0_pairwise_on_device_frames(
     MovieGPUSession* s,
     const float* d_src_ds,
-    int n_src, int ny_d, int nx_d, int ds,
+    int n_src, int ny_d, int nx_d, int ny_fft, int nx_fft, int ds,
     double pixel_size,
     const int* h_pair_i,
     const int* h_pair_j,
@@ -2585,36 +2607,43 @@ static int run_stage0_pairwise_on_device_frames(
     double* h_out_dy,
     double* h_out_psr
 ) {
-    int nfx = nx_d / 2 + 1;
-    size_t frame_pix = (size_t)ny_d * nx_d;
-    size_t spec_pix = (size_t)ny_d * nfx;
+    int nfx = nx_fft / 2 + 1;
+    size_t frame_pix_in = (size_t)ny_d * nx_d;
+    size_t frame_pix = (size_t)ny_fft * nx_fft;
+    size_t spec_pix = (size_t)ny_fft * nfx;
     size_t tot_pix = (size_t)n_src * frame_pix;
 
     // Frame means on d_src_ds
     CUDA_CHECK(s->d_frame_sums.ensure((size_t)n_src + 1));
     CUDA_CHECK(s->d_s1_means.ensure((size_t)n_src));
     CUDA_CHECK(cudaMemsetAsync(s->d_frame_sums.ptr, 0, (size_t)n_src * sizeof(double), s->stream));
-    int bx = (int)std::min<size_t>(128, (frame_pix + 255) / 256);
+    int bx = (int)std::min<size_t>(128, (frame_pix_in + 255) / 256);
     ngmc_res::k_frame_means_and_f0_stats<<<dim3(bx, n_src), 256, 0, s->stream>>>(
-        d_src_ds, s->d_frame_sums.ptr, s->d_frame_sums.ptr + n_src, n_src, frame_pix
+        d_src_ds, s->d_frame_sums.ptr, s->d_frame_sums.ptr + n_src, n_src, frame_pix_in
     );
     CUDA_CHECK(cudaGetLastError());
     ngmc_res::k_finalize_frame_means<<<(n_src + 63) / 64, 64, 0, s->stream>>>(
-        s->d_frame_sums.ptr, s->d_s1_means.ptr, n_src, frame_pix
+        s->d_frame_sums.ptr, s->d_s1_means.ptr, n_src, frame_pix_in
     );
     CUDA_CHECK(cudaGetLastError());
 
-    // Mean-subtract + Tukey(alpha=0.1)
+    // Mean-subtract + Tukey(alpha=0.1) (+ optional zero-pad to 2,3,5-smooth FFT dims)
     CUDA_CHECK(s->d_s0_win.ensure(tot_pix));
-    ngmc_res::k_s0_sub_mean_tukey<<<(int)((tot_pix + 255) / 256), 256, 0, s->stream>>>(
-        d_src_ds, s->d_s1_means.ptr, s->d_s0_win.ptr, n_src, ny_d, nx_d, 0.1f
-    );
+    if (ny_fft == ny_d && nx_fft == nx_d) {
+        ngmc_res::k_s0_sub_mean_tukey<<<(int)((tot_pix + 255) / 256), 256, 0, s->stream>>>(
+            d_src_ds, s->d_s1_means.ptr, s->d_s0_win.ptr, n_src, ny_d, nx_d, 0.1f
+        );
+    } else {
+        ngmc_res::k_s0_sub_mean_tukey_pad<<<(int)((tot_pix + 255) / 256), 256, 0, s->stream>>>(
+            d_src_ds, s->d_s1_means.ptr, s->d_s0_win.ptr, n_src, ny_d, nx_d, ny_fft, nx_fft, 0.1f
+        );
+    }
     CUDA_CHECK(cudaGetLastError());
 
     // Batched R2C FFT (cached plan)
     CUDA_CHECK(s->d_s0_F.ensure((size_t)n_src * spec_pix));
     cufftHandle plan_r2c = 0;
-    CUFFT_CHECK(s->plans.get(ny_d, nx_d, n_src, CUFFT_R2C, s->stream, &plan_r2c));
+    CUFFT_CHECK(s->plans.get(ny_fft, nx_fft, n_src, CUFFT_R2C, s->stream, &plan_r2c));
     CUFFT_CHECK(cufftExecR2C(plan_r2c, s->d_s0_win.ptr, s->d_s0_F.ptr));
 
     // Build bandpass filter on GPU + find bp_max
@@ -2622,7 +2651,7 @@ static int run_stage0_pairwise_on_device_frames(
     CUDA_CHECK(s->d_s0_bp_max.ensure(1));
     CUDA_CHECK(cudaMemsetAsync(s->d_s0_bp_max.ptr, 0, sizeof(float), s->stream));
     ngmc_res::k_s0_build_bp<<<(int)((spec_pix + 255) / 256), 256, 0, s->stream>>>(
-        s->d_s0_bp.ptr, s->d_s0_bp_max.ptr, ny_d, nx_d, nfx, (double)ds, pixel_size
+        s->d_s0_bp.ptr, s->d_s0_bp_max.ptr, ny_fft, nx_fft, nfx, (double)ds, pixel_size
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -2643,7 +2672,7 @@ static int run_stage0_pairwise_on_device_frames(
         CUDA_CHECK(cudaMemcpyAsync(s->d_s0_shifts.ptr, h_init_shifts_or_null, (size_t)n_src * 2 * sizeof(double), cudaMemcpyHostToDevice, s->stream));
         int total = (int)((size_t)n_src * spec_pix);
         k_apply_preshift<<<(total + 255) / 256, 256, 0, s->stream>>>(
-            s->d_s0_F.ptr, s->d_s0_shifts.ptr, n_src, ny_d, nfx, (double)ds
+            s->d_s0_F.ptr, s->d_s0_shifts.ptr, n_src, ny_fft, nfx, (double)ds
         );
         CUDA_CHECK(cudaGetLastError());
     }
@@ -2662,7 +2691,7 @@ static int run_stage0_pairwise_on_device_frames(
     CUDA_CHECK(s->d_s0_psr.ensure((size_t)n_pairs));
 
     cufftHandle plan_c2r = 0;
-    CUFFT_CHECK(s->plans.get(ny_d, nx_d, max_b, CUFFT_C2R, s->stream, &plan_c2r));
+    CUFFT_CHECK(s->plans.get(ny_fft, nx_fft, max_b, CUFFT_C2R, s->stream, &plan_c2r));
 
     for (int off = 0; off < n_pairs; off += max_b) {
         int b = std::min(max_b, n_pairs - off);
@@ -2676,7 +2705,7 @@ static int run_stage0_pairwise_on_device_frames(
         CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s0_cross.ptr, s->d_s0_cc.ptr));
 
         k_find_peaks_2d<<<b, 512, 0, s->stream>>>(
-            s->d_s0_cc.ptr, b, ny_d, nx_d, r_search,
+            s->d_s0_cc.ptr, b, ny_fft, nx_fft, r_search,
             s->d_s0_dx.ptr + off, s->d_s0_dy.ptr + off, s->d_s0_psr.ptr + off
         );
         CUDA_CHECK(cudaGetLastError());
@@ -2689,8 +2718,8 @@ static int run_stage0_pairwise_on_device_frames(
     return 0;
 }
 
-// Full GPU Stage 0 Level 1: downsample + mean-sub + Tukey + R2C + whitening + pairwise C2R + peaks
-int ngmc_session_stage0_pairwise(
+// Full GPU Stage 0 Level 1 with optional 2,3,5-smooth FFT padding
+int ngmc_session_stage0_pairwise_ex(
     void* vs,
     int ds,
     double pixel_size,
@@ -2699,11 +2728,14 @@ int ngmc_session_stage0_pairwise(
     int n_pairs,
     const double* h_init_shifts_or_null,
     int r_search,
+    int smooth_pad,
     double* h_out_dx,
     double* h_out_dy,
     double* h_out_psr,
     int* h_ny_d_out,
-    int* h_nx_d_out
+    int* h_nx_d_out,
+    int* h_ny_fft_out,
+    int* h_nx_fft_out
 ) {
     MovieGPUSession* s = (MovieGPUSession*)vs;
     if (!s || n_pairs <= 0) return -1;
@@ -2728,16 +2760,50 @@ int ngmc_session_stage0_pairwise(
         nx_d = s->W;
         d_src_ds = s->d_frames().ptr;
     }
+    int ny_fft = smooth_pad ? ngmc_res::ngmc_next_smooth_235_even(ny_d) : ny_d;
+    int nx_fft = smooth_pad ? ngmc_res::ngmc_next_smooth_235_even(nx_d) : nx_d;
     s->s0_ds_ny = ny_d;
     s->s0_ds_nx = nx_d;
+    s->s0_fft_ny = ny_fft;
+    s->s0_fft_nx = nx_fft;
     s->s0_ds_factor = ds;
+    s->s0_smooth_pad = smooth_pad ? 1 : 0;
+    s->s0_F_valid_unpooled = false;
     if (h_ny_d_out) *h_ny_d_out = ny_d;
     if (h_nx_d_out) *h_nx_d_out = nx_d;
+    if (h_ny_fft_out) *h_ny_fft_out = ny_fft;
+    if (h_nx_fft_out) *h_nx_fft_out = nx_fft;
 
-    return run_stage0_pairwise_on_device_frames(
-        s, d_src_ds, N, ny_d, nx_d, ds, pixel_size,
+    int rc = run_stage0_pairwise_on_device_frames(
+        s, d_src_ds, N, ny_d, nx_d, ny_fft, nx_fft, ds, pixel_size,
         h_pair_i, h_pair_j, n_pairs, h_init_shifts_or_null, r_search, 1,
         h_out_dx, h_out_dy, h_out_psr
+    );
+    if (rc == 0 && h_init_shifts_or_null == nullptr) {
+        s->s0_F_valid_unpooled = true;
+    }
+    return rc;
+}
+
+int ngmc_session_stage0_pairwise(
+    void* vs,
+    int ds,
+    double pixel_size,
+    const int* h_pair_i,
+    const int* h_pair_j,
+    int n_pairs,
+    const double* h_init_shifts_or_null,
+    int r_search,
+    double* h_out_dx,
+    double* h_out_dy,
+    double* h_out_psr,
+    int* h_ny_d_out,
+    int* h_nx_d_out
+) {
+    return ngmc_session_stage0_pairwise_ex(
+        vs, ds, pixel_size, h_pair_i, h_pair_j, n_pairs,
+        h_init_shifts_or_null, r_search, 0,
+        h_out_dx, h_out_dy, h_out_psr, h_ny_d_out, h_nx_d_out, nullptr, nullptr
     );
 }
 
@@ -2762,10 +2828,13 @@ int ngmc_session_stage0_pairwise_pooled(
     if (M < 2) return -2;
     int ny_d = s->s0_ds_ny;
     int nx_d = s->s0_ds_nx;
+    int ny_fft = (s->s0_fft_ny >= ny_d) ? s->s0_fft_ny : ny_d;
+    int nx_fft = (s->s0_fft_nx >= nx_d) ? s->s0_fft_nx : nx_d;
     int ds = s->s0_ds_factor;
     const float* d_src = (ds > 1) ? s->d_s0_ds.ptr : s->d_frames().ptr;
     size_t frame_pix = (size_t)ny_d * nx_d;
 
+    s->s0_F_valid_unpooled = false;
     CUDA_CHECK(s->d_s0_pool.ensure((size_t)M * frame_pix));
     dim3 grd_p((int)((frame_pix + 255) / 256), M);
     ngmc_res::k_temporal_pool_frames<<<grd_p, 256, 0, s->stream>>>(
@@ -2774,13 +2843,13 @@ int ngmc_session_stage0_pairwise_pooled(
     CUDA_CHECK(cudaGetLastError());
 
     return run_stage0_pairwise_on_device_frames(
-        s, s->d_s0_pool.ptr, M, ny_d, nx_d, ds, pixel_size,
+        s, s->d_s0_pool.ptr, M, ny_d, nx_d, ny_fft, nx_fft, ds, pixel_size,
         h_pair_i, h_pair_j, n_pairs, nullptr, r_search, M,
         h_out_dx, h_out_dy, h_out_psr
     );
 }
 
-// Stage 0 Level 2: GPU fine Fourier LOO refinement (uses resident d_s0_ds!)
+// Stage 0 Level 2: GPU fine Fourier LOO refinement (reuses resident d_s0_F when unpooled!)
 int ngmc_session_stage0_fine_prepare(
     void* vs,
     int do_extra_ds2,
@@ -2797,53 +2866,69 @@ int ngmc_session_stage0_fine_prepare(
     int N = s->n_frames;
     int wy = s->s0_ds_ny;
     int wx = s->s0_ds_nx;
-    const float* d_in = (s->s0_ds_factor > 1) ? s->d_s0_ds.ptr : s->d_frames().ptr;
-    const float* d_work = d_in;
+    int wy_fft = (s->s0_fft_ny >= wy) ? s->s0_fft_ny : wy;
+    int wx_fft = (s->s0_fft_nx >= wx) ? s->s0_fft_nx : wx;
 
-    if (do_extra_ds2) {
-        int wy2 = wy / 2;
-        int wx2 = wx / 2;
-        size_t tot2 = (size_t)N * wy2 * wx2;
-        CUDA_CHECK(s->d_s0f_work.ensure(tot2));
-        k_downsample_box<<<(int)((tot2 + 255) / 256), 256, 0, s->stream>>>(
-            d_in, s->d_s0f_work.ptr, N, wy, wx, wy2, wx2, 2
+    const bool reuse_s0_F = (!do_extra_ds2 && s->s0_F_valid_unpooled && s->d_s0_F.ptr != nullptr);
+    if (!reuse_s0_F) {
+        const float* d_in = (s->s0_ds_factor > 1) ? s->d_s0_ds.ptr : s->d_frames().ptr;
+        const float* d_work = d_in;
+
+        if (do_extra_ds2) {
+            int wy2 = wy / 2;
+            int wx2 = wx / 2;
+            size_t tot2 = (size_t)N * wy2 * wx2;
+            CUDA_CHECK(s->d_s0f_work.ensure(tot2));
+            k_downsample_box<<<(int)((tot2 + 255) / 256), 256, 0, s->stream>>>(
+                d_in, s->d_s0f_work.ptr, N, wy, wx, wy2, wx2, 2
+            );
+            CUDA_CHECK(cudaGetLastError());
+            wy = wy2;
+            wx = wx2;
+            d_work = s->d_s0f_work.ptr;
+        }
+        wy_fft = s->s0_smooth_pad ? ngmc_res::ngmc_next_smooth_235_even(wy) : wy;
+        wx_fft = s->s0_smooth_pad ? ngmc_res::ngmc_next_smooth_235_even(wx) : wx;
+
+        int nfx_full = wx_fft / 2 + 1;
+        size_t frame_pix_in = (size_t)wy * wx;
+        size_t frame_pix = (size_t)wy_fft * wx_fft;
+        size_t spec_pix = (size_t)wy_fft * nfx_full;
+        size_t tot_pix = (size_t)N * frame_pix;
+
+        // Frame means + Tukey(alpha=0.1) + batched R2C FFT
+        CUDA_CHECK(s->d_frame_sums.ensure((size_t)N + 1));
+        CUDA_CHECK(s->d_s1_means.ensure((size_t)N));
+        CUDA_CHECK(cudaMemsetAsync(s->d_frame_sums.ptr, 0, (size_t)N * sizeof(double), s->stream));
+        int bx = (int)std::min<size_t>(128, (frame_pix_in + 255) / 256);
+        ngmc_res::k_frame_means_and_f0_stats<<<dim3(bx, N), 256, 0, s->stream>>>(
+            d_work, s->d_frame_sums.ptr, s->d_frame_sums.ptr + N, N, frame_pix_in
         );
         CUDA_CHECK(cudaGetLastError());
-        wy = wy2;
-        wx = wx2;
-        d_work = s->d_s0f_work.ptr;
+        ngmc_res::k_finalize_frame_means<<<(N + 63) / 64, 64, 0, s->stream>>>(
+            s->d_frame_sums.ptr, s->d_s1_means.ptr, N, frame_pix_in
+        );
+        CUDA_CHECK(cudaGetLastError());
+
+        CUDA_CHECK(s->d_s0_win.ensure(tot_pix));
+        if (wy_fft == wy && wx_fft == wx) {
+            ngmc_res::k_s0_sub_mean_tukey<<<(int)((tot_pix + 255) / 256), 256, 0, s->stream>>>(
+                d_work, s->d_s1_means.ptr, s->d_s0_win.ptr, N, wy, wx, 0.1f
+            );
+        } else {
+            ngmc_res::k_s0_sub_mean_tukey_pad<<<(int)((tot_pix + 255) / 256), 256, 0, s->stream>>>(
+                d_work, s->d_s1_means.ptr, s->d_s0_win.ptr, N, wy, wx, wy_fft, wx_fft, 0.1f
+            );
+        }
+        CUDA_CHECK(cudaGetLastError());
+
+        CUDA_CHECK(s->d_s0_F.ensure((size_t)N * spec_pix));
+        cufftHandle plan_r2c = 0;
+        CUFFT_CHECK(s->plans.get(wy_fft, wx_fft, N, CUFFT_R2C, s->stream, &plan_r2c));
+        CUFFT_CHECK(cufftExecR2C(plan_r2c, s->d_s0_win.ptr, s->d_s0_F.ptr));
     }
 
-    int nfx_full = wx / 2 + 1;
-    size_t frame_pix = (size_t)wy * wx;
-    size_t spec_pix = (size_t)wy * nfx_full;
-    size_t tot_pix = (size_t)N * frame_pix;
-
-    // Frame means + Tukey(alpha=0.1) + batched R2C FFT
-    CUDA_CHECK(s->d_frame_sums.ensure((size_t)N + 1));
-    CUDA_CHECK(s->d_s1_means.ensure((size_t)N));
-    CUDA_CHECK(cudaMemsetAsync(s->d_frame_sums.ptr, 0, (size_t)N * sizeof(double), s->stream));
-    int bx = (int)std::min<size_t>(128, (frame_pix + 255) / 256);
-    ngmc_res::k_frame_means_and_f0_stats<<<dim3(bx, N), 256, 0, s->stream>>>(
-        d_work, s->d_frame_sums.ptr, s->d_frame_sums.ptr + N, N, frame_pix
-    );
-    CUDA_CHECK(cudaGetLastError());
-    ngmc_res::k_finalize_frame_means<<<(N + 63) / 64, 64, 0, s->stream>>>(
-        s->d_frame_sums.ptr, s->d_s1_means.ptr, N, frame_pix
-    );
-    CUDA_CHECK(cudaGetLastError());
-
-    CUDA_CHECK(s->d_s0_win.ensure(tot_pix));
-    ngmc_res::k_s0_sub_mean_tukey<<<(int)((tot_pix + 255) / 256), 256, 0, s->stream>>>(
-        d_work, s->d_s1_means.ptr, s->d_s0_win.ptr, N, wy, wx, 0.1f
-    );
-    CUDA_CHECK(cudaGetLastError());
-
-    CUDA_CHECK(s->d_s0_F.ensure((size_t)N * spec_pix));
-    cufftHandle plan_r2c = 0;
-    CUFFT_CHECK(s->plans.get(wy, wx, N, CUFFT_R2C, s->stream, &plan_r2c));
-    CUFFT_CHECK(cufftExecR2C(plan_r2c, s->d_s0_win.ptr, s->d_s0_F.ptr));
-
+    int nfx_full = wx_fft / 2 + 1;
     int n_k = nky * nkx;
     s->s0f_n_k = n_k;
     CUDA_CHECK(s->d_s0f_ky_idx.ensure((size_t)nky));
@@ -2864,7 +2949,7 @@ int ngmc_session_stage0_fine_prepare(
     size_t tot_crop = (size_t)N * n_k;
     k_crop_tile_spectra<<<(int)((tot_crop + 255) / 256), 256, 0, s->stream>>>(
         s->d_s0_F.ptr, s->d_s0f_ky_idx.ptr, s->d_s0f_kx_idx.ptr, s->d_s0f_F_crop.ptr,
-        N, wy, nfx_full, nky, nkx
+        N, wy_fft, nfx_full, nky, nkx
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -2940,30 +3025,107 @@ int ngmc_session_stage0_fine_eval(
     return 0;
 }
 
-// Resident Stage 1 fixed pattern: keeps d_bmap on GPU, returns rel_rms directly!
-int ngmc_session_fixed_pattern_resident(
+// Stage 1: prepare 2x anti-aliased halfband FIR decimated frames on GPU
+int ngmc_session_stage1_prepare_ds2(void* vs, int* h_H2_out, int* h_W2_out) {
+    MovieGPUSession* s = (MovieGPUSession*)vs;
+    if (!s || s->n_frames <= 0 || s->H < 16 || s->W < 16) return -1;
+    int N = s->n_frames, H = s->H, W = s->W;
+    int H2 = H / 2, W2 = W / 2;
+    size_t frame_pix_in = (size_t)H * W;
+    size_t frame_pix_2 = (size_t)H2 * W2;
+    int batch_b = std::min(N, 2); // <= 67 MB tmp, stays hot in L2 cache
+
+    CUDA_CHECK(s->d_s1_ds2.ensure((size_t)N * frame_pix_2));
+    CUDA_CHECK(s->d_s1_ds2_tmp.ensure((size_t)batch_b * H * W2));
+
+    dim3 blk(32, 8);
+    for (int off = 0; off < N; off += batch_b) {
+        int b = std::min(batch_b, N - off);
+        dim3 grd_x((W2 + 31) / 32, (H + 7) / 8, b);
+        ngmc_res::k_decim2x_aa_x<<<grd_x, blk, 0, s->stream>>>(
+            s->d_frames().ptr + (size_t)off * frame_pix_in,
+            s->d_s1_ds2_tmp.ptr, b, H, W, W2
+        );
+        CUDA_CHECK(cudaGetLastError());
+        dim3 grd_y((W2 + 31) / 32, (H2 + 7) / 8, b);
+        ngmc_res::k_decim2x_aa_y<<<grd_y, blk, 0, s->stream>>>(
+            s->d_s1_ds2_tmp.ptr,
+            s->d_s1_ds2.ptr + (size_t)off * frame_pix_2, b, H, H2, W2
+        );
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // Compute per-frame means and frame0_std of d_s1_ds2 (used by fixed-pattern removal)
+    CUDA_CHECK(s->d_frame_sums.ensure((size_t)N + 1));
+    CUDA_CHECK(s->d_s1_ds2_means.ensure((size_t)N));
+    CUDA_CHECK(s->h_stat_f64.ensure(2));
+    CUDA_CHECK(cudaMemsetAsync(s->d_frame_sums.ptr, 0, ((size_t)N + 1) * sizeof(double), s->stream));
+    int bx = (int)std::min<size_t>(128, (frame_pix_2 + 255) / 256);
+    ngmc_res::k_frame_means_and_f0_stats<<<dim3(bx, N), 256, 0, s->stream>>>(
+        s->d_s1_ds2.ptr, s->d_frame_sums.ptr, s->d_frame_sums.ptr + N, N, frame_pix_2
+    );
+    CUDA_CHECK(cudaGetLastError());
+    ngmc_res::k_finalize_frame_means<<<(N + 63) / 64, 64, 0, s->stream>>>(
+        s->d_frame_sums.ptr, s->d_s1_ds2_means.ptr, N, frame_pix_2
+    );
+    CUDA_CHECK(cudaGetLastError());
+
+    double h_f0[2] = {0.0, 0.0};
+    CUDA_CHECK(cudaMemcpyAsync(&h_f0[0], s->d_frame_sums.ptr + 0, sizeof(double), cudaMemcpyDeviceToHost, s->stream));
+    CUDA_CHECK(cudaMemcpyAsync(&h_f0[1], s->d_frame_sums.ptr + N, sizeof(double), cudaMemcpyDeviceToHost, s->stream));
+    CUDA_CHECK(cudaStreamSynchronize(s->stream));
+    double m0 = h_f0[0] / (double)frame_pix_2;
+    double var0 = fmax(0.0, h_f0[1] / (double)frame_pix_2 - m0 * m0);
+    s->s1_ds2_f0_std = sqrt(var0) + 1e-12;
+    s->s1_ds2_H = H2;
+    s->s1_ds2_W = W2;
+    s->has_s1_ds2 = true;
+    if (h_H2_out) *h_H2_out = H2;
+    if (h_W2_out) *h_W2_out = W2;
+    return 0;
+}
+
+// Resident Stage 1 fixed pattern: supports full-res or 2x-decimated source, exact or smooth-padded FFT!
+int ngmc_session_fixed_pattern_ex(
     void* vs,
     const double* h_shifts,
     float wiener_thresh,
+    int use_ds2,
+    int smooth_pad,
     float* h_b_map_or_null,
     double* h_rel_rms_out
 ) {
     MovieGPUSession* s = (MovieGPUSession*)vs;
     if (!s) return -1;
-    int n_frames = s->n_frames, ny = s->H, nx = s->W;
-    int nfx = nx / 2 + 1;
+    if (use_ds2 && !s->has_s1_ds2) return -2;
+    int n_frames = s->n_frames;
+    int ny = use_ds2 ? s->s1_ds2_H : s->H;
+    int nx = use_ds2 ? s->s1_ds2_W : s->W;
+    const float* d_src = use_ds2 ? s->d_s1_ds2.ptr : s->d_frames().ptr;
+    const float* d_means = use_ds2 ? s->d_s1_ds2_means.ptr : s->d_frame_means.ptr;
+    double f0_std = use_ds2 ? s->s1_ds2_f0_std : s->frame0_std;
+
+    int ny_fft = smooth_pad ? ngmc_res::ngmc_next_smooth_235_even(ny) : ny;
+    int nx_fft = smooth_pad ? ngmc_res::ngmc_next_smooth_235_even(nx) : nx;
+    bool padded = (ny_fft != ny || nx_fft != nx);
+
+    int nfx = nx_fft / 2 + 1;
     size_t frame_pix = (size_t)ny * nx;
-    size_t spec_pix = (size_t)ny * nfx;
-    int batch_cap = std::min(n_frames, 12);
+    size_t fft_pix = (size_t)ny_fft * nx_fft;
+    size_t spec_pix = (size_t)ny_fft * nfx;
+    int batch_cap = std::min(n_frames, use_ds2 ? 24 : 12);
 
     CUDA_CHECK(s->d_fp_F.ensure((size_t)batch_cap * spec_pix));
+    if (padded) {
+        CUDA_CHECK(s->d_fp_buf.ensure((size_t)batch_cap * fft_pix));
+    }
     CUDA_CHECK(s->d_fp_yd.ensure(spec_pix));
     CUDA_CHECK(s->d_fp_ya.ensure(spec_pix));
     CUDA_CHECK(s->d_fp_M.ensure(spec_pix));
     CUDA_CHECK(s->d_fp_P.ensure(spec_pix));
     CUDA_CHECK(s->d_fp_sh.ensure((size_t)n_frames * 2));
     CUDA_CHECK(s->d_fp_ex.ensure((size_t)batch_cap * nfx));
-    CUDA_CHECK(s->d_fp_ey.ensure((size_t)batch_cap * ny));
+    CUDA_CHECK(s->d_fp_ey.ensure((size_t)batch_cap * ny_fft));
     CUDA_CHECK(s->d_bmap.ensure(frame_pix));
     CUDA_CHECK(s->d_stat_f64.ensure(1));
     CUDA_CHECK(s->h_stat_f64.ensure(1));
@@ -2975,25 +3137,35 @@ int ngmc_session_fixed_pattern_resident(
     CUDA_CHECK(cudaMemcpyAsync(s->d_fp_sh.ptr, h_shifts, (size_t)n_frames * 2 * sizeof(double), cudaMemcpyHostToDevice, s->stream));
 
     cufftHandle plan_r2c = 0;
-    CUFFT_CHECK(s->plans.get(ny, nx, batch_cap, CUFFT_R2C, s->stream, &plan_r2c));
-    int max_dim = (ny > nfx) ? ny : nfx;
+    CUFFT_CHECK(s->plans.get(ny_fft, nx_fft, batch_cap, CUFFT_R2C, s->stream, &plan_r2c));
+    int max_dim = (ny_fft > nfx) ? ny_fft : nfx;
 
     for (int off = 0; off < n_frames; off += batch_cap) {
         int b = std::min(batch_cap, n_frames - off);
         cufftHandle cur_plan = plan_r2c;
         if (b < batch_cap) {
-            CUFFT_CHECK(s->plans.get(ny, nx, b, CUFFT_R2C, s->stream, &cur_plan));
+            CUFFT_CHECK(s->plans.get(ny_fft, nx_fft, b, CUFFT_R2C, s->stream, &cur_plan));
         }
-        CUFFT_CHECK(cufftExecR2C(cur_plan, s->d_frames().ptr + (size_t)off * frame_pix, s->d_fp_F.ptr));
+        if (padded) {
+            size_t tot_pad = (size_t)b * fft_pix;
+            ngmc_res::k_fp_pad_sub_mean<<<(int)((tot_pad + 255) / 256), 256, 0, s->stream>>>(
+                d_src + (size_t)off * frame_pix, d_means + off, s->d_fp_buf.ptr,
+                b, ny, nx, ny_fft, nx_fft
+            );
+            CUDA_CHECK(cudaGetLastError());
+            CUFFT_CHECK(cufftExecR2C(cur_plan, s->d_fp_buf.ptr, s->d_fp_F.ptr));
+        } else {
+            CUFFT_CHECK(cufftExecR2C(cur_plan, const_cast<float*>(d_src) + (size_t)off * frame_pix, s->d_fp_F.ptr));
+        }
         dim3 grd_p((max_dim + 255) / 256, b);
         ngmc_res::k_fp_build_phase_1d<<<grd_p, 256, 0, s->stream>>>(
-            s->d_fp_sh.ptr + off * 2, s->d_fp_ex.ptr, s->d_fp_ey.ptr, b, ny, nx, nfx
+            s->d_fp_sh.ptr + off * 2, s->d_fp_ex.ptr, s->d_fp_ey.ptr, b, ny_fft, nx_fft, nfx
         );
         CUDA_CHECK(cudaGetLastError());
         ngmc_res::k_fp_accum_batch_sep<<<(int)((spec_pix + 255) / 256), 256, 0, s->stream>>>(
             s->d_fp_F.ptr, s->d_fp_ex.ptr, s->d_fp_ey.ptr,
             s->d_fp_yd.ptr, s->d_fp_ya.ptr, s->d_fp_P.ptr, s->d_fp_M.ptr,
-            b, ny, nfx
+            b, ny_fft, nfx
         );
         CUDA_CHECK(cudaGetLastError());
     }
@@ -3005,15 +3177,22 @@ int ngmc_session_fixed_pattern_resident(
     CUDA_CHECK(cudaGetLastError());
 
     cufftHandle plan_c2r = 0;
-    CUFFT_CHECK(s->plans.get(ny, nx, 1, CUFFT_C2R, s->stream, &plan_c2r));
-    CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_fp_F.ptr, s->d_bmap.ptr));
-
+    CUFFT_CHECK(s->plans.get(ny_fft, nx_fft, 1, CUFFT_C2R, s->stream, &plan_c2r));
     CUDA_CHECK(cudaMemsetAsync(s->d_stat_f64.ptr, 0, sizeof(double), s->stream));
-    ngmc_res::k_scale_and_sumsq<<<256, 256, 0, s->stream>>>(
-        s->d_bmap.ptr, 1.0f / (float)frame_pix, frame_pix, s->d_stat_f64.ptr
-    );
+    if (padded) {
+        CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_fp_F.ptr, s->d_fp_buf.ptr));
+        ngmc_res::k_fp_crop_scale_sumsq<<<256, 256, 0, s->stream>>>(
+            s->d_fp_buf.ptr, s->d_bmap.ptr, 1.0f / (float)fft_pix, ny, nx, nx_fft, s->d_stat_f64.ptr
+        );
+    } else {
+        CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_fp_F.ptr, s->d_bmap.ptr));
+        ngmc_res::k_scale_and_sumsq<<<256, 256, 0, s->stream>>>(
+            s->d_bmap.ptr, 1.0f / (float)frame_pix, frame_pix, s->d_stat_f64.ptr
+        );
+    }
     CUDA_CHECK(cudaGetLastError());
     s->has_resident_bmap = true;
+    s->s1_bmap_is_ds2 = (use_ds2 != 0);
 
     CUDA_CHECK(cudaMemcpyAsync(s->h_stat_f64.ptr, s->d_stat_f64.ptr, sizeof(double), cudaMemcpyDeviceToHost, s->stream));
     if (h_b_map_or_null != nullptr) {
@@ -3023,9 +3202,19 @@ int ngmc_session_fixed_pattern_resident(
 
     if (h_rel_rms_out) {
         double rms = sqrt(s->h_stat_f64.ptr[0] / (double)frame_pix);
-        *h_rel_rms_out = rms / s->frame0_std;
+        *h_rel_rms_out = rms / f0_std;
     }
     return 0;
+}
+
+int ngmc_session_fixed_pattern_resident(
+    void* vs,
+    const double* h_shifts,
+    float wiener_thresh,
+    float* h_b_map_or_null,
+    double* h_rel_rms_out
+) {
+    return ngmc_session_fixed_pattern_ex(vs, h_shifts, wiener_thresh, 0, 0, h_b_map_or_null, h_rel_rms_out);
 }
 
 int ngmc_session_fixed_pattern(
@@ -3041,8 +3230,9 @@ int ngmc_session_fixed_pattern(
     return ngmc_session_fixed_pattern_resident(vs, h_shifts, wiener_thresh, h_b_map, nullptr);
 }
 
-int ngmc_session_stage1_tiles_and_power_ex(
+int ngmc_session_stage1_tiles_and_power_v2(
     void* vs,
+    int use_ds2,
     int use_resident_bmap,
     const float* h_b_map_or_null,
     const int* h_y0s, const int* h_x0s, int n_tiles,
@@ -3054,7 +3244,11 @@ int ngmc_session_stage1_tiles_and_power_ex(
 ) {
     MovieGPUSession* s = (MovieGPUSession*)vs;
     if (!s) return -1;
-    int n_frames = s->n_frames, H = s->H, W = s->W;
+    if (use_ds2 && !s->has_s1_ds2) return -2;
+    int n_frames = s->n_frames;
+    int H = use_ds2 ? s->s1_ds2_H : s->H;
+    int W = use_ds2 ? s->s1_ds2_W : s->W;
+    const float* d_src = use_ds2 ? s->d_s1_ds2.ptr : s->d_frames().ptr;
     int n_k = nky * nkx;
     s->n_tiles = n_tiles; s->nky = nky; s->nkx = nkx;
     s->s2_use_act = false;
@@ -3063,7 +3257,7 @@ int ngmc_session_stage1_tiles_and_power_ex(
     CUDA_CHECK(s->d_F_tiles.ensure((size_t)n_tiles * n_frames * n_k));
 
     const float* d_bmap = nullptr;
-    if (use_resident_bmap && s->has_resident_bmap) {
+    if (use_resident_bmap && s->has_resident_bmap && s->s1_bmap_is_ds2 == (use_ds2 != 0)) {
         d_bmap = s->d_bmap.ptr;
     } else if (h_b_map_or_null != nullptr) {
         CUDA_CHECK(s->d_bmap.ensure((size_t)H * W));
@@ -3083,14 +3277,31 @@ int ngmc_session_stage1_tiles_and_power_ex(
     CUDA_CHECK(cudaMemcpyAsync(s->d_s1_kx_idx.ptr, h_kx_idx, (size_t)nkx * sizeof(int), cudaMemcpyHostToDevice, s->stream));
 
     int nfx_full = tw / 2 + 1;
-    int batch_cap = std::max(1, std::min(n_tiles, (int)(512000000ULL / ((size_t)n_frames * th * tw * sizeof(float) + 1))));
-    batch_cap = std::min(batch_cap, 16);
-    if (n_tiles > batch_cap) {
-        for (int d = batch_cap; d >= std::max(1, batch_cap / 2); --d) {
+    int max_cap = std::max(1, std::min(n_tiles, (int)(512000000ULL / ((size_t)n_frames * th * tw * sizeof(float) + 1))));
+    max_cap = std::min(max_cap, use_ds2 ? 32 : 16);
+    int batch_cap = max_cap;
+    if (n_tiles > max_cap) {
+        int lo = std::max(1, max_cap / 2);
+        bool found_div = false;
+        for (int d = max_cap; d >= lo; --d) {
             if (n_tiles % d == 0) {
                 batch_cap = d;
+                found_div = true;
                 break;
             }
+        }
+        if (!found_div) {
+            int best_b = max_cap;
+            int best_waste = 1 << 30;
+            for (int d = max_cap; d >= lo; --d) {
+                int nb = (n_tiles + d - 1) / d;
+                int waste = nb * d - n_tiles;
+                if (waste < best_waste) {
+                    best_waste = waste;
+                    best_b = d;
+                }
+            }
+            batch_cap = best_b;
         }
     }
 
@@ -3115,7 +3326,7 @@ int ngmc_session_stage1_tiles_and_power_ex(
             CUDA_CHECK(cudaGetLastError());
         }
         ngmc_res::k_tile_mean_2d<<<n_planes, blk_m, 0, s->stream>>>(
-            s->d_frames().ptr, d_bmap ? s->d_s1_bmap_means.ptr : nullptr,
+            d_src, d_bmap ? s->d_s1_bmap_means.ptr : nullptr,
             s->d_s1_y0.ptr, s->d_s1_x0.ptr, s->d_s1_means.ptr,
             off, b, n_frames, H, W, th, tw
         );
@@ -3125,13 +3336,13 @@ int ngmc_session_stage1_tiles_and_power_ex(
         if ((tw & 3) == 0) {
             dim3 grd_t(((tw / 4) + 31) / 32, (th + 7) / 8, n_planes);
             k_extract_windowed_tiles_fp_vec4<<<grd_t, blk_t, 0, s->stream>>>(
-                s->d_frames().ptr, d_bmap, s->d_s1_y0.ptr, s->d_s1_x0.ptr, s->d_s1_win.ptr,
+                d_src, d_bmap, s->d_s1_y0.ptr, s->d_s1_x0.ptr, s->d_s1_win.ptr,
                 s->d_s1_means.ptr, s->d_s1_tiles.ptr, off, b, n_frames, H, W, th, tw
             );
         } else {
             dim3 grd_t((tw + 31) / 32, (th + 7) / 8, n_planes);
             k_extract_windowed_tiles_fp<<<grd_t, blk_t, 0, s->stream>>>(
-                s->d_frames().ptr, d_bmap, s->d_s1_y0.ptr, s->d_s1_x0.ptr, s->d_s1_win.ptr,
+                d_src, d_bmap, s->d_s1_y0.ptr, s->d_s1_x0.ptr, s->d_s1_win.ptr,
                 s->d_s1_means.ptr, s->d_s1_tiles.ptr, off, b, n_frames, H, W, th, tw
             );
         }
@@ -3182,6 +3393,26 @@ int ngmc_session_stage1_tiles_and_power_ex(
     CUDA_CHECK(cudaMemcpyAsync(h_P_raw_out, s->d_s1_P.ptr, (size_t)n_k * sizeof(double), cudaMemcpyDeviceToHost, s->stream));
     CUDA_CHECK(cudaStreamSynchronize(s->stream));
     return 0;
+}
+
+int ngmc_session_stage1_tiles_and_power_ex(
+    void* vs,
+    int use_resident_bmap,
+    const float* h_b_map_or_null,
+    const int* h_y0s, const int* h_x0s, int n_tiles,
+    int th, int tw, const float* h_win,
+    const int* h_ky_idx, int nky, const int* h_kx_idx, int nkx,
+    const float* h_kx_flat, const float* h_ky_flat,
+    const float* h_dose_amp, const double* h_g_shifts,
+    double* h_S_raw_out, double* h_P_raw_out
+) {
+    return ngmc_session_stage1_tiles_and_power_v2(
+        vs, 0, use_resident_bmap, h_b_map_or_null,
+        h_y0s, h_x0s, n_tiles, th, tw, h_win,
+        h_ky_idx, nky, h_kx_idx, nkx,
+        h_kx_flat, h_ky_flat, h_dose_amp, h_g_shifts,
+        h_S_raw_out, h_P_raw_out
+    );
 }
 
 int ngmc_session_stage1_tiles_and_power(
@@ -3544,12 +3775,50 @@ static int stage3_batch_cap(int n_tiles) {
         int v = std::atoi(env);
         if (v >= 1 && v <= 128) return std::min(n_tiles, v);
     }
-    if (n_tiles > cap) {
-        for (int d = cap; d >= 16; --d) {
-            if (n_tiles % d == 0) return d;
+    if (n_tiles <= cap) return n_tiles;
+    for (int d = cap; d >= 16; --d) {
+        if (n_tiles % d == 0) return d;
+    }
+    int best_d = cap;
+    int best_tot = ((n_tiles + cap - 1) / cap) * cap;
+    for (int d = cap; d >= 20; --d) {
+        int tot = ((n_tiles + d - 1) / d) * d;
+        if (tot < best_tot) {
+            best_tot = tot;
+            best_d = d;
         }
     }
-    return std::min(n_tiles, cap);
+    return best_d;
+}
+
+static uint64_t hash_stage3_wsum_key(
+    const int* h_c0y, const int* h_c0x, int n_tiles,
+    const float* h_syn_win, int hann_w
+) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&h](uint32_t v) {
+        h ^= (uint64_t)v;
+        h *= 1099511628211ULL;
+    };
+    for (int i = 0; i < n_tiles; ++i) {
+        mix((uint32_t)h_c0y[i]);
+        mix((uint32_t)h_c0x[i]);
+    }
+    const float* mid_row = h_syn_win + (size_t)(hann_w / 2) * hann_w;
+    for (int i = 0; i < hann_w; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &mid_row[i], sizeof(bits));
+        mix(bits);
+    }
+    return h;
+}
+
+int ngmc_session_stage3_set_output_mask(void* vs, int mask) {
+    MovieGPUSession* s = (MovieGPUSession*)vs;
+    if (!s) return -1;
+    int m = mask & 3;
+    s->s3_output_mask = (m != 0) ? m : 3;
+    return 0;
 }
 
 int ngmc_session_stage3_reconstruct_ex(
@@ -3591,16 +3860,26 @@ int ngmc_session_stage3_reconstruct_ex(
         return -3;
     }
 
+    const int out_mask = (s->s3_output_mask & 3) ? (s->s3_output_mask & 3) : 3;
+    const bool want_nodw = (out_mask & 1) != 0 && h_out_nodw != nullptr;
+    const bool want_dw = (out_mask & 2) != 0 && h_out_dw != nullptr;
+
+    const uint64_t wsum_hash = hash_stage3_wsum_key(h_c0y, h_c0x, n_tiles, h_syn_win, hann_w);
     bool wsum_cached = (
         s->s3_wsum_H == H && s->s3_wsum_W == W &&
         s->s3_wsum_fft == fft_size && s->s3_wsum_pad == pad &&
-        s->s3_wsum_ntiles == n_tiles && s->d_s3_wsum.ptr != nullptr
+        s->s3_wsum_ntiles == n_tiles && s->s3_wsum_hash == wsum_hash &&
+        s->d_s3_wsum.ptr != nullptr
     );
-    CUDA_CHECK(s->d_s3_out_nodw.ensure(img_pix));
-    CUDA_CHECK(s->d_s3_out_dw.ensure(img_pix));
+    if (want_nodw) {
+        CUDA_CHECK(s->d_s3_out_nodw.ensure(img_pix));
+        CUDA_CHECK(cudaMemsetAsync(s->d_s3_out_nodw.ptr, 0, img_pix * sizeof(float), s->stream));
+    }
+    if (want_dw) {
+        CUDA_CHECK(s->d_s3_out_dw.ensure(img_pix));
+        CUDA_CHECK(cudaMemsetAsync(s->d_s3_out_dw.ptr, 0, img_pix * sizeof(float), s->stream));
+    }
     CUDA_CHECK(s->d_s3_wsum.ensure(img_pix));
-    CUDA_CHECK(cudaMemsetAsync(s->d_s3_out_nodw.ptr, 0, img_pix * sizeof(float), s->stream));
-    CUDA_CHECK(cudaMemsetAsync(s->d_s3_out_dw.ptr, 0, img_pix * sizeof(float), s->stream));
     if (!wsum_cached) {
         CUDA_CHECK(cudaMemsetAsync(s->d_s3_wsum.ptr, 0, img_pix * sizeof(float), s->stream));
     }
@@ -3674,13 +3953,19 @@ int ngmc_session_stage3_reconstruct_ex(
         }
         CUDA_CHECK(cudaGetLastError());
 
-        CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s3_F_nodw.ptr, s->d_s3_t_nodw.ptr));
-        CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s3_F_dw.ptr, s->d_s3_t_dw.ptr));
+        if (want_nodw) {
+            CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s3_F_nodw.ptr, s->d_s3_t_nodw.ptr));
+        }
+        if (want_dw) {
+            CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s3_F_dw.ptr, s->d_s3_t_dw.ptr));
+        }
 
         size_t tot_core = (size_t)b * hann_w * hann_w;
         k_stage3_overlap_add<<<(int)((tot_core + 255) / 256), 256, 0, s->stream>>>(
             s->d_s3_t_nodw.ptr, s->d_s3_t_dw.ptr, s->d_s3_c0y.ptr, s->d_s3_c0x.ptr,
-            s->d_s3_syn.ptr, s->d_s3_out_nodw.ptr, s->d_s3_out_dw.ptr,
+            s->d_s3_syn.ptr,
+            want_nodw ? s->d_s3_out_nodw.ptr : nullptr,
+            want_dw ? s->d_s3_out_dw.ptr : nullptr,
             wsum_cached ? nullptr : s->d_s3_wsum.ptr,
             off, b, H, W, fft_size, pad, hann_w
         );
@@ -3692,10 +3977,13 @@ int ngmc_session_stage3_reconstruct_ex(
         s->s3_wsum_fft = fft_size;
         s->s3_wsum_pad = pad;
         s->s3_wsum_ntiles = n_tiles;
+        s->s3_wsum_hash = wsum_hash;
     }
 
     k_divide_by_weight<<<(int)((img_pix + 255) / 256), 256, 0, s->stream>>>(
-        s->d_s3_out_nodw.ptr, s->d_s3_out_dw.ptr, s->d_s3_wsum.ptr, img_pix
+        want_nodw ? s->d_s3_out_nodw.ptr : nullptr,
+        want_dw ? s->d_s3_out_dw.ptr : nullptr,
+        s->d_s3_wsum.ptr, img_pix
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -3704,13 +3992,13 @@ int ngmc_session_stage3_reconstruct_ex(
         CUDA_CHECK(s->d_s3_sv.ensure(9));
         CUDA_CHECK(s->h_s3_mm.ensure(6));
         CUDA_CHECK(s->h_s3_sv.ensure(9));
-        if (h_stats_nodw_or_null) {
+        if (want_nodw && h_stats_nodw_or_null) {
             if (ngmc_res::gpu_image_stats_enqueue(s->d_s3_out_nodw.ptr, img_pix,
                     s->d_s3_mm.ptr + 0, s->d_s3_sv.ptr + 0,
                     s->h_s3_mm.ptr + 0, s->h_s3_sv.ptr + 0, s->stream) != 0)
                 return -5;
         }
-        if (h_stats_dw_or_null) {
+        if (want_dw && h_stats_dw_or_null) {
             if (ngmc_res::gpu_image_stats_enqueue(s->d_s3_out_dw.ptr, img_pix,
                     s->d_s3_mm.ptr + 2, s->d_s3_sv.ptr + 3,
                     s->h_s3_mm.ptr + 2, s->h_s3_sv.ptr + 3, s->stream) != 0)
@@ -3718,14 +4006,18 @@ int ngmc_session_stage3_reconstruct_ex(
         }
     }
 
-    CUDA_CHECK(cudaMemcpyAsync(h_out_nodw, s->d_s3_out_nodw.ptr, img_pix * sizeof(float), cudaMemcpyDeviceToHost, s->stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_out_dw, s->d_s3_out_dw.ptr, img_pix * sizeof(float), cudaMemcpyDeviceToHost, s->stream));
+    if (want_nodw) {
+        CUDA_CHECK(cudaMemcpyAsync(h_out_nodw, s->d_s3_out_nodw.ptr, img_pix * sizeof(float), cudaMemcpyDeviceToHost, s->stream));
+    }
+    if (want_dw) {
+        CUDA_CHECK(cudaMemcpyAsync(h_out_dw, s->d_s3_out_dw.ptr, img_pix * sizeof(float), cudaMemcpyDeviceToHost, s->stream));
+    }
     CUDA_CHECK(cudaStreamSynchronize(s->stream));
 
-    if (h_stats_nodw_or_null) {
+    if (want_nodw && h_stats_nodw_or_null) {
         ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 0, s->h_s3_sv.ptr + 0, h_stats_nodw_or_null);
     }
-    if (h_stats_dw_or_null) {
+    if (want_dw && h_stats_dw_or_null) {
         ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 2, s->h_s3_sv.ptr + 3, h_stats_dw_or_null);
     }
     return 0;
@@ -3797,16 +4089,26 @@ int ngmc_session_stage3_reconstruct_pinned_ex(
         return -3;
     }
 
+    const int out_mask = (s->s3_output_mask & 3) ? (s->s3_output_mask & 3) : 3;
+    const bool want_nodw = (out_mask & 1) != 0;
+    const bool want_dw = (out_mask & 2) != 0;
+
+    const uint64_t wsum_hash = hash_stage3_wsum_key(h_c0y, h_c0x, n_tiles, h_syn_win, hann_w);
     bool wsum_cached = (
         s->s3_wsum_H == H && s->s3_wsum_W == W &&
         s->s3_wsum_fft == fft_size && s->s3_wsum_pad == pad &&
-        s->s3_wsum_ntiles == n_tiles && s->d_s3_wsum.ptr != nullptr
+        s->s3_wsum_ntiles == n_tiles && s->s3_wsum_hash == wsum_hash &&
+        s->d_s3_wsum.ptr != nullptr
     );
-    CUDA_CHECK(s->d_s3_out_nodw.ensure(img_pix));
-    CUDA_CHECK(s->d_s3_out_dw.ensure(img_pix));
+    if (want_nodw) {
+        CUDA_CHECK(s->d_s3_out_nodw.ensure(img_pix));
+        CUDA_CHECK(cudaMemsetAsync(s->d_s3_out_nodw.ptr, 0, img_pix * sizeof(float), s->stream));
+    }
+    if (want_dw) {
+        CUDA_CHECK(s->d_s3_out_dw.ensure(img_pix));
+        CUDA_CHECK(cudaMemsetAsync(s->d_s3_out_dw.ptr, 0, img_pix * sizeof(float), s->stream));
+    }
     CUDA_CHECK(s->d_s3_wsum.ensure(img_pix));
-    CUDA_CHECK(cudaMemsetAsync(s->d_s3_out_nodw.ptr, 0, img_pix * sizeof(float), s->stream));
-    CUDA_CHECK(cudaMemsetAsync(s->d_s3_out_dw.ptr, 0, img_pix * sizeof(float), s->stream));
     if (!wsum_cached) {
         CUDA_CHECK(cudaMemsetAsync(s->d_s3_wsum.ptr, 0, img_pix * sizeof(float), s->stream));
     }
@@ -3889,13 +4191,19 @@ int ngmc_session_stage3_reconstruct_pinned_ex(
         }
         CUDA_CHECK(cudaGetLastError());
 
-        CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s3_F_nodw.ptr, s->d_s3_t_nodw.ptr));
-        CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s3_F_dw.ptr, s->d_s3_t_dw.ptr));
+        if (want_nodw) {
+            CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s3_F_nodw.ptr, s->d_s3_t_nodw.ptr));
+        }
+        if (want_dw) {
+            CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s3_F_dw.ptr, s->d_s3_t_dw.ptr));
+        }
 
         size_t tot_core = (size_t)b * hann_w * hann_w;
         k_stage3_overlap_add<<<(int)((tot_core + 255) / 256), 256, 0, s->stream>>>(
             s->d_s3_t_nodw.ptr, s->d_s3_t_dw.ptr, s->d_s3_c0y.ptr, s->d_s3_c0x.ptr,
-            s->d_s3_syn.ptr, s->d_s3_out_nodw.ptr, s->d_s3_out_dw.ptr,
+            s->d_s3_syn.ptr,
+            want_nodw ? s->d_s3_out_nodw.ptr : nullptr,
+            want_dw ? s->d_s3_out_dw.ptr : nullptr,
             wsum_cached ? nullptr : s->d_s3_wsum.ptr,
             off, b, H, W, fft_size, pad, hann_w
         );
@@ -3907,10 +4215,13 @@ int ngmc_session_stage3_reconstruct_pinned_ex(
         s->s3_wsum_fft = fft_size;
         s->s3_wsum_pad = pad;
         s->s3_wsum_ntiles = n_tiles;
+        s->s3_wsum_hash = wsum_hash;
     }
 
     k_divide_by_weight<<<(int)((img_pix + 255) / 256), 256, 0, s->stream>>>(
-        s->d_s3_out_nodw.ptr, s->d_s3_out_dw.ptr, s->d_s3_wsum.ptr, img_pix
+        want_nodw ? s->d_s3_out_nodw.ptr : nullptr,
+        want_dw ? s->d_s3_out_dw.ptr : nullptr,
+        s->d_s3_wsum.ptr, img_pix
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -3924,23 +4235,27 @@ int ngmc_session_stage3_reconstruct_pinned_ex(
     );
     CUDA_CHECK(cudaGetLastError());
 
-    // Enqueue all 3 GPU stats reductions
+    // Enqueue requested GPU stats reductions
     CUDA_CHECK(s->d_s3_mm.ensure(6));
     CUDA_CHECK(s->d_s3_sv.ensure(9));
     CUDA_CHECK(s->h_s3_mm.ensure(6));
     CUDA_CHECK(s->h_s3_sv.ensure(9));
-    if (ngmc_res::gpu_image_stats_enqueue(s->d_s3_out_nodw.ptr, img_pix,
-            s->d_s3_mm.ptr + 0, s->d_s3_sv.ptr + 0, s->h_s3_mm.ptr + 0, s->h_s3_sv.ptr + 0, s->stream) != 0)
-        return -5;
-    if (ngmc_res::gpu_image_stats_enqueue(s->d_s3_out_dw.ptr, img_pix,
-            s->d_s3_mm.ptr + 2, s->d_s3_sv.ptr + 3, s->h_s3_mm.ptr + 2, s->h_s3_sv.ptr + 3, s->stream) != 0)
-        return -6;
+    if (want_nodw) {
+        if (ngmc_res::gpu_image_stats_enqueue(s->d_s3_out_nodw.ptr, img_pix,
+                s->d_s3_mm.ptr + 0, s->d_s3_sv.ptr + 0, s->h_s3_mm.ptr + 0, s->h_s3_sv.ptr + 0, s->stream) != 0)
+            return -5;
+    }
+    if (want_dw) {
+        if (ngmc_res::gpu_image_stats_enqueue(s->d_s3_out_dw.ptr, img_pix,
+                s->d_s3_mm.ptr + 2, s->d_s3_sv.ptr + 3, s->h_s3_mm.ptr + 2, s->h_s3_sv.ptr + 3, s->stream) != 0)
+            return -6;
+    }
     if (ngmc_res::gpu_image_stats_enqueue(s->d_s3_cov_mask.ptr, img_pix,
             s->d_s3_mm.ptr + 4, s->d_s3_sv.ptr + 6, s->h_s3_mm.ptr + 4, s->h_s3_sv.ptr + 6, s->stream) != 0)
         return -7;
 
-    *out_nodw_ptr = p_nodw;
-    *out_dw_ptr   = p_dw;
+    *out_nodw_ptr = want_nodw ? p_nodw : nullptr;
+    *out_dw_ptr   = want_dw ? p_dw : nullptr;
     *out_cov_ptr  = p_cov;
 
     if (async_d2h) {
@@ -3948,10 +4263,12 @@ int ngmc_session_stage3_reconstruct_pinned_ex(
         s->s3_ev_recorded = true;
         {
             std::lock_guard<std::mutex> lk(s->d2h_m);
+            if (!s->d2h_thread.joinable()) s->d2h_thread = std::thread(d2h_worker_loop, s);
             s->d2h_p_nodw = p_nodw;
             s->d2h_p_dw   = p_dw;
             s->d2h_p_cov  = p_cov;
             s->d2h_img_pix = img_pix;
+            s->d2h_output_mask = out_mask;
             s->d2h_rc = 0;
             s->d2h_busy = true;
         }
@@ -3959,12 +4276,12 @@ int ngmc_session_stage3_reconstruct_pinned_ex(
         return 0;
     }
 
-    if (chunked_d2h_copy(s, p_nodw, s->d_s3_out_nodw.ptr, img_pix * sizeof(float)) != 0) return -8;
-    if (chunked_d2h_copy(s, p_dw,   s->d_s3_out_dw.ptr,   img_pix * sizeof(float)) != 0) return -9;
+    if (want_nodw && chunked_d2h_copy(s, p_nodw, s->d_s3_out_nodw.ptr, img_pix * sizeof(float)) != 0) return -8;
+    if (want_dw && chunked_d2h_copy(s, p_dw,   s->d_s3_out_dw.ptr,   img_pix * sizeof(float)) != 0) return -9;
     if (chunked_d2h_copy(s, p_cov,  s->d_s3_cov_mask.ptr, img_pix * sizeof(float)) != 0) return -10;
 
-    if (h_stats_nodw) ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 0, s->h_s3_sv.ptr + 0, h_stats_nodw);
-    if (h_stats_dw)   ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 2, s->h_s3_sv.ptr + 3, h_stats_dw);
+    if (want_nodw && h_stats_nodw) ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 0, s->h_s3_sv.ptr + 0, h_stats_nodw);
+    if (want_dw && h_stats_dw)   ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 2, s->h_s3_sv.ptr + 3, h_stats_dw);
     if (h_stats_cov)  ngmc_res::gpu_image_stats_finalize(img_pix, s->h_s3_mm.ptr + 4, s->h_s3_sv.ptr + 6, h_stats_cov);
     return 0;
 }

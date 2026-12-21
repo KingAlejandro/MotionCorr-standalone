@@ -20,6 +20,12 @@ import os as _os
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     _os.environ.setdefault(_v, "1")
 
-from .pipeline import MotionCorrConfig, MotionCorrResult, run_motion_correction
-
 __all__ = ["MotionCorrConfig", "MotionCorrResult", "run_motion_correction"]
+
+
+def __getattr__(name: str):
+    if name in ("MotionCorrConfig", "MotionCorrResult", "run_motion_correction"):
+        from . import pipeline as _pipeline
+
+        return getattr(_pipeline, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

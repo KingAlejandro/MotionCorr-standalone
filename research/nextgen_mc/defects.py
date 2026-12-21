@@ -26,7 +26,6 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.ndimage import binary_dilation, uniform_filter
 
 
 @dataclass

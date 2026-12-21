@@ -122,6 +122,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--write_relion_star", action="store_true", help="Write per-movie RELION motion STAR and corrected_micrographs.star")
     ap.add_argument("--ingest_threads", type=int, default=0, help="C++ native ingest worker threads (0=auto)")
     ap.add_argument("--no_prefetch", action="store_true", help="Disable 1-movie background ingest prefetch")
+    ap.add_argument("--legacy_numerics", action="store_true", help="Restore all pre-2x-numeric defaults (matching v2 90c72fdb)")
+    ap.add_argument("--stage0_exact", action="store_true", help="Restore legacy Stage 0 defaults (max_ds=4, band=6, fine_iters=8, unpadded FFT)")
+    ap.add_argument("--stage1_fullres", action="store_true", help="Disable Stage 1 2x anti-aliased decimation (use full-res frames)")
+    ap.add_argument("--stage1_stride_ratio", type=float, default=None, help="Override Stage 1 tile stride ratio (default 0.75; legacy 0.5)")
+    ap.add_argument("--stage1_no_smooth_pad", action="store_true", help="Disable 2,3,5-smooth FFT padding in Stage 1 fixed-pattern estimation")
+    ap.add_argument("--stage2_exact", action="store_true", help="Restore legacy Stage 2 defaults (max_iters=80, tol_step=1e-4, tol_rel_obj=1e-7, eb_outer_rounds=3)")
+    ap.add_argument("--stage3_exact_hann", action="store_true", help="Restore legacy Stage 3 50%-overlap Hann tiling (pad=32, blend=0)")
+    ap.add_argument("--recon_pad", type=int, default=None, help="Override Stage 3 cyclic tile halo pad in px (default 24; legacy 32)")
+    ap.add_argument("--recon_blend", type=int, default=None, help="Override Stage 3 Tukey POU blend ramp in px (0=legacy Hann; default 32)")
     return ap
 
 
@@ -281,8 +290,8 @@ def run_movie_batch_cuda(
     session = backend.create_resident_session(
         use_pinned_output_ring=True, async_stage3_d2h=use_async_d2h
     )
-    writer_pool = ThreadPoolExecutor(max_workers=6)
-    coord_pool = ThreadPoolExecutor(max_workers=1)
+    writer_pool = ThreadPoolExecutor(max_workers=3 if n_movies == 1 else 6)
+    coord_pool = ThreadPoolExecutor(max_workers=1) if use_async_d2h else None
     pending_writes: deque[Future] = deque()
     prev_d2h_fut: Optional[Future] = None
     ingest_close_fut: Optional[Future] = None
@@ -293,6 +302,20 @@ def run_movie_batch_cuda(
     async_h2d_in_flight = False
     next_prefetched_apix: float = float(apix)
     next_io_wait_sec: float = 0.0
+    compute_nodw = bool(save_noDW or not cfg.do_dose_weighting)
+    compute_dw = bool(cfg.do_dose_weighting)
+
+    def _maybe_pin_slot(hm_obj) -> None:
+        # Unpinned multi-threaded bounce H2D runs at ~16.5 GB/s, while cudaHostRegister+Unregister
+        # costs ~160 ms per 680 MiB slot; pinning only pays off on large batches (>=40 movies).
+        if (
+            n_movies >= 40
+            and int(hm_obj.direct_fd) < 0
+            and int(hm_obj.is_pinned) == 0
+            and int(hm_obj.n_bytes) <= (1 << 30)
+        ):
+            if ingest_pool.pin_slot(int(hm_obj.slot_idx)):
+                hm_obj.is_pinned = 1
 
     try:
         if gain_2d is not None:
@@ -355,6 +378,7 @@ def run_movie_batch_cuda(
                         raise ValueError(
                             f"Gain shape {gain_2d.shape} does not match movie frame shape {(hm.ny, hm.nx)}"
                         )
+                    _maybe_pin_slot(hm)
                     n_hot = session.load_host_movie(
                         hm,
                         apply_gain=(gain_2d is not None),
@@ -395,6 +419,7 @@ def run_movie_batch_cuda(
                         raise ValueError(
                             f"Gain shape {gain_2d.shape} does not match movie frame shape {(hm_next.ny, hm_next.nx)}"
                         )
+                    _maybe_pin_slot(hm_next)
                     session.begin_async_load_host_movie(hm_next, apply_gain=(gain_2d is not None))
                     async_h2d_in_flight = True
                 except Exception:
@@ -429,11 +454,14 @@ def run_movie_batch_cuda(
             def _before_stage3() -> None:
                 nonlocal prev_d2h_fut
                 if prev_d2h_fut is not None:
-                    # Wait for Movie n-1's async D2H + stats capture (already done ~170ms ago)
-                    # before Movie n enters Stage 3 and overwrites d_s3_out_*.
+                    # Wait for Movie n-1's async D2H + stats capture before Movie n
+                    # enters Stage 3 and overwrites d_s3_out_*.
                     prev_d2h_fut.result()
                     prev_d2h_fut = None
-                if _next_is_other:
+                # For compressed TIFF/non-MRC batches, Movie n+1 decode (~67 ms) has
+                # already completed across Stages 0..2, so kick Movie n+1 async H2D right
+                # before Stage 3 so H2D overlaps Stage 3 GPU compute!
+                if _next_is_other and prefetch_in_flight:
                     _kick_next_async_h2d()
 
             defect_mask = None
@@ -455,6 +483,8 @@ def run_movie_batch_cuda(
                     defect_mask=defect_mask,
                     on_before_stage2=None,
                     on_before_stage3=_before_stage3,
+                    compute_nodw=compute_nodw,
+                    compute_dw=compute_dw,
                 )
             except Stage0CaptureError as error:
                 record = _record_capture_failure(outdir, out_stems[idx], mpath, error)
@@ -571,7 +601,8 @@ def run_movie_batch_cuda(
                 pass
         else:
             ingest_pool.close()
-        coord_pool.shutdown(wait=True)
+        if coord_pool is not None:
+            coord_pool.shutdown(wait=True)
         writer_pool.shutdown(wait=True)
         session.destroy()
 
@@ -617,6 +648,31 @@ def main() -> None:
         use_cuda=not args.no_cuda,
         device_id=args.gpu,
     )
+    if args.legacy_numerics:
+        cfg.apply_legacy_numerics()
+    if args.stage0_exact:
+        cfg.stage0_max_ds = 4
+        cfg.stage0_band = 6
+        cfg.stage0_fine_iters = 8
+        cfg.stage0_smooth_pad = False
+    if args.stage1_fullres:
+        cfg.stage1_decimate = 1
+    if args.stage1_no_smooth_pad:
+        cfg.stage1_smooth_pad_fp = False
+    if args.stage1_stride_ratio is not None:
+        cfg.stage1_stride_ratio = float(args.stage1_stride_ratio)
+    if args.stage2_exact:
+        cfg.max_iters = 80
+        cfg.tol_step_px = 1e-4
+        cfg.tol_rel_obj = 1e-7
+        cfg.eb_outer_rounds = 3
+    if args.stage3_exact_hann:
+        cfg.recon_pad = 32
+        cfg.recon_blend = 0
+    if args.recon_pad is not None:
+        cfg.recon_pad = int(args.recon_pad)
+    if args.recon_blend is not None:
+        cfg.recon_blend = int(args.recon_blend)
 
     if cuda_fut is not None:
         cuda_fut.result()

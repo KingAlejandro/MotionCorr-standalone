@@ -36,6 +36,25 @@ class Stage0Result:
     pairwise_residual_px: float = 0.0
 
 
+def next_smooth_235_even(n: int) -> int:
+    """Smallest even 2^a * 3^b * 5^c >= n (matches ngmc_next_smooth_235_even)."""
+    if n <= 2:
+        return 2
+    best = -1
+    p2 = 2
+    while p2 < n * 2:
+        p3 = p2
+        while p3 < n * 2:
+            p5 = p3
+            while p5 < n:
+                p5 *= 5
+            if best < 0 or p5 < best:
+                best = p5
+            p3 *= 3
+        p2 *= 2
+    return best
+
+
 def tukey_1d(n: int, alpha: float = 0.1) -> np.ndarray:
     """1D Tukey window of length n with taper fraction alpha in [0, 1]."""
     if alpha <= 0.0 or n <= 1:
@@ -245,7 +264,7 @@ def _capture_temporal_groups_resident(
     raise Stage0CaptureError(dict(pyramid_factor=ds, residual_limit_px=2.0 * ds, attempts=attempts))
 
 
-def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights, initial_residual):
+def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights, initial_residual, smooth_pad: bool = False):
     """Recover weak-frame capture by pooling adjacent frames, then interpolate.
 
     Pool only after the original graph fails its consistency check. Retain at
@@ -264,7 +283,7 @@ def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights, initial_r
         diagnostics = {}
         grouped, n_pairs = _pairwise_pyramid_level(
             pooled, ds, pixel_size, group_weights, ds_frames=pooled,
-            diagnostics=diagnostics,
+            diagnostics=diagnostics, smooth_pad=smooth_pad,
         )
         residual = diagnostics['pairwise_residual_px']
         attempts.append(dict(group_size=group_size, pairwise_residual_px=residual))
@@ -288,24 +307,31 @@ def _pairwise_pyramid_level(
     cuda_backend=None,
     ds_frames: Optional[np.ndarray] = None,
     diagnostics: Optional[dict] = None,
+    smooth_pad: bool = False,
 ) -> Tuple[np.ndarray, int]:
     """Run banded + anchor pairwise bandpass phase correlation at downsample factor ds."""
     n_frames = frames.shape[0]
     if ds_frames is None:
         ds_frames = _downsample_frames(frames, ds)
     _, ny, nx = ds_frames.shape
+    ny_fft = next_smooth_235_even(ny) if smooth_pad else ny
+    nx_fft = next_smooth_235_even(nx) if smooth_pad else nx
 
-    # Mean-subtract and Tukey-apodize (vectorized)
+    # Mean-subtract and Tukey-apodize (vectorized), with optional 2,3,5-smooth zero-pad
     win = tukey_2d(ny, nx, alpha=0.1)
     means = ds_frames.mean(axis=(1, 2), keepdims=True, dtype=np.float64).astype(np.float32)
-    win_frames = np.ascontiguousarray((ds_frames - means) * win[None, :, :], dtype=np.float32)
+    if ny_fft == ny and nx_fft == nx:
+        win_frames = np.ascontiguousarray((ds_frames - means) * win[None, :, :], dtype=np.float32)
+    else:
+        win_frames = np.zeros((n_frames, ny_fft, nx_fft), dtype=np.float32)
+        win_frames[:, :ny, :nx] = (ds_frames - means) * win[None, :, :]
 
-    # Smooth bandpass filter on downsampled grid (frequencies in cyc/full-px)
-    ky = np.fft.fftfreq(ny)[:, None] / float(ds)
-    kx = np.fft.rfftfreq(nx)[None, :] / float(ds)
+    # Smooth bandpass filter on FFT grid (frequencies in cyc/full-px)
+    ky = np.fft.fftfreq(ny_fft)[:, None] / float(ds)
+    kx = np.fft.rfftfreq(nx_fft)[None, :] / float(ds)
     k2 = kx * kx + ky * ky
 
-    k_hp = max(pixel_size / 500.0, 2.0 / float(min(ny, nx) * ds))
+    k_hp = max(pixel_size / 500.0, 2.0 / float(min(ny_fft, nx_fft) * ds))
     k_lp = min(0.14, 0.35 / float(ds))
     bp = (1.0 - np.exp(-k2 / (2.0 * k_hp * k_hp))) * np.exp(
         -k2 / (2.0 * k_lp * k_lp)
@@ -318,7 +344,7 @@ def _pairwise_pyramid_level(
     deltas = np.zeros((len(pairs), 2), dtype=np.float64)
     weights = np.zeros(len(pairs), dtype=np.float64)
 
-    if cuda_backend is not None and (nx % 2 == 0):
+    if cuda_backend is not None and (nx_fft % 2 == 0):
         # Fast estimate of whitening scale from first frame's passband amplitude
         f0 = np.fft.rfft2(win_frames[0])
         pass_mask = bp > 0.25 * float(bp.max())
@@ -354,14 +380,14 @@ def _pairwise_pyramid_level(
         search_mask = None
         if max_search_px is not None:
             r_ds = max(4, int(np.ceil(max_search_px / float(ds))))
-            yy = np.minimum(np.arange(ny), ny - np.arange(ny))[:, None]
-            xx = np.minimum(np.arange(nx), nx - np.arange(nx))[None, :]
+            yy = np.minimum(np.arange(ny_fft), ny_fft - np.arange(ny_fft))[:, None]
+            xx = np.minimum(np.arange(nx_fft), nx_fft - np.arange(nx_fft))[None, :]
             search_mask = (yy * yy + xx * xx) <= (r_ds * r_ds)
 
         for e, (i, j) in enumerate(pairs):
             cross = F[j] * np.conj(F[i])
             denom = np.abs(cross) + eps_white
-            cc = np.fft.irfft2((cross * bp) / denom, s=(ny, nx))
+            cc = np.fft.irfft2((cross * bp) / denom, s=(ny_fft, nx_fft))
             if search_mask is not None:
                 cc_masked = np.where(search_mask, cc, -np.inf)
                 dx, dy, psr = _subpixel_peak_2d(cc_masked)
@@ -397,6 +423,7 @@ def _refine_global_fourier(
     n_iters: int = 8,
     ds_work: Optional[np.ndarray] = None,
     ds_factor: Optional[int] = None,
+    smooth_pad: bool = False,
 ) -> Tuple[np.ndarray, int]:
     """Direct continuous Fourier-domain leave-one-out refinement of global trajectory."""
     n_frames, ny, nx = frames.shape
@@ -419,15 +446,22 @@ def _refine_global_fourier(
         if ds >= 4:
             k_max = min(k_max, 0.45 / float(ds))
     _, wy, wx = work.shape
+    wy_fft = next_smooth_235_even(wy) if smooth_pad else wy
+    wx_fft = next_smooth_235_even(wx) if smooth_pad else wx
 
     win = tukey_2d(wy, wx, alpha=0.1)
-    ky_full = np.fft.fftfreq(wy) / float(ds)
-    kx_full = np.fft.rfftfreq(wx) / float(ds)
+    ky_full = np.fft.fftfreq(wy_fft) / float(ds)
+    kx_full = np.fft.rfftfreq(wx_fft) / float(ds)
     kx_idx = np.nonzero(kx_full <= k_max)[0]
     ky_idx = np.nonzero(np.abs(ky_full) <= k_max)[0]
 
     means = work.mean(axis=(1, 2), keepdims=True, dtype=np.float64).astype(np.float32)
-    F_all = np.fft.rfft2((work - means) * win[None, :, :], axes=(-2, -1))
+    if wy_fft == wy and wx_fft == wx:
+        padded = (work - means) * win[None, :, :]
+    else:
+        padded = np.zeros((n_frames, wy_fft, wx_fft), dtype=np.float32)
+        padded[:, :wy, :wx] = (work - means) * win[None, :, :]
+    F_all = np.fft.rfft2(padded, axes=(-2, -1))
     F_crop = np.ascontiguousarray(F_all[:, ky_idx, :][:, :, kx_idx], dtype=np.complex64)
 
     kx = kx_full[kx_idx][None, :].astype(np.float32)
@@ -546,6 +580,7 @@ def _refine_global_fourier_resident(
     gauge_weights: np.ndarray,
     k_max: float = 0.16,
     n_iters: int = 8,
+    smooth_pad: bool = False,
 ) -> Tuple[np.ndarray, int]:
     """GPU-resident continuous Fourier leave-one-out refinement matching _refine_global_fourier."""
     n_frames = cuda_session.n_frames
@@ -559,8 +594,10 @@ def _refine_global_fourier_resident(
     if ds >= 4:
         k_max = min(k_max, 0.45 / float(ds))
 
-    ky_full = np.fft.fftfreq(wy) / float(ds)
-    kx_full = np.fft.rfftfreq(wx) / float(ds)
+    wy_fft = next_smooth_235_even(wy) if smooth_pad else wy
+    wx_fft = next_smooth_235_even(wx) if smooth_pad else wx
+    ky_full = np.fft.fftfreq(wy_fft) / float(ds)
+    kx_full = np.fft.rfftfreq(wx_fft) / float(ds)
     kx_idx = np.ascontiguousarray(np.nonzero(kx_full <= k_max)[0], dtype=np.int32)
     ky_idx = np.ascontiguousarray(np.nonzero(np.abs(ky_full) <= k_max)[0], dtype=np.int32)
     nky, nkx = len(ky_idx), len(kx_idx)
@@ -659,6 +696,10 @@ def run_stage0_global(
     gauge_weights: Optional[np.ndarray] = None,
     do_fine_refine: bool = True,
     cuda_backend=None,
+    max_ds: int = 8,
+    band: int = 4,
+    n_fine_iters: int = 5,
+    smooth_pad: bool = True,
 ) -> Stage0Result:
     """Run Stage 0 coarse-to-fine robust global capture."""
     if frames is not None:
@@ -675,16 +716,24 @@ def run_stage0_global(
         gauge_weights = gauge_weights / gauge_weights.sum()
 
     min_dim = min(ny, nx)
-    ds = 4 if min_dim >= 1536 else (2 if min_dim >= 512 else 1)
+    if int(max_ds) >= 8 and min_dim >= 3072:
+        ds = 8
+    elif min_dim >= 1536:
+        ds = 4
+    elif min_dim >= 512:
+        ds = 2
+    else:
+        ds = 1
+    eff_band = min(int(band), max(1, n_frames - 1))
 
     # Full GPU-resident Stage 0 path (zero full-frame D2H/H2D, GPU fine Fourier LOO!)
     can_gpu_stage0 = (
         cuda_backend is not None
         and hasattr(cuda_backend, "stage0_pairwise_resident")
-        and ((ds > 1) or (nx % 2 == 0))
+        and ((ds > 1) or (nx % 2 == 0) or bool(smooth_pad))
     )
     if can_gpu_stage0:
-        pairs = _build_stage0_pairs(n_frames, band=min(6, n_frames - 1))
+        pairs = _build_stage0_pairs(n_frames, band=eff_band)
         pair_i = np.array([p[0] for p in pairs], dtype=np.int32)
         pair_j = np.array([p[1] for p in pairs], dtype=np.int32)
         dx, dy, psr, ny_d, nx_d = cuda_backend.stage0_pairwise_resident(
@@ -692,6 +741,7 @@ def run_stage0_global(
             pixel_size=pixel_size,
             pair_i=pair_i,
             pair_j=pair_j,
+            smooth_pad=smooth_pad,
         )
         deltas = np.stack([dx * float(ds), dy * float(ds)], axis=-1)
         weights = np.maximum(0.05, psr)
@@ -717,6 +767,7 @@ def run_stage0_global(
                 ds_frames = cuda_backend.downsample_frames(None, ds)
                 u_coarse, n_pairs, group_size, residual = _capture_temporal_groups(
                     ds_frames, ds, pixel_size, gauge_weights, residual,
+                    smooth_pad=smooth_pad,
                 )
         if do_fine_refine:
             u_fine, n_fine_iters = _refine_global_fourier_resident(
@@ -729,6 +780,8 @@ def run_stage0_global(
                 nx_d=nx_d,
                 pixel_size=pixel_size,
                 gauge_weights=gauge_weights,
+                n_iters=int(n_fine_iters),
+                smooth_pad=smooth_pad,
             )
         else:
             u_fine, n_fine_iters = u_coarse.copy(), 0
@@ -753,23 +806,25 @@ def run_stage0_global(
     else:
         ds_frames = _downsample_frames(frames, ds)
 
-    # Level 1: Coarse 4x (or 2x/1x) unrestricted pairwise phase correlation + IRLS Huber
+    # Level 1: Coarse 8x/4x (or 2x/1x) unrestricted pairwise phase correlation + IRLS Huber
     diagnostics = {}
     u_coarse, n_pairs = _pairwise_pyramid_level(
         frames=frames,
         ds=ds,
         pixel_size=pixel_size,
         gauge_weights=gauge_weights,
-        band=min(6, n_frames - 1),
+        band=eff_band,
         cuda_backend=cuda_backend,
         ds_frames=ds_frames,
         diagnostics=diagnostics,
+        smooth_pad=smooth_pad,
     )
     residual = diagnostics['pairwise_residual_px']
     group_size = 1
     if residual > 2.0 * ds:
         u_coarse, n_pairs, group_size, residual = _capture_temporal_groups(
             ds_frames, ds, pixel_size, gauge_weights, residual,
+            smooth_pad=smooth_pad,
         )
 
     # Level 2: Direct continuous Fourier leave-one-out refinement (Stage 2 then
@@ -780,8 +835,10 @@ def run_stage0_global(
             init_shifts=u_coarse,
             pixel_size=pixel_size,
             gauge_weights=gauge_weights,
+            n_iters=int(n_fine_iters),
             ds_work=ds_frames,
             ds_factor=ds,
+            smooth_pad=smooth_pad,
         )
     else:
         u_fine, n_fine_iters = u_coarse.copy(), 0

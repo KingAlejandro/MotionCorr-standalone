@@ -19,7 +19,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from .stage0_global import tukey_2d
+from .stage0_global import next_smooth_235_even, tukey_2d
 
 _DOSE_AMP_CACHE: dict[tuple, np.ndarray] = {}
 _FINALIZE_W_CACHE: dict[tuple, tuple] = {}
@@ -92,29 +92,64 @@ def equivalent_300kv_doses(
     return doses
 
 
-@lru_cache(maxsize=16)
+def decimate_2x_aa_cpu(frames: np.ndarray) -> np.ndarray:
+    """11-tap symmetric halfband FIR 2x anti-aliased decimation (exact float32 match to CUDA)."""
+    fr = np.asarray(frames, dtype=np.float32)
+    _, ny, nx = fr.shape
+    ny2, nx2 = ny // 2, nx // 2
+    c0 = np.float32(0.5)
+    c1 = np.float32(0.2985)
+    c3 = np.float32(-0.0573)
+    c5 = np.float32(0.0088)
+
+    px = np.pad(fr, ((0, 0), (0, 0), (5, 5)), mode="edge")
+    tmp = (
+        c0 * px[:, :, 5 : 5 + 2 * nx2 : 2]
+        + c1 * (px[:, :, 4 : 4 + 2 * nx2 : 2] + px[:, :, 6 : 6 + 2 * nx2 : 2])
+        + c3 * (px[:, :, 2 : 2 + 2 * nx2 : 2] + px[:, :, 8 : 8 + 2 * nx2 : 2])
+        + c5 * (px[:, :, 0 : 2 * nx2 : 2] + px[:, :, 10 : 10 + 2 * nx2 : 2])
+    )
+    py = np.pad(tmp, ((0, 0), (5, 5), (0, 0)), mode="edge")
+    out = (
+        c0 * py[:, 5 : 5 + 2 * ny2 : 2, :]
+        + c1 * (py[:, 4 : 4 + 2 * ny2 : 2, :] + py[:, 6 : 6 + 2 * ny2 : 2, :])
+        + c3 * (py[:, 2 : 2 + 2 * ny2 : 2, :] + py[:, 8 : 8 + 2 * ny2 : 2, :])
+        + c5 * (py[:, 0 : 2 * ny2 : 2, :] + py[:, 10 : 10 + 2 * ny2 : 2, :])
+    )
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _default_tile_size(ny: int, nx: int) -> int:
+    min_dim = min(ny, nx)
+    if min_dim >= 2048:
+        return 512
+    if min_dim >= 1024:
+        return 384
+    if min_dim >= 512:
+        return 192
+    return max(64, (min_dim // 3) // 16 * 16)
+
+
+@lru_cache(maxsize=32)
 def build_tile_geometry(
     ny: int,
     nx: int,
     tile_size: Optional[int] = None,
     tukey_alpha: float = 0.35,
+    stride_ratio: float = 0.5,
 ) -> TileGeometry:
-    """Build a 50%-overlapping Tukey-apodized tile grid covering (ny, nx)."""
+    """Build an overlapping Tukey-apodized tile grid covering (ny, nx)."""
     if tile_size is None:
-        min_dim = min(ny, nx)
-        if min_dim >= 2048:
-            tile_size = 512
-        elif min_dim >= 1024:
-            tile_size = 384
-        elif min_dim >= 512:
-            tile_size = 192
-        else:
-            tile_size = max(64, (min_dim // 3) // 16 * 16)
+        tile_size = _default_tile_size(ny, nx)
 
     th = min(int(tile_size), ny)
     tw = min(int(tile_size), nx)
-    stride_y = max(16, th // 2)
-    stride_x = max(16, tw // 2)
+    if abs(float(stride_ratio) - 0.5) < 1e-9:
+        stride_y = max(16, th // 2)
+        stride_x = max(16, tw // 2)
+    else:
+        stride_y = max(16, min(th, (int(round(th * float(stride_ratio))) // 16) * 16))
+        stride_x = max(16, min(tw, (int(round(tw * float(stride_ratio))) // 16) * 16))
 
     def _positions(length: int, tile: int, stride: int) -> List[int]:
         if tile >= length:
@@ -126,6 +161,13 @@ def build_tile_geometry(
 
     ys = _positions(ny, th, stride_y)
     xs = _positions(nx, tw, stride_x)
+    # Never let a coarser stride_ratio (>0.5) drop an axis below 5 tiles
+    # (undersampling the default 5x5 spatial B-spline on small test images).
+    if float(stride_ratio) > 0.5:
+        if len(ys) < 5:
+            ys = _positions(ny, th, max(16, th // 2))
+        if len(xs) < 5:
+            xs = _positions(nx, tw, max(16, tw // 2))
 
     y0_list, x0_list = [], []
     for y0 in ys:
@@ -165,6 +207,7 @@ def estimate_fixed_pattern(
     global_shifts: np.ndarray,
     wiener_thresh: float = 2.5,
     defect_mask: Optional[np.ndarray] = None,
+    smooth_pad: bool = False,
 ) -> Tuple[np.ndarray, float]:
     """Estimate static detector fixed-pattern residual b_hat(y, x).
 
@@ -187,25 +230,35 @@ def estimate_fixed_pattern(
     if shift_span < 0.25 or n_frames < 3:
         return np.zeros((ny, nx), dtype=np.float32), 0.0
 
-    # Raw detector temporal mean and its FFT
-    y_det = frames.mean(axis=0, dtype=np.float64)
-    y_det_mean = float(np.mean(y_det))
-    Y_det = np.fft.rfft2(y_det - y_det_mean)
+    ny_fft = next_smooth_235_even(ny) if smooth_pad else ny
+    nx_fft = next_smooth_235_even(nx) if smooth_pad else nx
+    padded = (ny_fft != ny or nx_fft != nx)
 
     # Globally aligned temporal mean and per-frame variance for noise floor estimate
-    kx = np.fft.rfftfreq(nx)[None, :]
-    ky = np.fft.fftfreq(ny)[:, None]
-    Y_aligned = np.zeros_like(Y_det)
-    P_sum = np.zeros(Y_det.shape, dtype=np.float64)
-    M = np.zeros(Y_det.shape, dtype=np.complex128)
+    kx = np.fft.rfftfreq(nx_fft)[None, :]
+    ky = np.fft.fftfreq(ny_fft)[:, None]
+    spec_shape = (ny_fft, nx_fft // 2 + 1)
+    Y_det = np.zeros(spec_shape, dtype=np.complex128)
+    Y_aligned = np.zeros(spec_shape, dtype=np.complex128)
+    P_sum = np.zeros(spec_shape, dtype=np.float64)
+    M = np.zeros(spec_shape, dtype=np.complex128)
+    pad_buf = np.zeros((ny_fft, nx_fft), dtype=np.float64) if padded else None
     for t in range(n_frames):
-        ft = np.fft.rfft2(frames[t].astype(np.float64) - float(np.mean(frames[t], dtype=np.float64)))
+        ft_in = frames[t].astype(np.float64) - float(np.mean(frames[t], dtype=np.float64))
+        if padded:
+            pad_buf.fill(0.0)
+            pad_buf[:ny, :nx] = ft_in
+            ft = np.fft.rfft2(pad_buf)
+        else:
+            ft = np.fft.rfft2(ft_in)
         ph = 2.0 * np.pi * (kx * u[t, 0] + ky * u[t, 1])
         e_pos = np.exp(1j * ph)
+        Y_det += ft
         Y_aligned += ft * e_pos
         P_sum += np.abs(ft) ** 2
         M += np.conj(e_pos)  # exp(-2pi i k.u_t)
 
+    Y_det /= float(n_frames)
     Y_aligned /= float(n_frames)
     M /= float(n_frames)
     one_minus_M2 = np.maximum(0.0, 1.0 - np.abs(M) ** 2)
@@ -232,8 +285,9 @@ def estimate_fixed_pattern(
     shrink[0, 0] = 0.0
     B_hat = B_raw * shrink
 
-    b_map = np.fft.irfft2(B_hat, s=(ny, nx)).astype(np.float32)
-    if defect_mask is not None and np.any(defect_mask):
+    b_full = np.fft.irfft2(B_hat, s=(ny_fft, nx_fft))
+    b_map = np.ascontiguousarray(b_full[:ny, :nx], dtype=np.float32)
+    if isinstance(defect_mask, np.ndarray) and defect_mask.shape == b_map.shape and np.any(defect_mask):
         b_map[defect_mask] = 0.0
     frame_std = float(np.std(frames[0], dtype=np.float64)) + 1e-12
     rel_rms = float(np.sqrt(np.mean(b_map.astype(np.float64) ** 2))) / frame_std
@@ -270,6 +324,27 @@ def extract_tile_spectra_cpu(
     return F_tiles, kx_full[kx_idx], ky_full[ky_idx]
 
 
+def _gaussian_filter_2d_nearest(arr: np.ndarray, sigma: float, truncate: float = 4.0) -> np.ndarray:
+    """Exact separable 2D Gaussian filter (mode='nearest') matching scipy.ndimage.gaussian_filter."""
+    lw = int(truncate * float(sigma) + 0.5)
+    if lw <= 0:
+        return np.asarray(arr, dtype=np.float64).copy()
+    x = np.arange(-lw, lw + 1, dtype=np.float64)
+    k = np.exp(-0.5 * (x / float(sigma)) ** 2)
+    k /= k.sum()
+    a = np.asarray(arr, dtype=np.float64)
+    ny, nx = a.shape
+    py = np.pad(a, ((lw, lw), (0, 0)), mode="edge")
+    tmp = np.zeros_like(a)
+    for i, w in enumerate(k):
+        tmp += w * py[i : i + ny, :]
+    px = np.pad(tmp, ((0, 0), (lw, lw)), mode="edge")
+    out = np.zeros_like(a)
+    for i, w in enumerate(k):
+        out += w * px[:, i : i + nx]
+    return out
+
+
 def _finalize_fisher_weights(
     S_raw: np.ndarray,
     P_mean: np.ndarray,
@@ -284,6 +359,7 @@ def _finalize_fisher_weights(
     se_thresh: float = 1.5,
     zero_stripe_axes: bool = True,
     radial_gate: str = "auto",
+    nyquist_k: float = 0.5,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Smooth, threshold, high-pass, and normalize S_raw and P_mean into calibrated W_eff.
 
@@ -304,6 +380,7 @@ def _finalize_fisher_weights(
         float(kx[-1]),
         float(ky[0]),
         float(ky[-1]),
+        round(float(nyquist_k), 9),
     )
     # Entries keep the keyed object alive so its id() cannot be reused by
     # another movie's object while the entry exists; check identity on hit.
@@ -335,7 +412,7 @@ def _finalize_fisher_weights(
         )
         c_mult = np.ones(S_raw.shape, dtype=np.float64)
         c_mult[:, 0] = 0.5
-        if abs(kx[-1] - 0.5) < 1e-9:
+        if abs(kx[-1] - float(nyquist_k)) < 1e-9:
             c_mult[:, -1] = 0.5
         ix0 = int(np.argmin(np.abs(kx)))
         iy0 = int(np.argmin(np.abs(ky)))
@@ -349,10 +426,8 @@ def _finalize_fisher_weights(
     N_raw = np.maximum(P_mean - (A_k / float(n_frames)) * np.maximum(S_raw, 0.0), 1e-12)
 
     if smooth_sigma > 0.0:
-        from scipy.ndimage import gaussian_filter
-
-        S_ord = gaussian_filter(S_raw[ky_order, :], sigma=smooth_sigma, mode="nearest")
-        N_ord = gaussian_filter(N_raw[ky_order, :], sigma=smooth_sigma, mode="nearest")
+        S_ord = _gaussian_filter_2d_nearest(S_raw[ky_order, :], sigma=smooth_sigma)
+        N_ord = _gaussian_filter_2d_nearest(N_raw[ky_order, :], sigma=smooth_sigma)
         S_sm = S_ord[inv_order, :]
         N_sm = np.maximum(N_ord[inv_order, :], 1e-12)
         n_smooth = max(1.0, 4.0 * np.pi * smooth_sigma * smooth_sigma)
@@ -409,6 +484,7 @@ def compute_fisher_weights(
     se_thresh: float = 1.5,
     zero_stripe_axes: bool = True,
     radial_gate: str = "auto",
+    nyquist_k: float = 0.5,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute unbiased cross-frame S_cross(k), N(k), SSNR(k), and calibrated W_eff(k)."""
     n_tiles, n_frames, nky, nkx = F_tiles.shape
@@ -450,6 +526,7 @@ def compute_fisher_weights(
         se_thresh=se_thresh,
         zero_stripe_axes=zero_stripe_axes,
         radial_gate=radial_gate,
+        nyquist_k=nyquist_k,
     )
 
 
@@ -468,6 +545,10 @@ def run_stage1(
     radial_gate: str = "auto",
     defect_mask: Optional[np.ndarray] = None,
     cuda_backend=None,
+    stride_ratio: float = 0.75,
+    decimate: int = 2,
+    smooth_pad_fp: bool = True,
+    decimate_min_dim: int = 2048,
 ) -> Stage1Data:
     """Execute Stage 1: fixed-pattern removal, tile FFT+crop, and Fisher weights."""
     from .defects import compute_tile_valid_fraction
@@ -478,23 +559,87 @@ def run_stage1(
         n_frames, ny, nx = cuda_backend.n_frames, cuda_backend.ny, cuda_backend.nx
     else:
         raise ValueError("Either frames or a resident cuda_backend must be provided")
-    geom = build_tile_geometry(ny, nx, tile_size=tile_size)
+
+    eff_decim = (
+        2
+        if (
+            int(decimate) == 2
+            and min(ny, nx) >= int(decimate_min_dim)
+            and (tile_size is None or int(tile_size) >= 128)
+        )
+        else 1
+    )
+    if eff_decim == 2:
+        ts_full = _default_tile_size(ny, nx) if tile_size is None else int(tile_size)
+        ts_ds = max(64, (ts_full // 2) // 16 * 16)
+        geom_work = build_tile_geometry(
+            ny // 2, nx // 2, tile_size=ts_ds, stride_ratio=stride_ratio
+        )
+        geom = TileGeometry(
+            tile_h=geom_work.tile_h * 2,
+            tile_w=geom_work.tile_w * 2,
+            y0s=(geom_work.y0s * 2).astype(np.int32),
+            x0s=(geom_work.x0s * 2).astype(np.int32),
+            centers_x=geom_work.centers_x * 2.0,
+            centers_y=geom_work.centers_y * 2.0,
+            overlap_multiplicity=geom_work.overlap_multiplicity,
+            window=geom_work.window,
+        )
+    else:
+        geom = build_tile_geometry(ny, nx, tile_size=tile_size, stride_ratio=stride_ratio)
+        geom_work = geom
+
     tile_valid_frac = compute_tile_valid_fraction(
         defect_mask, geom.y0s, geom.x0s, geom.tile_h, geom.tile_w
     )
+    is_resident = cuda_backend is not None and hasattr(cuda_backend, "stage1_tiles_and_power")
+    shifts_fp = global_shifts * (1.0 / float(eff_decim)) if eff_decim > 1 else global_shifts
+    work_in = frames
+    if eff_decim == 2:
+        if is_resident:
+            cuda_backend.stage1_prepare_ds2()
+        else:
+            work_in = decimate_2x_aa_cpu(frames)
 
     if remove_fixed_pattern:
-        if cuda_backend is not None:
-            b_map, fp_rel = cuda_backend.estimate_fixed_pattern(frames, global_shifts)
-            if isinstance(defect_mask, np.ndarray) and np.any(defect_mask) and b_map is not None and b_map.shape == defect_mask.shape:
+        if is_resident:
+            b_map, fp_rel = cuda_backend.estimate_fixed_pattern(
+                frames,
+                shifts_fp,
+                use_ds2=(eff_decim == 2),
+                smooth_pad=smooth_pad_fp,
+            )
+            if (
+                eff_decim == 1
+                and isinstance(defect_mask, np.ndarray)
+                and np.any(defect_mask)
+                and b_map is not None
+                and b_map.shape == defect_mask.shape
+            ):
                 b_map = b_map.copy()
                 b_map[defect_mask] = 0.0
                 if frames is not None:
                     frame_std = float(np.std(frames[0], dtype=np.float64)) + 1e-12
                     fp_rel = float(np.sqrt(np.mean(b_map.astype(np.float64) ** 2))) / frame_std
+        elif cuda_backend is not None and not smooth_pad_fp:
+            b_map, fp_rel = cuda_backend.estimate_fixed_pattern(work_in, shifts_fp)
+            if (
+                eff_decim == 1
+                and isinstance(defect_mask, np.ndarray)
+                and np.any(defect_mask)
+                and b_map is not None
+                and b_map.shape == defect_mask.shape
+            ):
+                b_map = b_map.copy()
+                b_map[defect_mask] = 0.0
+                frame_std = float(np.std(work_in[0], dtype=np.float64)) + 1e-12
+                fp_rel = float(np.sqrt(np.mean(b_map.astype(np.float64) ** 2))) / frame_std
         else:
             b_map, fp_rel = estimate_fixed_pattern(
-                frames, global_shifts, defect_mask=defect_mask
+                work_in,
+                shifts_fp,
+                defect_mask=(defect_mask if eff_decim == 1 else None),
+                smooth_pad=smooth_pad_fp,
             )
         eff_bmap = b_map if fp_rel > 1e-4 else None
     else:
@@ -525,14 +670,16 @@ def run_stage1(
             _DOSE_AMP_CACHE[da_key] = da
         return da
 
-    # Fast GPU-resident session path: zero 2.4 GB D2H copy + 2 ms GPU cross-power!
-    if cuda_backend is not None and hasattr(cuda_backend, "stage1_tiles_and_power"):
+    nyquist_k = 0.5 / float(eff_decim)
+    # Fast GPU-resident session path: zero 2.4 GB D2H copy + GPU cross-power!
+    if is_resident:
         kx, ky, dose_amp, S_raw, P_mean = cuda_backend.stage1_tiles_and_power(
-            geom=geom,
+            geom=geom_work,
             k_max=k_max,
             dose_amp_fn=_make_dose_amp,
             global_shifts=global_shifts,
             b_map=eff_bmap,
+            use_ds2=(eff_decim == 2),
         )
         F_tiles = np.empty((len(geom.y0s), n_frames, 0, 0), dtype=np.complex64)
         S_clean, N_sm, ssnr, W_eff = _finalize_fisher_weights(
@@ -547,13 +694,17 @@ def run_stage1(
             dose_amp=dose_amp,
             zero_stripe_axes=zero_stripe_axes,
             radial_gate=radial_gate,
+            nyquist_k=nyquist_k,
         )
     else:
-        work_frames = frames - eff_bmap[None, :, :] if eff_bmap is not None else frames
+        work_frames = work_in - eff_bmap[None, :, :] if eff_bmap is not None else work_in
+        k_max_work = float(k_max) * float(eff_decim)
         if cuda_backend is not None:
-            F_tiles, kx, ky = cuda_backend.extract_tile_spectra(work_frames, geom, k_max)
+            F_tiles, kx_w, ky_w = cuda_backend.extract_tile_spectra(work_frames, geom_work, k_max_work)
         else:
-            F_tiles, kx, ky = extract_tile_spectra_cpu(work_frames, geom, k_max)
+            F_tiles, kx_w, ky_w = extract_tile_spectra_cpu(work_frames, geom_work, k_max_work)
+        kx = kx_w / float(eff_decim)
+        ky = ky_w / float(eff_decim)
         dose_amp = _make_dose_amp(kx, ky)
         S_clean, N_sm, ssnr, W_eff = compute_fisher_weights(
             F_tiles=F_tiles,
@@ -565,6 +716,7 @@ def run_stage1(
             dose_amp=dose_amp,
             zero_stripe_axes=zero_stripe_axes,
             radial_gate=radial_gate,
+            nyquist_k=nyquist_k,
         )
 
     return Stage1Data(

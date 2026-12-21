@@ -51,36 +51,75 @@ class Stage3Result:
     n_tiles: int
 
 
-@lru_cache(maxsize=16)
+def _recon_tile_stride(fft_size: int, pad: int, blend: int = 0) -> int:
+    """Return effective Stage 3 tile stride for Hann (blend<=0) or Tukey POU (blend>0)."""
+    core_w = int(fft_size) - 2 * int(pad)
+    if int(blend) <= 0:
+        return core_w // 2
+    b = min(int(blend), core_w // 2)
+    return core_w - b
+
+
+@lru_cache(maxsize=32)
 def _build_recon_tile_plan(
     ny: int,
     nx: int,
     fft_size: int = 256,
     pad: int = 32,
+    blend: int = 0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
-    """Build exact partition-of-unity Hann synthesis tile grid with safety halo.
+    """Build exact partition-of-unity Hann or Tukey synthesis tile grid with safety halo.
 
-    Core Hann support has width hann_w = fft_size - 2*pad, stride = hann_w // 2.
-    For two adjacent tiles separated by stride = hann_w // 2:
-      sin^2(pi*(i+0.5)/hann_w) + sin^2(pi*(i+0.5-stride)/hann_w) == 1.0 identically.
+    When blend <= 0 (legacy Hann): core width core_w = fft_size - 2*pad, stride = core_w // 2.
+      sin^2(pi*(i+0.5)/core_w) + sin^2(pi*(i+0.5-stride)/core_w) == 1.0 identically.
+    When blend > 0 (Tukey POU): flat plateau of 1.0 in core center with sin^2 ramps of width
+      b = min(blend, core_w // 2) on each side and stride = core_w - b.
+      sin^2(pi*(i+0.5)/(2*b)) + sin^2(pi*(b-1-i+0.5)/(2*b)) == 1.0 identically.
     """
     # Adapt cleanly for small test movies (e.g. 512x512)
     min_dim = min(ny, nx)
     if min_dim < fft_size:
         fft_size = 128 if min_dim >= 128 else 64
         pad = fft_size // 8
-    hann_w = fft_size - 2 * pad
-    stride = hann_w // 2
+    core_w = fft_size - 2 * pad
+    b = min(int(blend), core_w // 2) if int(blend) > 0 else 0
 
-    def _tile_starts(length: int) -> list[int]:
-        # Tile core starts at c0; FFT box starts at c0 - pad
-        # Cover [0, length) completely with stride spacing
-        starts = list(range(-stride, length, stride))
-        # Keep only tiles whose core [c0, c0 + hann_w) intersects [0, length)
-        return [c0 for c0 in starts if (c0 + hann_w > 0) and (c0 < length)]
+    if b > 0 and b < (core_w // 2):
+        stride = core_w - b
 
-    cy_starts = _tile_starts(ny)
-    cx_starts = _tile_starts(nx)
+        def _tile_starts_tukey(length: int) -> list[int]:
+            starts: list[int] = []
+            c0 = -b
+            while True:
+                starts.append(c0)
+                if c0 + core_w - b >= length:
+                    break
+                c0 += stride
+            return starts
+
+        cy_starts = _tile_starts_tukey(ny)
+        cx_starts = _tile_starts_tukey(nx)
+
+        w1d = np.ones(core_w, dtype=np.float64)
+        ramp = np.sin(np.pi * (np.arange(b, dtype=np.float64) + 0.5) / (2.0 * float(b))) ** 2
+        w1d[:b] = ramp
+        w1d[core_w - b :] = ramp[::-1]
+    else:
+        stride = core_w // 2
+
+        def _tile_starts(length: int) -> list[int]:
+            # Tile core starts at c0; FFT box starts at c0 - pad
+            # Cover [0, length) completely with stride spacing
+            starts = list(range(-stride, length, stride))
+            # Keep only tiles whose core [c0, c0 + core_w) intersects [0, length)
+            return [c0 for c0 in starts if (c0 + core_w > 0) and (c0 < length)]
+
+        cy_starts = _tile_starts(ny)
+        cx_starts = _tile_starts(nx)
+
+        # Exact sin^2 (Hann) window on [0, core_w)
+        idx = np.arange(core_w, dtype=np.float64)
+        w1d = np.sin(np.pi * (idx + 0.5) / float(core_w)) ** 2
 
     c0y_list, c0x_list = [], []
     for c0y in cy_starts:
@@ -90,11 +129,7 @@ def _build_recon_tile_plan(
 
     c0y_arr = np.array(c0y_list, dtype=np.int32)
     c0x_arr = np.array(c0x_list, dtype=np.int32)
-
-    # Exact sin^2 (Hann) window on [0, hann_w)
-    idx = np.arange(hann_w, dtype=np.float64)
-    w1d = np.sin(np.pi * (idx + 0.5) / float(hann_w)) ** 2
-    syn_win = np.outer(w1d, w1d).astype(np.float32)  # (hann_w, hann_w)
+    syn_win = np.outer(w1d, w1d).astype(np.float32)  # (core_w, core_w)
 
     return c0y_arr, c0x_arr, syn_win, fft_size, pad
 
@@ -108,6 +143,7 @@ def compute_intratile_displacement_spread(
     gauge: Literal["centroid", "frame0"] = "frame0",
     fft_size: int = 384,
     pad: int = 32,
+    blend: int = 0,
 ) -> float:
     """Return max over tiles and frames of |u(core corner/edge) - u(tile center)| in px.
 
@@ -115,14 +151,14 @@ def compute_intratile_displacement_spread(
     and reconstruction gauge. Cheap: evaluates only 9 points per tile.
     """
     ny, nx = basis.ny, basis.nx
-    key = (id(basis), ny, nx, int(fft_size), int(pad))
+    key = (id(basis), ny, nx, int(fft_size), int(pad), int(blend))
     # Entries keep the keyed object alive so its id() cannot be reused by
     # another movie's object while the entry exists; check identity on hit.
     hit = _SPREAD_PHI_CACHE.get(key)
     cached = hit[1] if hit is not None and hit[0] is basis else None
     if cached is None:
         c0y_arr, c0x_arr, _, fft_size_eff, pad_eff = _build_recon_tile_plan(
-            ny, nx, fft_size=fft_size, pad=pad
+            ny, nx, fft_size=fft_size, pad=pad, blend=blend
         )
         hw = fft_size_eff - 2 * pad_eff
         cx = c0x_arr.astype(np.float64) + 0.5 * hw
@@ -160,10 +196,11 @@ def choose_adaptive_recon_tile_params(
     fft_size: int = 384,
     pad: int = 32,
     spread_thresh_px: float = INTRATILE_SPREAD_WARN_PX,
+    blend: int = 0,
 ) -> Tuple[int, int, float]:
     """Shrink Stage 3 (fft_size, pad) until within-tile spread <= spread_thresh_px."""
     spread = compute_intratile_displacement_spread(
-        basis, theta, gauge=gauge, fft_size=fft_size, pad=pad
+        basis, theta, gauge=gauge, fft_size=fft_size, pad=pad, blend=blend
     )
     if spread <= spread_thresh_px:
         return int(fft_size), int(pad), spread
@@ -176,7 +213,7 @@ def choose_adaptive_recon_tile_params(
         if min(basis.ny, basis.nx) < cand_f:
             continue
         cand_s = compute_intratile_displacement_spread(
-            basis, theta, gauge=gauge, fft_size=cand_f, pad=cand_p
+            basis, theta, gauge=gauge, fft_size=cand_f, pad=cand_p, blend=blend
         )
         best_f, best_p, best_s = int(cand_f), int(cand_p), cand_s
         if cand_s <= spread_thresh_px:
@@ -294,14 +331,20 @@ def reconstruct_single_pass_cpu(
     gauge: Literal["centroid", "frame0"] = "centroid",
     fft_size: int = 256,
     pad: int = 32,
+    blend: int = 0,
+    compute_nodw: bool = True,
+    compute_dw: bool = True,
 ) -> Stage3Result:
     """CPU reference implementation of Stage 3 single-pass tiled Fourier-exact warp."""
+    if not compute_nodw and not compute_dw:
+        compute_nodw = True
+        compute_dw = True
     n_frames, ny, nx = frames.shape
     c0y_arr, c0x_arr, syn_win, fft_size, pad = _build_recon_tile_plan(
-        ny, nx, fft_size=fft_size, pad=pad
+        ny, nx, fft_size=fft_size, pad=pad, blend=blend
     )
     hann_w = fft_size - 2 * pad
-    stride = hann_w // 2
+    stride = _recon_tile_stride(fft_size, pad, blend=blend)
     n_tiles = len(c0y_arr)
 
     centers_x = c0x_arr.astype(np.float64) + 0.5 * hann_w
@@ -393,23 +436,23 @@ def reconstruct_single_pass_cpu(
             H2_sum += H_t * H_t
 
         # White-noise-preserving BLUE/Wiener normalization
-        acc_dw = acc_dw * (sqrt_N / np.sqrt(H2_sum + 1e-12))
-
-        tile_nodw = np.fft.irfft2(acc_nodw, s=(fft_size, fft_size))[
-            pad : pad + hann_w, pad : pad + hann_w
-        ]
-        tile_dw = np.fft.irfft2(acc_dw, s=(fft_size, fft_size))[
-            pad : pad + hann_w, pad : pad + hann_w
-        ]
-
         win_sub = syn_win[sy0:sy1, sx0:sx1]
-        out_nodw[iy0:iy1, ix0:ix1] += win_sub * tile_nodw[sy0:sy1, sx0:sx1]
-        out_dw[iy0:iy1, ix0:ix1] += win_sub * tile_dw[sy0:sy1, sx0:sx1]
+        if compute_nodw:
+            tile_nodw = np.fft.irfft2(acc_nodw, s=(fft_size, fft_size))[
+                pad : pad + hann_w, pad : pad + hann_w
+            ]
+            out_nodw[iy0:iy1, ix0:ix1] += win_sub * tile_nodw[sy0:sy1, sx0:sx1]
+        if compute_dw:
+            acc_dw = acc_dw * (sqrt_N / np.sqrt(H2_sum + 1e-12))
+            tile_dw = np.fft.irfft2(acc_dw, s=(fft_size, fft_size))[
+                pad : pad + hann_w, pad : pad + hann_w
+            ]
+            out_dw[iy0:iy1, ix0:ix1] += win_sub * tile_dw[sy0:sy1, sx0:sx1]
         w_sum[iy0:iy1, ix0:ix1] += win_sub
 
     w_safe = np.maximum(w_sum, 1e-12)
-    out_nodw = (out_nodw / w_safe).astype(np.float32)
-    out_dw = (out_dw / w_safe).astype(np.float32)
+    out_nodw = (out_nodw / w_safe).astype(np.float32) if compute_nodw else None
+    out_dw = (out_dw / w_safe).astype(np.float32) if compute_dw else None
     cov_mask = compute_coverage_mask(basis, theta, gauge=gauge)
 
     return Stage3Result(
@@ -437,6 +480,9 @@ def run_stage3_reconstruct(
     gauge: Literal["centroid", "frame0"] = "centroid",
     fft_size: int = 256,
     pad: int = 32,
+    blend: int = 0,
+    compute_nodw: bool = True,
+    compute_dw: bool = True,
     cuda_backend=None,
 ) -> Stage3Result:
     """Dispatch Stage 3 reconstruction to CUDA backend if available, else CPU."""
@@ -456,6 +502,9 @@ def run_stage3_reconstruct(
             gauge=gauge,
             fft_size=fft_size,
             pad=pad,
+            blend=blend,
+            compute_nodw=compute_nodw,
+            compute_dw=compute_dw,
         )
     return reconstruct_single_pass_cpu(
         frames=frames,
@@ -472,4 +521,7 @@ def run_stage3_reconstruct(
         gauge=gauge,
         fft_size=fft_size,
         pad=pad,
+        blend=blend,
+        compute_nodw=compute_nodw,
+        compute_dw=compute_dw,
     )

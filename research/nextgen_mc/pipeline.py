@@ -36,6 +36,12 @@ class MotionCorrConfig:
     tau_scales: Tuple[float, ...] = (0.5, 2.0, 8.0, 25.0)
     dose_weighted_gauge: bool = True
 
+    # Stage 0
+    stage0_max_ds: int = 8
+    stage0_band: int = 4
+    stage0_fine_iters: int = 5
+    stage0_smooth_pad: bool = True
+
     # Stage 1
     tile_size: Optional[int] = None
     k_max: float = 0.25
@@ -44,12 +50,15 @@ class MotionCorrConfig:
     zero_stripe_axes: bool = True
     radial_gate: Literal["auto", "on", "off"] = "auto"
     defect_mode: Literal["none", "mask_inpaint"] = "mask_inpaint"
+    stage1_stride_ratio: float = 0.75
+    stage1_decimate: int = 2
+    stage1_smooth_pad_fp: bool = True
 
     # Stage 2
-    max_iters: int = 80
+    max_iters: int = 40
     max_iters_per_outer: int = 32
-    tol_step_px: float = 1e-4
-    tol_rel_obj: float = 1e-7
+    tol_step_px: float = 1e-3
+    tol_rel_obj: float = 1e-5
     lambda_global_accel: float = 0.02
     alpha_local_init: float = 1.0
     alpha_local_bounds: Tuple[float, float] = (0.02, 5000.0)
@@ -57,16 +66,17 @@ class MotionCorrConfig:
     local_bend: float = 0.05
     use_empirical_bayes: bool = True
     use_huber_irls: bool = True
-    eb_outer_rounds: int = 3
+    eb_outer_rounds: int = 2
     global_only: bool = False
 
-    # Stage 3 (v2 defaults: f0_pure GG DW only, frame0 gauge)
+    # Stage 3 (v2 defaults: f0_pure GG DW only, frame0 gauge, Tukey POU blend=32)
     do_dose_weighting: bool = True
     use_velocity_blur: bool = False
     use_uncertainty_envelope: bool = False
     output_gauge: Literal["centroid", "frame0"] = "frame0"
     recon_fft_size: int = 384
-    recon_pad: int = 32
+    recon_pad: int = 24
+    recon_blend: int = 32
     stage3_adaptive_tiles: bool = False
     stage3_spread_warn_px: float = INTRATILE_SPREAD_WARN_PX
     run_reconstruction: bool = True
@@ -74,6 +84,23 @@ class MotionCorrConfig:
     # Execution backend
     use_cuda: bool = True
     device_id: int = 0
+
+    def apply_legacy_numerics(self) -> "MotionCorrConfig":
+        """Restore all pre-2x-numeric defaults (matching v2 @ 90c72fdb)."""
+        self.stage0_max_ds = 4
+        self.stage0_band = 6
+        self.stage0_fine_iters = 8
+        self.stage0_smooth_pad = False
+        self.stage1_stride_ratio = 0.5
+        self.stage1_decimate = 1
+        self.stage1_smooth_pad_fp = False
+        self.max_iters = 80
+        self.tol_step_px = 1e-4
+        self.tol_rel_obj = 1e-7
+        self.eb_outer_rounds = 3
+        self.recon_pad = 32
+        self.recon_blend = 0
+        return self
 
 
 @dataclass
@@ -91,6 +118,7 @@ class MotionCorrResult:
     stage3_max_intratile_spread_px: float = 0.0
     stage3_tile_fft_size: int = 0
     stage3_tile_pad: int = 0
+    stage3_tile_blend: int = 0
 
     def eval_field(
         self,
@@ -137,6 +165,7 @@ class MotionCorrResult:
             "stage3_max_intratile_spread_px": float(self.stage3_max_intratile_spread_px),
             "stage3_tile_fft_size": int(self.stage3_tile_fft_size),
             "stage3_tile_pad": int(self.stage3_tile_pad),
+            "stage3_tile_blend": int(self.stage3_tile_blend),
             "b_mot_mean_A2": float(self.stage2.b_mot_mean),
             "b_mot_max_A2": float(self.stage2.b_mot_max),
             "total_global_drift_px": total_drift_px,
@@ -192,6 +221,8 @@ def run_motion_correction_on_session(
     defect_mask: Optional[np.ndarray] = None,
     on_before_stage2=None,
     on_before_stage3=None,
+    compute_nodw: bool = True,
+    compute_dw: bool = True,
 ) -> MotionCorrResult:
     """Run Stages 0..3 directly on a pre-loaded GPU-resident MovieSession."""
     cfg = config or MotionCorrConfig()
@@ -214,6 +245,10 @@ def run_motion_correction_on_session(
         gauge_weights=basis.gauge_weights,
         do_fine_refine=True,
         cuda_backend=session,
+        max_ds=cfg.stage0_max_ds,
+        band=cfg.stage0_band,
+        n_fine_iters=cfg.stage0_fine_iters,
+        smooth_pad=cfg.stage0_smooth_pad,
     )
     timings["stage0_global"] = time.perf_counter() - t0
 
@@ -234,6 +269,9 @@ def run_motion_correction_on_session(
         radial_gate=cfg.radial_gate,
         defect_mask=defect_mask,
         cuda_backend=session,
+        stride_ratio=cfg.stage1_stride_ratio,
+        decimate=cfg.stage1_decimate,
+        smooth_pad_fp=cfg.stage1_smooth_pad_fp,
     )
     timings["stage1_weights"] = time.perf_counter() - t0
 
@@ -274,6 +312,7 @@ def run_motion_correction_on_session(
     # Within-tile displacement spread diagnostic (and optional adaptive tile shrink).
     s3_fft = int(cfg.recon_fft_size)
     s3_pad = int(cfg.recon_pad)
+    s3_blend = int(cfg.recon_blend)
     if cfg.stage3_adaptive_tiles:
         s3_fft, s3_pad, spread_px = choose_adaptive_recon_tile_params(
             basis,
@@ -282,6 +321,7 @@ def run_motion_correction_on_session(
             fft_size=s3_fft,
             pad=s3_pad,
             spread_thresh_px=cfg.stage3_spread_warn_px,
+            blend=s3_blend,
         )
     else:
         spread_px = compute_intratile_displacement_spread(
@@ -290,13 +330,14 @@ def run_motion_correction_on_session(
             gauge=cfg.output_gauge,
             fft_size=s3_fft,
             pad=s3_pad,
+            blend=s3_blend,
         )
     if spread_px > cfg.stage3_spread_warn_px:
         logger.warning(
             "Stage 3 max intra-tile displacement spread %.3f px exceeds %.2f px threshold "
-            "(fft_size=%d, pad=%d, core=%d); high-k strain attenuation possible. "
+            "(fft_size=%d, pad=%d, blend=%d, core=%d); high-k strain attenuation possible. "
             "Use --stage3_adaptive_tiles to shrink tile cores.",
-            spread_px, cfg.stage3_spread_warn_px, s3_fft, s3_pad, s3_fft - 2 * s3_pad,
+            spread_px, cfg.stage3_spread_warn_px, s3_fft, s3_pad, s3_blend, s3_fft - 2 * s3_pad,
         )
 
     # Stage 3: Single-pass tiled Fourier-exact warp + blur-aware anisotropic BLUE/Wiener
@@ -320,6 +361,9 @@ def run_motion_correction_on_session(
             gauge=cfg.output_gauge,
             fft_size=s3_fft,
             pad=s3_pad,
+            blend=s3_blend,
+            compute_nodw=compute_nodw,
+            compute_dw=compute_dw,
             cuda_backend=session,
         )
         timings["stage3_reconstruct"] = time.perf_counter() - t0
@@ -337,6 +381,7 @@ def run_motion_correction_on_session(
         stage3_max_intratile_spread_px=spread_px,
         stage3_tile_fft_size=s3_fft,
         stage3_tile_pad=s3_pad,
+        stage3_tile_blend=s3_blend,
     )
 
 
@@ -415,6 +460,10 @@ def run_motion_correction(
         gauge_weights=basis.gauge_weights,
         do_fine_refine=True,
         cuda_backend=active_backend,
+        max_ds=cfg.stage0_max_ds,
+        band=cfg.stage0_band,
+        n_fine_iters=cfg.stage0_fine_iters,
+        smooth_pad=cfg.stage0_smooth_pad,
     )
     timings["stage0_global"] = time.perf_counter() - t0
 
@@ -435,6 +484,9 @@ def run_motion_correction(
         radial_gate=cfg.radial_gate,
         defect_mask=defect_mask,
         cuda_backend=active_backend,
+        stride_ratio=cfg.stage1_stride_ratio,
+        decimate=cfg.stage1_decimate,
+        smooth_pad_fp=cfg.stage1_smooth_pad_fp,
     )
     timings["stage1_weights"] = time.perf_counter() - t0
 
@@ -473,6 +525,7 @@ def run_motion_correction(
     # Within-tile displacement spread diagnostic (and optional adaptive tile shrink).
     s3_fft = int(cfg.recon_fft_size)
     s3_pad = int(cfg.recon_pad)
+    s3_blend = int(cfg.recon_blend)
     if cfg.stage3_adaptive_tiles:
         s3_fft, s3_pad, spread_px = choose_adaptive_recon_tile_params(
             basis,
@@ -481,6 +534,7 @@ def run_motion_correction(
             fft_size=s3_fft,
             pad=s3_pad,
             spread_thresh_px=cfg.stage3_spread_warn_px,
+            blend=s3_blend,
         )
     else:
         spread_px = compute_intratile_displacement_spread(
@@ -489,13 +543,14 @@ def run_motion_correction(
             gauge=cfg.output_gauge,
             fft_size=s3_fft,
             pad=s3_pad,
+            blend=s3_blend,
         )
     if spread_px > cfg.stage3_spread_warn_px:
         logger.warning(
             "Stage 3 max intra-tile displacement spread %.3f px exceeds %.2f px threshold "
-            "(fft_size=%d, pad=%d, core=%d); high-k strain attenuation possible. "
+            "(fft_size=%d, pad=%d, blend=%d, core=%d); high-k strain attenuation possible. "
             "Use --stage3_adaptive_tiles to shrink tile cores.",
-            spread_px, cfg.stage3_spread_warn_px, s3_fft, s3_pad, s3_fft - 2 * s3_pad,
+            spread_px, cfg.stage3_spread_warn_px, s3_fft, s3_pad, s3_blend, s3_fft - 2 * s3_pad,
         )
 
     # Stage 3: Single-pass tiled Fourier-exact warp + blur-aware anisotropic BLUE/Wiener
@@ -517,6 +572,7 @@ def run_motion_correction(
             gauge=cfg.output_gauge,
             fft_size=s3_fft,
             pad=s3_pad,
+            blend=s3_blend,
             cuda_backend=active_backend,
         )
         timings["stage3_reconstruct"] = time.perf_counter() - t0
@@ -535,4 +591,5 @@ def run_motion_correction(
         stage3_max_intratile_spread_px=spread_px,
         stage3_tile_fft_size=s3_fft,
         stage3_tile_pad=s3_pad,
+        stage3_tile_blend=s3_blend,
     )

@@ -75,19 +75,11 @@ struct RawHostBuf {
     }
 };
 
-// Lightweight sleeping 4-thread pool for wire-speed parallel host memcpy (~50+ GB/s on EPYC)
+// Lightweight lazy-spawned sleeping thread pool for wire-speed parallel host memcpy / pread
 class FastMemcpyPool {
 public:
-    explicit FastMemcpyPool(int n_threads = 4) {
-        int want = n_threads > 1 ? n_threads : 1;
-        for (int tid = 1; tid < want; ++tid) {
-            try {
-                helpers_.emplace_back([this, tid] { loop(tid); });
-            } catch (...) {
-                break;
-            }
-        }
-    }
+    explicit FastMemcpyPool(int n_threads = 4)
+        : want_threads_(n_threads > 1 ? n_threads : 1) {}
     ~FastMemcpyPool() {
         {
             std::lock_guard<std::mutex> lk(m_);
@@ -102,12 +94,17 @@ public:
     FastMemcpyPool& operator=(const FastMemcpyPool&) = delete;
 
     void copy(void* dst, const void* src, size_t nbytes) {
-        const int nt = (int)helpers_.size() + 1;
-        if (nt <= 1 || nbytes < (2ULL * 1024ULL * 1024ULL)) {
+        if (want_threads_ <= 1 || nbytes < (2ULL * 1024ULL * 1024ULL)) {
             std::memcpy(dst, src, nbytes);
             return;
         }
         std::lock_guard<std::mutex> caller_lk(caller_m_);
+        ensure_started_locked();
+        const int nt = (int)helpers_.size() + 1;
+        if (nt <= 1) {
+            std::memcpy(dst, src, nbytes);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(m_);
             mode_ = 0;
@@ -125,11 +122,15 @@ public:
     }
 
     bool pread_parallel(void* dst, int fd, int64_t file_off, size_t nbytes) {
-        const int nt = (int)helpers_.size() + 1;
-        if (nt <= 1 || nbytes < (1ULL * 1024ULL * 1024ULL)) {
+        if (want_threads_ <= 1 || nbytes < (1ULL * 1024ULL * 1024ULL)) {
             return pread_range(reinterpret_cast<uint8_t*>(dst), fd, file_off, nbytes);
         }
         std::lock_guard<std::mutex> caller_lk(caller_m_);
+        ensure_started_locked();
+        const int nt = (int)helpers_.size() + 1;
+        if (nt <= 1) {
+            return pread_range(reinterpret_cast<uint8_t*>(dst), fd, file_off, nbytes);
+        }
         {
             std::lock_guard<std::mutex> lk(m_);
             mode_ = 1;
@@ -150,6 +151,17 @@ public:
     }
 
 private:
+    void ensure_started_locked() {
+        if (started_) return;
+        started_ = true;
+        for (int tid = 1; tid < want_threads_; ++tid) {
+            try {
+                helpers_.emplace_back([this, tid] { loop(tid); });
+            } catch (...) {
+                break;
+            }
+        }
+    }
     static bool pread_range(uint8_t* dst, int fd, int64_t off, size_t len) {
         size_t done = 0;
         while (done < len) {
@@ -197,6 +209,8 @@ private:
         }
     }
 
+    int want_threads_ = 1;
+    bool started_ = false;
     std::vector<std::thread> helpers_;
     std::mutex caller_m_, m_;
     std::condition_variable cv_, cv_done_;
@@ -1187,6 +1201,131 @@ __global__ void k_s0_sub_mean_tukey(
     int x = (int)(rem - (size_t)y * nx);
     float w = tukey1d_val(y, ny, alpha) * tukey1d_val(x, nx, alpha);
     out[idx] = (frames[idx] - means[t]) * w;
+}
+
+inline int ngmc_next_smooth_235_even(int n) {
+    if (n <= 2) return 2;
+    int best = -1;
+    for (int64_t p2 = 2; p2 < (int64_t)n * 2; p2 *= 2) {
+        for (int64_t p3 = p2; p3 < (int64_t)n * 2; p3 *= 3) {
+            int64_t p5 = p3;
+            while (p5 < n) p5 *= 5;
+            if (best < 0 || p5 < best) best = (int)p5;
+        }
+    }
+    return best;
+}
+
+__global__ void k_s0_sub_mean_tukey_pad(
+    const float* __restrict__ frames,
+    const float* __restrict__ means,
+    float* __restrict__ out,
+    int n_frames, int ny_in, int nx_in, int ny_out, int nx_out, float alpha
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t plane_out = (size_t)ny_out * nx_out;
+    size_t total = (size_t)n_frames * plane_out;
+    if (idx >= total) return;
+    int t = (int)(idx / plane_out);
+    size_t rem = idx - (size_t)t * plane_out;
+    int y = (int)(rem / nx_out);
+    int x = (int)(rem - (size_t)y * nx_out);
+    if (y >= ny_in || x >= nx_in) {
+        out[idx] = 0.0f;
+        return;
+    }
+    float w = tukey1d_val(y, ny_in, alpha) * tukey1d_val(x, nx_in, alpha);
+    out[idx] = (frames[((size_t)t * ny_in + y) * nx_in + x] - means[t]) * w;
+}
+
+// 11-tap symmetric halfband FIR 2x anti-aliased decimation (exact CPU<->GPU parity)
+__global__ void k_decim2x_aa_x(
+    const float* __restrict__ src, // (B, H, W)
+    float* __restrict__ tmp,       // (B, H, W2)
+    int B, int H, int W, int W2
+) {
+    int x2 = blockIdx.x * blockDim.x + threadIdx.x;
+    int y  = blockIdx.y * blockDim.y + threadIdx.y;
+    int b  = blockIdx.z;
+    if (x2 >= W2 || y >= H || b >= B) return;
+    const float* row = src + ((size_t)b * H + y) * W;
+    int x = 2 * x2;
+    auto at = [&](int i) -> float {
+        int c = (i < 0) ? 0 : ((i >= W) ? (W - 1) : i);
+        return row[c];
+    };
+    float v = 0.5f * at(x)
+            + 0.2985f * (at(x - 1) + at(x + 1))
+            - 0.0573f * (at(x - 3) + at(x + 3))
+            + 0.0088f * (at(x - 5) + at(x + 5));
+    tmp[((size_t)b * H + y) * W2 + x2] = v;
+}
+
+__global__ void k_decim2x_aa_y(
+    const float* __restrict__ tmp, // (B, H, W2)
+    float* __restrict__ dst,       // (B, H2, W2)
+    int B, int H, int H2, int W2
+) {
+    int x2 = blockIdx.x * blockDim.x + threadIdx.x;
+    int y2 = blockIdx.y * blockDim.y + threadIdx.y;
+    int b  = blockIdx.z;
+    if (x2 >= W2 || y2 >= H2 || b >= B) return;
+    const float* plane = tmp + (size_t)b * H * W2;
+    int y = 2 * y2;
+    auto at = [&](int j) -> float {
+        int c = (j < 0) ? 0 : ((j >= H) ? (H - 1) : j);
+        return plane[(size_t)c * W2 + x2];
+    };
+    float v = 0.5f * at(y)
+            + 0.2985f * (at(y - 1) + at(y + 1))
+            - 0.0573f * (at(y - 3) + at(y + 3))
+            + 0.0088f * (at(y - 5) + at(y + 5));
+    dst[((size_t)b * H2 + y2) * W2 + x2] = v;
+}
+
+// Subtract per-frame mean and zero-pad (B, ny, nx) -> (B, ny_fft, nx_fft) for smooth-FFT fixed pattern
+__global__ void k_fp_pad_sub_mean(
+    const float* __restrict__ src,
+    const float* __restrict__ means,
+    float* __restrict__ dst,
+    int B, int ny, int nx, int ny_fft, int nx_fft
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t plane_out = (size_t)ny_fft * nx_fft;
+    size_t total = (size_t)B * plane_out;
+    if (idx >= total) return;
+    int b = (int)(idx / plane_out);
+    size_t rem = idx - (size_t)b * plane_out;
+    int y = (int)(rem / nx_fft);
+    int x = (int)(rem - (size_t)y * nx_fft);
+    if (y >= ny || x >= nx) {
+        dst[idx] = 0.0f;
+    } else {
+        dst[idx] = src[((size_t)b * ny + y) * nx + x] - means[b];
+    }
+}
+
+// Crop top-left (ny, nx) of (ny_fft, nx_fft) inverse C2R output, scale, and accumulate sum of squares
+__global__ void k_fp_crop_scale_sumsq(
+    const float* __restrict__ src_pad, // (ny_fft, nx_fft)
+    float* __restrict__ dst_bmap,      // (ny, nx)
+    float scale,
+    int ny, int nx, int nx_fft,
+    double* __restrict__ sumsq_out     // (1,) zeroed
+) {
+    size_t frame_pix = (size_t)ny * nx;
+    double acc = 0.0;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < frame_pix; i += stride) {
+        int y = (int)(i / nx);
+        int x = (int)(i - (size_t)y * nx);
+        float v = src_pad[(size_t)y * nx_fft + x] * scale;
+        dst_bmap[i] = v;
+        acc += (double)v * (double)v;
+    }
+    __shared__ double sh[32];
+    acc = block_reduce_sum(acc, sh);
+    if (threadIdx.x == 0 && acc != 0.0) atomicAdd(sumsq_out, acc);
 }
 
 __global__ void k_s0_build_bp(
@@ -2299,8 +2438,8 @@ struct MovieGPUSession {
     cudaEvent_t  s3_compute_done_ev = nullptr;
     bool         s3_ev_recorded = false;
     ngmc_res::CufftPlanCache plans;
-    ngmc_res::FastMemcpyPool memcpy_pool{4};
-    ngmc_res::FastMemcpyPool d2h_memcpy_pool{4};
+    ngmc_res::FastMemcpyPool memcpy_pool{16};
+    ngmc_res::FastMemcpyPool d2h_memcpy_pool{12};
 
     // Async Stage 3 D2H worker state
     std::thread                  d2h_thread;
@@ -2309,6 +2448,7 @@ struct MovieGPUSession {
     bool                         d2h_stop = false;
     bool                         d2h_busy = false;
     int                          d2h_rc = 0;
+    int                          d2h_output_mask = 3;
     float*                       d2h_p_nodw = nullptr;
     float*                       d2h_p_dw = nullptr;
     float*                       d2h_p_cov = nullptr;
@@ -2365,6 +2505,9 @@ struct MovieGPUSession {
     ngmc_res::DeviceBuf<float>        d_s0_ds;
     ngmc_res::DeviceBuf<float>        d_s0_pool;
     int s0_ds_ny = 0, s0_ds_nx = 0, s0_ds_factor = 1;
+    int s0_fft_ny = 0, s0_fft_nx = 0;
+    int s0_smooth_pad = 0;
+    bool s0_F_valid_unpooled = false;
     ngmc_res::DeviceBuf<float>        d_s0_win;
     ngmc_res::DeviceBuf<cufftComplex> d_s0_F;
     ngmc_res::DeviceBuf<float>        d_s0_bp;
@@ -2409,6 +2552,13 @@ struct MovieGPUSession {
     ngmc_res::DeviceBuf<double2>      d_fp_ey;
     ngmc_res::DeviceBuf<float>        d_bmap;
     bool has_resident_bmap = false;
+    bool s1_bmap_is_ds2 = false;
+    ngmc_res::DeviceBuf<float>        d_s1_ds2;
+    ngmc_res::DeviceBuf<float>        d_s1_ds2_tmp;
+    ngmc_res::DeviceBuf<float>        d_s1_ds2_means;
+    int s1_ds2_H = 0, s1_ds2_W = 0;
+    bool has_s1_ds2 = false;
+    double s1_ds2_f0_std = 1.0;
 
     ngmc_res::DeviceBuf<int>          d_s1_y0;
     ngmc_res::DeviceBuf<int>          d_s1_x0;
@@ -2475,6 +2625,8 @@ struct MovieGPUSession {
     ngmc_res::DeviceBuf<float>        d_s3_out_dw;
     ngmc_res::DeviceBuf<float>        d_s3_wsum;
     int s3_wsum_H = 0, s3_wsum_W = 0, s3_wsum_fft = 0, s3_wsum_pad = 0, s3_wsum_ntiles = 0;
+    uint64_t s3_wsum_hash = 0;
+    int s3_output_mask = 3;
     ngmc_res::DeviceBuf<float>        d_s3_stack;
     ngmc_res::DeviceBuf<cufftComplex> d_s3_F_stack;
     ngmc_res::DeviceBuf<cufftComplex> d_s3_F_nodw;
@@ -2531,6 +2683,7 @@ struct MovieGPUSession {
         d_stat_f64.release();
         h_stat_f64.release();
         d_s0_ds.release();
+        d_s0_pool.release();
         d_s0_win.release();
         d_s0_F.release();
         d_s0_bp.release();
@@ -2569,6 +2722,13 @@ struct MovieGPUSession {
         d_fp_ex.release();
         d_fp_ey.release();
         d_bmap.release();
+        d_s1_ds2.release();
+        d_s1_ds2_tmp.release();
+        d_s1_ds2_means.release();
+        has_s1_ds2 = false;
+        has_resident_bmap = false;
+        s1_bmap_is_ds2 = false;
+        s0_F_valid_unpooled = false;
         d_s1_y0.release();
         d_s1_x0.release();
         d_s1_win.release();

@@ -27,6 +27,9 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -83,19 +86,11 @@ inline float half_to_float(uint16_t h) {
     return out;
 }
 
-// Condition-variable sleeping thread pool (zero busy-spin when idle).
+// Condition-variable sleeping thread pool (lazy-spawned, zero busy-spin when idle).
 class SleepingThreadPool {
 public:
-    explicit SleepingThreadPool(int max_threads) {
-        int want = max_threads > 1 ? max_threads : 1;
-        for (int tid = 1; tid < want; ++tid) {
-            try {
-                helpers_.emplace_back([this, tid] { helper_loop(tid); });
-            } catch (...) {
-                break;
-            }
-        }
-    }
+    explicit SleepingThreadPool(int max_threads)
+        : max_threads_(max_threads > 1 ? max_threads : 1) {}
 
     ~SleepingThreadPool() {
         {
@@ -111,11 +106,13 @@ public:
     SleepingThreadPool(const SleepingThreadPool&) = delete;
     SleepingThreadPool& operator=(const SleepingThreadPool&) = delete;
 
-    int max_threads() const { return (int)helpers_.size() + 1; }
+    int max_threads() const { return max_threads_; }
 
     bool run_team(int requested_threads, const std::function<void(int)>& fn) {
         std::lock_guard<std::mutex> team_lk(team_m_);
-        int active = std::max(1, std::min(requested_threads, max_threads()));
+        int want = std::max(1, std::min(requested_threads, max_threads_));
+        if (want > 1) ensure_started_locked();
+        int active = std::max(1, std::min(want, (int)helpers_.size() + 1));
         if (active == 1) {
             try { fn(0); return true; } catch (...) { return false; }
         }
@@ -136,6 +133,17 @@ public:
     }
 
 private:
+    void ensure_started_locked() {
+        if (started_) return;
+        started_ = true;
+        for (int tid = 1; tid < max_threads_; ++tid) {
+            try {
+                helpers_.emplace_back([this, tid] { helper_loop(tid); });
+            } catch (...) {
+                break;
+            }
+        }
+    }
     void helper_loop(int tid) {
         uint64_t seen = 0;
         for (;;) {
@@ -160,6 +168,8 @@ private:
         }
     }
 
+    int max_threads_ = 1;
+    bool started_ = false;
     std::vector<std::thread> helpers_;
     std::mutex team_m_;
     std::mutex m_;
@@ -958,8 +968,12 @@ struct NativeIngestPool {
     int bg_rc = 0;
     NgmcHostMovie bg_res{};
 
-    explicit NativeIngestPool(int n_threads) : workers(n_threads) {
-        bg_thread = std::thread([this] { bg_loop(); });
+    explicit NativeIngestPool(int n_threads) : workers(n_threads) {}
+
+    void ensure_bg_started() {
+        if (!bg_thread.joinable()) {
+            bg_thread = std::thread([this] { bg_loop(); });
+        }
     }
 
     ~NativeIngestPool() {
@@ -1031,7 +1045,15 @@ void* ngmc_ingest_pool_create(int n_threads) {
     }
     if (n_threads <= 0) {
         unsigned hw = std::thread::hardware_concurrency();
-        n_threads = (int)std::max(4u, std::min(16u, hw ? hw : 8u));
+#ifdef __linux__
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+            int avail = CPU_COUNT(&mask);
+            if (avail > 0) hw = (unsigned)avail;
+        }
+#endif
+        n_threads = (int)std::max(4u, std::min(24u, hw ? hw : 8u));
     }
     return new NativeIngestPool(n_threads);
 }
@@ -1070,6 +1092,7 @@ int ngmc_ingest_prefetch_start(
     if (!vpool || !path || slot_idx < 0 || slot_idx > 1) return -1;
     auto* p = reinterpret_cast<NativeIngestPool*>(vpool);
     std::unique_lock<std::mutex> lk(p->bg_m);
+    p->ensure_bg_started();
     // Wait if a previous job wasn't collected yet
     p->bg_cv.wait(lk, [p] { return !p->bg_has_job; });
     p->bg_path = path;

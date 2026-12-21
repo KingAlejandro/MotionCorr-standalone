@@ -2333,6 +2333,124 @@ int ngmc_session_downsample(void* vs, int ds, float* h_out_ds) {
     return 0;
 }
 
+static int run_stage0_pairwise_on_device_frames(
+    MovieGPUSession* s,
+    const float* d_src_ds,
+    int n_src, int ny_d, int nx_d, int ds,
+    double pixel_size,
+    const int* h_pair_i,
+    const int* h_pair_j,
+    int n_pairs,
+    const double* h_init_shifts_or_null,
+    int r_search,
+    int n_med_frames,
+    double* h_out_dx,
+    double* h_out_dy,
+    double* h_out_psr
+) {
+    int nfx = nx_d / 2 + 1;
+    size_t frame_pix = (size_t)ny_d * nx_d;
+    size_t spec_pix = (size_t)ny_d * nfx;
+    size_t tot_pix = (size_t)n_src * frame_pix;
+
+    // Frame means on d_src_ds
+    CUDA_CHECK(s->d_frame_sums.ensure((size_t)n_src + 1));
+    CUDA_CHECK(s->d_s1_means.ensure((size_t)n_src));
+    CUDA_CHECK(cudaMemsetAsync(s->d_frame_sums.ptr, 0, (size_t)n_src * sizeof(double), s->stream));
+    int bx = (int)std::min<size_t>(128, (frame_pix + 255) / 256);
+    ngmc_res::k_frame_means_and_f0_stats<<<dim3(bx, n_src), 256, 0, s->stream>>>(
+        d_src_ds, s->d_frame_sums.ptr, s->d_frame_sums.ptr + n_src, n_src, frame_pix
+    );
+    CUDA_CHECK(cudaGetLastError());
+    ngmc_res::k_finalize_frame_means<<<(n_src + 63) / 64, 64, 0, s->stream>>>(
+        s->d_frame_sums.ptr, s->d_s1_means.ptr, n_src, frame_pix
+    );
+    CUDA_CHECK(cudaGetLastError());
+
+    // Mean-subtract + Tukey(alpha=0.1)
+    CUDA_CHECK(s->d_s0_win.ensure(tot_pix));
+    ngmc_res::k_s0_sub_mean_tukey<<<(int)((tot_pix + 255) / 256), 256, 0, s->stream>>>(
+        d_src_ds, s->d_s1_means.ptr, s->d_s0_win.ptr, n_src, ny_d, nx_d, 0.1f
+    );
+    CUDA_CHECK(cudaGetLastError());
+
+    // Batched R2C FFT (cached plan)
+    CUDA_CHECK(s->d_s0_F.ensure((size_t)n_src * spec_pix));
+    cufftHandle plan_r2c = 0;
+    CUFFT_CHECK(s->plans.get(ny_d, nx_d, n_src, CUFFT_R2C, s->stream, &plan_r2c));
+    CUFFT_CHECK(cufftExecR2C(plan_r2c, s->d_s0_win.ptr, s->d_s0_F.ptr));
+
+    // Build bandpass filter on GPU + find bp_max
+    CUDA_CHECK(s->d_s0_bp.ensure(spec_pix));
+    CUDA_CHECK(s->d_s0_bp_max.ensure(1));
+    CUDA_CHECK(cudaMemsetAsync(s->d_s0_bp_max.ptr, 0, sizeof(float), s->stream));
+    ngmc_res::k_s0_build_bp<<<(int)((spec_pix + 255) / 256), 256, 0, s->stream>>>(
+        s->d_s0_bp.ptr, s->d_s0_bp_max.ptr, ny_d, nx_d, nfx, (double)ds, pixel_size
+    );
+    CUDA_CHECK(cudaGetLastError());
+
+    float bp_max = 0.0f;
+    CUDA_CHECK(cudaMemcpyAsync(&bp_max, s->d_s0_bp_max.ptr, sizeof(float), cudaMemcpyDeviceToHost, s->stream));
+    CUDA_CHECK(cudaStreamSynchronize(s->stream));
+
+    // Exact median of |F[0..n_med_frames-1, bp > 0.25 * bp_max]| on GPU
+    float amp_med = 1.0f;
+    if (ngmc_res::gpu_exact_median_f32_passband(
+            s->d_s0_F.ptr, s->d_s0_bp.ptr, spec_pix, n_med_frames, 0.25f * bp_max,
+            s->d_hist, s->h_hist, s->stream, &amp_med) != 0)
+        return -5;
+    float eps_white = (0.35f * amp_med) * (0.35f * amp_med) + 1e-12f;
+
+    if (h_init_shifts_or_null != nullptr) {
+        CUDA_CHECK(s->d_s0_shifts.ensure((size_t)n_src * 2));
+        CUDA_CHECK(cudaMemcpyAsync(s->d_s0_shifts.ptr, h_init_shifts_or_null, (size_t)n_src * 2 * sizeof(double), cudaMemcpyHostToDevice, s->stream));
+        int total = (int)((size_t)n_src * spec_pix);
+        k_apply_preshift<<<(total + 255) / 256, 256, 0, s->stream>>>(
+            s->d_s0_F.ptr, s->d_s0_shifts.ptr, n_src, ny_d, nfx, (double)ds
+        );
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    CUDA_CHECK(s->d_s0_pi.ensure((size_t)n_pairs));
+    CUDA_CHECK(s->d_s0_pj.ensure((size_t)n_pairs));
+    CUDA_CHECK(cudaMemcpyAsync(s->d_s0_pi.ptr, h_pair_i, (size_t)n_pairs * sizeof(int), cudaMemcpyHostToDevice, s->stream));
+    CUDA_CHECK(cudaMemcpyAsync(s->d_s0_pj.ptr, h_pair_j, (size_t)n_pairs * sizeof(int), cudaMemcpyHostToDevice, s->stream));
+
+    int batch_cap = (frame_pix >= 2000000) ? 16 : 64;
+    int max_b = std::min(n_pairs, batch_cap);
+    CUDA_CHECK(s->d_s0_cross.ensure((size_t)max_b * spec_pix));
+    CUDA_CHECK(s->d_s0_cc.ensure((size_t)max_b * frame_pix));
+    CUDA_CHECK(s->d_s0_dx.ensure((size_t)n_pairs));
+    CUDA_CHECK(s->d_s0_dy.ensure((size_t)n_pairs));
+    CUDA_CHECK(s->d_s0_psr.ensure((size_t)n_pairs));
+
+    for (int off = 0; off < n_pairs; off += max_b) {
+        int b = std::min(max_b, n_pairs - off);
+        size_t tot_spec = (size_t)b * spec_pix;
+        k_pairwise_cross<<<(int)((tot_spec + 255) / 256), 256, 0, s->stream>>>(
+            s->d_s0_F.ptr, s->d_s0_bp.ptr, s->d_s0_pi.ptr + off, s->d_s0_pj.ptr + off,
+            s->d_s0_cross.ptr, b, (int)spec_pix, eps_white
+        );
+        CUDA_CHECK(cudaGetLastError());
+
+        cufftHandle plan_c2r = 0;
+        CUFFT_CHECK(s->plans.get(ny_d, nx_d, b, CUFFT_C2R, s->stream, &plan_c2r));
+        CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s0_cross.ptr, s->d_s0_cc.ptr));
+
+        k_find_peaks_2d<<<b, 256, 0, s->stream>>>(
+            s->d_s0_cc.ptr, b, ny_d, nx_d, r_search,
+            s->d_s0_dx.ptr + off, s->d_s0_dy.ptr + off, s->d_s0_psr.ptr + off
+        );
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    CUDA_CHECK(cudaMemcpyAsync(h_out_dx, s->d_s0_dx.ptr, (size_t)n_pairs * sizeof(double), cudaMemcpyDeviceToHost, s->stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_out_dy, s->d_s0_dy.ptr, (size_t)n_pairs * sizeof(double), cudaMemcpyDeviceToHost, s->stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_out_psr, s->d_s0_psr.ptr, (size_t)n_pairs * sizeof(double), cudaMemcpyDeviceToHost, s->stream));
+    CUDA_CHECK(cudaStreamSynchronize(s->stream));
+    return 0;
+}
+
 // Full GPU Stage 0 Level 1: downsample + mean-sub + Tukey + R2C + whitening + pairwise C2R + peaks
 int ngmc_session_stage0_pairwise(
     void* vs,
@@ -2378,107 +2496,50 @@ int ngmc_session_stage0_pairwise(
     if (h_ny_d_out) *h_ny_d_out = ny_d;
     if (h_nx_d_out) *h_nx_d_out = nx_d;
 
-    int nfx = nx_d / 2 + 1;
+    return run_stage0_pairwise_on_device_frames(
+        s, d_src_ds, N, ny_d, nx_d, ds, pixel_size,
+        h_pair_i, h_pair_j, n_pairs, h_init_shifts_or_null, r_search, 1,
+        h_out_dx, h_out_dy, h_out_psr
+    );
+}
+
+// GPU Stage 0 adaptive temporal pooling: averages resident d_s0_ds into M groups
+// without overwriting d_s0_ds (preserving full-frame fine LOO refinement workspace).
+int ngmc_session_stage0_pairwise_pooled(
+    void* vs,
+    int group_size,
+    double pixel_size,
+    const int* h_pair_i,
+    const int* h_pair_j,
+    int n_pairs,
+    int r_search,
+    double* h_out_dx,
+    double* h_out_dy,
+    double* h_out_psr
+) {
+    MovieGPUSession* s = (MovieGPUSession*)vs;
+    if (!s || group_size < 2 || n_pairs <= 0 || s->s0_ds_ny <= 0 || s->s0_ds_nx <= 0) return -1;
+    int N = s->n_frames;
+    int M = (N + group_size - 1) / group_size;
+    if (M < 2) return -2;
+    int ny_d = s->s0_ds_ny;
+    int nx_d = s->s0_ds_nx;
+    int ds = s->s0_ds_factor;
+    const float* d_src = (ds > 1) ? s->d_s0_ds.ptr : s->d_frames().ptr;
     size_t frame_pix = (size_t)ny_d * nx_d;
-    size_t spec_pix = (size_t)ny_d * nfx;
-    size_t tot_pix = (size_t)N * frame_pix;
 
-    // Frame means on d_src_ds
-    CUDA_CHECK(s->d_frame_sums.ensure((size_t)N + 1));
-    CUDA_CHECK(s->d_s1_means.ensure((size_t)N));
-    CUDA_CHECK(cudaMemsetAsync(s->d_frame_sums.ptr, 0, (size_t)N * sizeof(double), s->stream));
-    int bx = (int)std::min<size_t>(128, (frame_pix + 255) / 256);
-    ngmc_res::k_frame_means_and_f0_stats<<<dim3(bx, N), 256, 0, s->stream>>>(
-        d_src_ds, s->d_frame_sums.ptr, s->d_frame_sums.ptr + N, N, frame_pix
-    );
-    CUDA_CHECK(cudaGetLastError());
-    ngmc_res::k_finalize_frame_means<<<(N + 63) / 64, 64, 0, s->stream>>>(
-        s->d_frame_sums.ptr, s->d_s1_means.ptr, N, frame_pix
+    CUDA_CHECK(s->d_s0_pool.ensure((size_t)M * frame_pix));
+    dim3 grd_p((int)((frame_pix + 255) / 256), M);
+    ngmc_res::k_temporal_pool_frames<<<grd_p, 256, 0, s->stream>>>(
+        d_src, s->d_s0_pool.ptr, N, group_size, M, frame_pix
     );
     CUDA_CHECK(cudaGetLastError());
 
-    // Mean-subtract + Tukey(alpha=0.1)
-    CUDA_CHECK(s->d_s0_win.ensure(tot_pix));
-    ngmc_res::k_s0_sub_mean_tukey<<<(int)((tot_pix + 255) / 256), 256, 0, s->stream>>>(
-        d_src_ds, s->d_s1_means.ptr, s->d_s0_win.ptr, N, ny_d, nx_d, 0.1f
+    return run_stage0_pairwise_on_device_frames(
+        s, s->d_s0_pool.ptr, M, ny_d, nx_d, ds, pixel_size,
+        h_pair_i, h_pair_j, n_pairs, nullptr, r_search, M,
+        h_out_dx, h_out_dy, h_out_psr
     );
-    CUDA_CHECK(cudaGetLastError());
-
-    // Batched R2C FFT (cached plan)
-    CUDA_CHECK(s->d_s0_F.ensure((size_t)N * spec_pix));
-    cufftHandle plan_r2c = 0;
-    CUFFT_CHECK(s->plans.get(ny_d, nx_d, N, CUFFT_R2C, s->stream, &plan_r2c));
-    CUFFT_CHECK(cufftExecR2C(plan_r2c, s->d_s0_win.ptr, s->d_s0_F.ptr));
-
-    // Build bandpass filter on GPU + find bp_max
-    CUDA_CHECK(s->d_s0_bp.ensure(spec_pix));
-    CUDA_CHECK(s->d_s0_bp_max.ensure(1));
-    CUDA_CHECK(cudaMemsetAsync(s->d_s0_bp_max.ptr, 0, sizeof(float), s->stream));
-    ngmc_res::k_s0_build_bp<<<(int)((spec_pix + 255) / 256), 256, 0, s->stream>>>(
-        s->d_s0_bp.ptr, s->d_s0_bp_max.ptr, ny_d, nx_d, nfx, (double)ds, pixel_size
-    );
-    CUDA_CHECK(cudaGetLastError());
-
-    float bp_max = 0.0f;
-    CUDA_CHECK(cudaMemcpyAsync(&bp_max, s->d_s0_bp_max.ptr, sizeof(float), cudaMemcpyDeviceToHost, s->stream));
-    CUDA_CHECK(cudaStreamSynchronize(s->stream));
-
-    // Exact median of |F[0][bp > 0.25 * bp_max]| on GPU
-    float amp_med = 1.0f;
-    if (ngmc_res::gpu_exact_median_f32_passband(
-            s->d_s0_F.ptr, s->d_s0_bp.ptr, spec_pix, 0.25f * bp_max,
-            s->d_hist, s->h_hist, s->stream, &amp_med) != 0)
-        return -5;
-    float eps_white = (0.35f * amp_med) * (0.35f * amp_med) + 1e-12f;
-
-    if (h_init_shifts_or_null != nullptr) {
-        CUDA_CHECK(s->d_s0_shifts.ensure((size_t)N * 2));
-        CUDA_CHECK(cudaMemcpyAsync(s->d_s0_shifts.ptr, h_init_shifts_or_null, (size_t)N * 2 * sizeof(double), cudaMemcpyHostToDevice, s->stream));
-        int total = (int)((size_t)N * spec_pix);
-        k_apply_preshift<<<(total + 255) / 256, 256, 0, s->stream>>>(
-            s->d_s0_F.ptr, s->d_s0_shifts.ptr, N, ny_d, nfx, (double)ds
-        );
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    CUDA_CHECK(s->d_s0_pi.ensure((size_t)n_pairs));
-    CUDA_CHECK(s->d_s0_pj.ensure((size_t)n_pairs));
-    CUDA_CHECK(cudaMemcpyAsync(s->d_s0_pi.ptr, h_pair_i, (size_t)n_pairs * sizeof(int), cudaMemcpyHostToDevice, s->stream));
-    CUDA_CHECK(cudaMemcpyAsync(s->d_s0_pj.ptr, h_pair_j, (size_t)n_pairs * sizeof(int), cudaMemcpyHostToDevice, s->stream));
-
-    int batch_cap = (frame_pix >= 2000000) ? 16 : 64;
-    int max_b = std::min(n_pairs, batch_cap);
-    CUDA_CHECK(s->d_s0_cross.ensure((size_t)max_b * spec_pix));
-    CUDA_CHECK(s->d_s0_cc.ensure((size_t)max_b * frame_pix));
-    CUDA_CHECK(s->d_s0_dx.ensure((size_t)n_pairs));
-    CUDA_CHECK(s->d_s0_dy.ensure((size_t)n_pairs));
-    CUDA_CHECK(s->d_s0_psr.ensure((size_t)n_pairs));
-
-    for (int off = 0; off < n_pairs; off += max_b) {
-        int b = std::min(max_b, n_pairs - off);
-        size_t tot_spec = (size_t)b * spec_pix;
-        k_pairwise_cross<<<(int)((tot_spec + 255) / 256), 256, 0, s->stream>>>(
-            s->d_s0_F.ptr, s->d_s0_bp.ptr, s->d_s0_pi.ptr + off, s->d_s0_pj.ptr + off,
-            s->d_s0_cross.ptr, b, (int)spec_pix, eps_white
-        );
-        CUDA_CHECK(cudaGetLastError());
-
-        cufftHandle plan_c2r = 0;
-        CUFFT_CHECK(s->plans.get(ny_d, nx_d, b, CUFFT_C2R, s->stream, &plan_c2r));
-        CUFFT_CHECK(cufftExecC2R(plan_c2r, s->d_s0_cross.ptr, s->d_s0_cc.ptr));
-
-        k_find_peaks_2d<<<b, 256, 0, s->stream>>>(
-            s->d_s0_cc.ptr, b, ny_d, nx_d, r_search,
-            s->d_s0_dx.ptr + off, s->d_s0_dy.ptr + off, s->d_s0_psr.ptr + off
-        );
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    CUDA_CHECK(cudaMemcpyAsync(h_out_dx, s->d_s0_dx.ptr, (size_t)n_pairs * sizeof(double), cudaMemcpyDeviceToHost, s->stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_out_dy, s->d_s0_dy.ptr, (size_t)n_pairs * sizeof(double), cudaMemcpyDeviceToHost, s->stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_out_psr, s->d_s0_psr.ptr, (size_t)n_pairs * sizeof(double), cudaMemcpyDeviceToHost, s->stream));
-    CUDA_CHECK(cudaStreamSynchronize(s->stream));
-    return 0;
 }
 
 // Stage 0 Level 2: GPU fine Fourier LOO refinement (uses resident d_s0_ds!)

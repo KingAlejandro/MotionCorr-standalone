@@ -375,7 +375,8 @@ __global__ void k_radix_hist_f64(
 __global__ void k_radix_hist_f32_masked_mag(
     const cufftComplex* __restrict__ F0,
     const float* __restrict__ bp,
-    size_t n,
+    size_t spec_pix,
+    int n_frames,
     float bp_thresh,
     int shift,
     uint32_t mask,
@@ -397,20 +398,22 @@ __global__ void k_radix_hist_f32_masked_mag(
 
     uint32_t local_cnt = 0;
     size_t stride = (size_t)gridDim.x * blockDim.x;
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        if (bp[i] <= bp_thresh) continue;
-        local_cnt++;
-        cufftComplex fv = F0[i];
-        float mag = hypotf(fv.x, fv.y);
-        uint32_t u = float_to_sortable(mag);
-        if (prev_shift == 32) {
-            atomicAdd(&s_hist[(u >> shift) & mask], 1u);
-        } else {
-            uint32_t p = u >> prev_shift;
-            if (p == prefix_lo) {
+    for (size_t k = (size_t)blockIdx.x * blockDim.x + threadIdx.x; k < spec_pix; k += stride) {
+        if (bp[k] <= bp_thresh) continue;
+        local_cnt += (uint32_t)n_frames;
+        for (int t = 0; t < n_frames; ++t) {
+            cufftComplex fv = F0[(size_t)t * spec_pix + k];
+            float mag = hypotf(fv.x, fv.y);
+            uint32_t u = float_to_sortable(mag);
+            if (prev_shift == 32) {
                 atomicAdd(&s_hist[(u >> shift) & mask], 1u);
-            } else if (is_split && p == prefix_hi) {
-                atomicAdd(&s_hist[nbins + ((u >> shift) & mask)], 1u);
+            } else {
+                uint32_t p = u >> prev_shift;
+                if (p == prefix_lo) {
+                    atomicAdd(&s_hist[(u >> shift) & mask], 1u);
+                } else if (is_split && p == prefix_hi) {
+                    atomicAdd(&s_hist[nbins + ((u >> shift) & mask)], 1u);
+                }
             }
         }
     }
@@ -1150,6 +1153,24 @@ __device__ __forceinline__ float tukey1d_val(int i, int n, float alpha) {
     return 1.0f;
 }
 
+__global__ void k_temporal_pool_frames(
+    const float* __restrict__ src, // (N, frame_pix)
+    float* __restrict__ dst,       // (M, frame_pix)
+    int n_frames, int group_size, int n_groups, size_t frame_pix
+) {
+    size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int g = blockIdx.y;
+    if (p >= frame_pix || g >= n_groups) return;
+    int t0 = g * group_size;
+    int t1 = t0 + group_size;
+    if (t1 > n_frames) t1 = n_frames;
+    double acc = 0.0;
+    for (int t = t0; t < t1; ++t) {
+        acc += (double)src[(size_t)t * frame_pix + p];
+    }
+    dst[(size_t)g * frame_pix + p] = (float)(acc / (double)(t1 - t0));
+}
+
 __global__ void k_s0_sub_mean_tukey(
     const float* __restrict__ frames,
     const float* __restrict__ means,
@@ -1175,23 +1196,24 @@ __global__ void k_s0_build_bp(
 ) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     size_t plane = (size_t)ny * nfx;
-    if (idx >= plane) return;
-    int y = (int)(idx / nfx);
-    int x = (int)(idx - (size_t)y * nfx);
     float val = 0.0f;
-    if (y != 0 || x != 0) {
-        int sy = (y <= (ny - 1) / 2) ? y : (y - ny);
-        double ky = ((double)sy / (double)ny) / ds;
-        double kx = ((double)x / (double)nx) / ds;
-        double k2 = kx * kx + ky * ky;
-        double min_dim = (double)((ny < nx) ? ny : nx);
-        double k_hp = fmax(pixel_size / 500.0, 2.0 / (min_dim * ds));
-        double k_lp = fmin(0.14, 0.35 / ds);
-        double v = (1.0 - exp(-k2 / (2.0 * k_hp * k_hp))) * exp(-k2 / (2.0 * k_lp * k_lp));
-        val = (float)v;
+    if (idx < plane) {
+        int y = (int)(idx / nfx);
+        int x = (int)(idx - (size_t)y * nfx);
+        if (y != 0 || x != 0) {
+            int sy = (y <= (ny - 1) / 2) ? y : (y - ny);
+            double ky = ((double)sy / (double)ny) / ds;
+            double kx = ((double)x / (double)nx) / ds;
+            double k2 = kx * kx + ky * ky;
+            double min_dim = (double)((ny < nx) ? ny : nx);
+            double k_hp = fmax(pixel_size / 500.0, 2.0 / (min_dim * ds));
+            double k_lp = fmin(0.14, 0.35 / ds);
+            double v = (1.0 - exp(-k2 / (2.0 * k_hp * k_hp))) * exp(-k2 / (2.0 * k_lp * k_lp));
+            val = (float)v;
+        }
+        bp[idx] = val;
     }
-    bp[idx] = val;
-    // Block-level max to find bp.max()
+    // Block-level max to find bp.max() (all threads participate in __syncthreads)
     __shared__ float smax[256];
     smax[threadIdx.x] = val;
     __syncthreads();
@@ -1734,11 +1756,12 @@ inline int gpu_exact_median_f64(
     return 0;
 }
 
-// Helper: exact median of |F0[i]| where bp[i] > bp_thresh (3-pass 11-bit fp32 radix select)
+// Helper: exact median of |F[0..n_frames-1, k]| where bp[k] > bp_thresh (3-pass 11-bit fp32 radix select)
 inline int gpu_exact_median_f32_passband(
     const cufftComplex* d_F0,
     const float* d_bp,
-    size_t n,
+    size_t spec_pix,
+    int n_frames,
     float bp_thresh,
     DeviceBuf<uint32_t>& d_hist,
     PinnedBuf<uint32_t>& h_hist,
@@ -1764,7 +1787,7 @@ inline int gpu_exact_median_f32_passband(
         size_t copy_elems = (pass == 0) ? (hist_elems + 1) : hist_elems;
         CUDA_CHECK(cudaMemsetAsync(d_hist.ptr, 0, copy_elems * sizeof(uint32_t), stream));
         k_radix_hist_f32_masked_mag<<<blocks, threads, hist_elems * sizeof(uint32_t), stream>>>(
-            d_F0, d_bp, n, bp_thresh,
+            d_F0, d_bp, spec_pix, n_frames, bp_thresh,
             shifts[pass], masks[pass], prev_shifts[pass],
             prefix_lo, prefix_hi, is_split ? 1 : 0,
             d_hist.ptr, d_hist.ptr + nbins,
@@ -1909,6 +1932,7 @@ struct MovieGPUSession {
 
     // Stage 0 resident buffers
     ngmc_res::DeviceBuf<float>        d_s0_ds;
+    ngmc_res::DeviceBuf<float>        d_s0_pool;
     int s0_ds_ny = 0, s0_ds_nx = 0, s0_ds_factor = 1;
     ngmc_res::DeviceBuf<float>        d_s0_win;
     ngmc_res::DeviceBuf<cufftComplex> d_s0_F;

@@ -292,6 +292,13 @@ class CudaBackend:
         ]
         self.lib.ngmc_session_stage0_pairwise.restype = ctypes.c_int
 
+        self.lib.ngmc_session_stage0_pairwise_pooled.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_double,
+            _c_int_p, _c_int_p, ctypes.c_int, ctypes.c_int,
+            _c_double_p, _c_double_p, _c_double_p,
+        ]
+        self.lib.ngmc_session_stage0_pairwise_pooled.restype = ctypes.c_int
+
         self.lib.ngmc_session_stage0_fine_prepare.argtypes = [
             ctypes.c_void_p, ctypes.c_int,
             _c_int_p, ctypes.c_int, _c_int_p, ctypes.c_int,
@@ -1020,6 +1027,33 @@ class MovieSession:
         if rc != 0:
             raise RuntimeError(f"ngmc_session_stage0_pairwise failed rc={rc}")
         return dx, dy, psr, int(ny_d.value), int(nx_d.value)
+
+    def stage0_pairwise_pooled(
+        self,
+        group_size: int,
+        pixel_size: float,
+        pairs: Sequence[Tuple[int, int]],
+        r_search: int = 0,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        n_pairs = len(pairs)
+        pi = np.ascontiguousarray([p[0] for p in pairs], dtype=np.int32)
+        pj = np.ascontiguousarray([p[1] for p in pairs], dtype=np.int32)
+        dx = np.empty(n_pairs, dtype=np.float64)
+        dy = np.empty(n_pairs, dtype=np.float64)
+        psr = np.empty(n_pairs, dtype=np.float64)
+        rc = self.backend.lib.ngmc_session_stage0_pairwise_pooled(
+            ctypes.c_void_p(self.ptr),
+            int(group_size), float(pixel_size),
+            pi.ctypes.data_as(_c_int_p),
+            pj.ctypes.data_as(_c_int_p),
+            n_pairs, int(r_search),
+            dx.ctypes.data_as(_c_double_p),
+            dy.ctypes.data_as(_c_double_p),
+            psr.ctypes.data_as(_c_double_p),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ngmc_session_stage0_pairwise_pooled failed rc={rc}")
+        return dx, dy, psr
 
     def stage0_fine_prepare(
         self,

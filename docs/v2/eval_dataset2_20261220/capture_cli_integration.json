@@ -1,0 +1,15 @@
+{
+  "ours_engine_commit": "288e638164656c1ece9f68b384a28f4142e4f488",
+  "polishing_head": "39896ff484a88cd0ff60bd31f19c114df1a84c55",
+  "merged_cli_sha256": "e46f68b6d05c47e9840b66281b30f1ddaabf35f7c9235af36cca9927d670d5d6",
+  "log_sha256": "f1724262a54a0a5156cdeb1758aa024c1bf5cd322a909f73be5bcea38bd32b53",
+  "native_engine_tests": 44,
+  "merged_cli_tests": 3,
+  "skips": 0,
+  "result": "PASS",
+  "gpu_uuid": "GPU-b2cb2c39-8524-17fb-73a8-80cd61dbf83d",
+  "cpu_affinity": "72-119",
+  "command": "MCEVAL_INTEGRATED_CLI=<merged_cli> python -m unittest research.nextgen_mc.tests.test_capture_failures -v",
+  "resolution": "Retain polishing star_models emission, then _write_run_records; failure continue precedes star_models.append",
+  "base_commit": "a5896eb7b3a1874c190143a94409eafce8a1374a"
+}

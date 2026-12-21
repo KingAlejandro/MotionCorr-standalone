@@ -1,0 +1,606 @@
+{
+  "dev": [
+    {
+      "group": 1,
+      "residual_px": 0.686904973864645,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose05-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.818520863714351e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.6800470498245075,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose05-s01",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8208401115820465e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.6745800486152629,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose05-s02",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.802774443897124e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.5312115567604839,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose1-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8404957948735546e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.39141636624412396,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose1-s01",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8335714448574856e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3766203363640065,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose1-s02",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8471453887273516e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2619657053802163,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose2-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8689087957466615e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2439200013742931,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose2-s01",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.9099748718094202e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.18948012397243247,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose4-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.9079764777905348e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2117057128548627,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "dose4-s01",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8720802955714e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.531211406908862,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "pedestal0-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8266546345731693e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.5312112476488926,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "pedestal32-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8996618329047477e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.5312115524776339,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "contrast025-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.9190008077522064e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3914165699563685,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "contrast025-s01",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.9047742360945094e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.531211406908862,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "contrast4-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8310679910247127e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.39297032938395815,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "outmodel-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.855410499201206e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3427652687424809,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "outmodel-s01",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.828354738511952e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3497739217128628,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "outmodel-s02",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8546154138243323e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.34371631625365595,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "exp_r3_doming-d1-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.862333020134128e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.39692814704619356,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "exp_r3_doming-d1-s01",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.832607609690548e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3904663215669415,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "exp_r3_doming-d1-s02",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8635104983021415e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.8007682968874124,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "exp_r3_doming-d05-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8070081650129102e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.28428169449795054,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "zero_control-s00",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8404643488701737e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.273781301133879,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "zero_control-s01",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_dev.json",
+      "manifest_sha256": "a19916a23bea06421f06b1738d2bd5ea5fdbc90c984c281d00b16786102e6153",
+      "payload_relRMSE_vs_final": 1.8523095588921647e-08
+    }
+  ],
+  "test": [
+    {
+      "group": 1,
+      "residual_px": 0.7159800211879044,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d05-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.04243818822794e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.8432290898199422,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d05-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.056488570575521e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.7855015526413107,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d05-s12",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.0597820915817663e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3649529619635502,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d1-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.014612064678671e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.41873876259605897,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d1-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.0156659603430404e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.4162251149012164,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d1-s12",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9909074854949073e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2985368664379747,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d2-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9430883187849927e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2597882987585849,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d2-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.922729432975718e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.290775937403722,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d2-s12",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.923240222584687e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2171349112045542,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d4-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.914929046225861e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.23062581614299693,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d4-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.902091547999702e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2617204320045149,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "inmodel_d4-s12",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9105945716194674e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.4434152259507667,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "outmodel-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9954479786368737e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.48782615849504196,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "outmodel-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.002356685887055e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3478067625845842,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "outmodel-s12",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9959795920175416e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.4952270103632978,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "exp_r3_doming-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9800394300991426e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.621088539985363,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "exp_r3_doming-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.0046075291512007e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.374795700296082,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "exp_r3_doming-s12",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9969919621290782e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.31704282852422416,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "zero_control-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9952707696459496e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2810426753824905,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "zero_control-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.004052139459085e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2938071035123885,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "zero_control-s12",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.0060129472963283e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.44344989332677504,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "large_drift-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9886911657965584e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.39625259170304433,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "large_drift-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9839039317822494e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.4470093806979684,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "large_drift-s12",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.007182778616582e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.5168379671634616,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "defect_gain-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.98656791379515e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.5673569698850465,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "defect_gain-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.979666061040508e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.451212234241863,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "defect_dead-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.982001459874819e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.38432915453907,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "defect_dead-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.0148869037392248e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.35067076565350097,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "defect_hot-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9938886452129975e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.6424478808668944,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "defect_hot-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9978696176137926e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.5585352169424258,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "defect_k2_combo-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.9855773185737805e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.6463458672524485,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "defect_k2_combo-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 1.994745322215648e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.2721988603573231,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "frames5-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.088042502040967e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3009061544714944,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "frames5-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.1152550149801102e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.3487294782745772,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "frames9-s10",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.070760928386677e-08
+    },
+    {
+      "group": 1,
+      "residual_px": 0.4059393217306727,
+      "coarse_exact": true,
+      "fine_max_abs_difference_px": 0.0,
+      "id": "frames9-s11",
+      "source_manifest": "/mnt/clathrin/alex-research-20261219/evalTruth/repo/tools/mceval/truth/manifest_test.json",
+      "manifest_sha256": "aa4db6e41eb5beec5c9816071f7d6d38cd4e44ea6bec177092ebc681ea0e84ef",
+      "payload_relRMSE_vs_final": 2.0881946441654113e-08
+    }
+  ]
+}

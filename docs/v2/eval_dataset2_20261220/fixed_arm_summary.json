@@ -1,0 +1,1168 @@
+{
+  "source_commit": "288e6381",
+  "source_receipts": "/mnt/clathrin/alex-research-20261219/dataset2/arms/v2_capture_fix",
+  "provenance_sha256": "5456f3fcf8411c9d457582a0c53d61aa35751417360ed6b1b047b3a5e294952a",
+  "n_movies": 64,
+  "pooling_triggers": 64,
+  "failures": 0,
+  "converged": 64,
+  "group_counts": {
+    "4": 46,
+    "8": 6,
+    "16": 12
+  },
+  "movies": [
+    {
+      "index": 0,
+      "stem": "0706_apoF_set3_noEF_314-100_0000_Jul12_18_09_11",
+      "wall_s": 4.682364433072507,
+      "input_sha256": "77e271c32f63c4551aec04f2f96796cff84105692bb12d8c58a6003fb48a5b59",
+      "gpu_observations": [
+        "3852516, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "b3da57aa0c6a6905b41ae141176daf297597cfa68c5ce987b6dbe27d614b171f",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.3127467283786332,
+      "stage2_iters": 24,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 37.914987587855784,
+      "b_mot_mean_A2": 4.98994255065918
+    },
+    {
+      "index": 1,
+      "stem": "0706_apoF_set3_noEF_314-100_0001_Jul12_18_09_34",
+      "wall_s": 5.205891076941043,
+      "input_sha256": "73d880abbd4ec092f286247ba627ab674be9e2af3deff991cd6bbd2541278eee",
+      "gpu_observations": [
+        "3852997, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "6e992004c4d7886c8c2561391739fd0f929c3454f4d50897b17a8ea4d94ca7f6",
+      "stage0_temporal_group_size": 8,
+      "stage0_pairwise_residual_px": 1.1852320489616464,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 34.99845051345004,
+      "b_mot_mean_A2": 4.730645179748535
+    },
+    {
+      "index": 2,
+      "stem": "0706_apoF_set3_noEF_314-101_0000_Jul12_18_11_48",
+      "wall_s": 4.6606505499221385,
+      "input_sha256": "4d814bb7baa723d06a3bd7c790278903208cf6eb904da7d0df3d0dd7ac8f5a84",
+      "gpu_observations": [
+        "3854615, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "4f6833ab251cf6f04a3e05e4412867ccbdf830fe90d6c0c2d7f3fc002c176c9e",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.2501565270515749,
+      "stage2_iters": 40,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 42.43608744669739,
+      "b_mot_mean_A2": 5.981303691864014
+    },
+    {
+      "index": 3,
+      "stem": "0706_apoF_set3_noEF_314-101_0001_Jul12_18_12_12",
+      "wall_s": 5.159116460010409,
+      "input_sha256": "09c3eed45a1422abc198ebee2bc610d4fae4f9cd6d6937c79bd09838ff4ae551",
+      "gpu_observations": [
+        "3854761, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "06ff0c567ed61dda137871f612b0c871ec40acb4d947ad54b1455f03ff84f8a1",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.2102193344499765,
+      "stage2_iters": 17,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 37.378314686193306,
+      "b_mot_mean_A2": 4.159409999847412
+    },
+    {
+      "index": 4,
+      "stem": "0706_apoF_set3_noEF_314-101_0002_Jul12_18_12_32",
+      "wall_s": 4.921162739861757,
+      "input_sha256": "31e108dcb8101ffce1c7147ea2216c456a7c1b7bc5af7d6941da5c68a0f73372",
+      "gpu_observations": [
+        "3854959, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "a85c67fd820abcb26178780d8bc100b1b139e55045aedc93c4e1a05e528ab95e",
+      "stage0_temporal_group_size": 8,
+      "stage0_pairwise_residual_px": 1.630347430099444,
+      "stage2_iters": 22,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 36.598136044461135,
+      "b_mot_mean_A2": 4.088433742523193
+    },
+    {
+      "index": 5,
+      "stem": "0706_apoF_set3_noEF_314-101_0003_Jul12_18_12_52",
+      "wall_s": 5.015964508987963,
+      "input_sha256": "abb6c198ec563d433e5c7f83605aefe87cce3de0733a4d3cfb8032aaf2ec032d",
+      "gpu_observations": [
+        "3856576, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "02a7959c5d8c4c24370e18a30e3f4818409bc69446cf55dd27d50fd4feef0e33",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.31916463018795227,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.918114706853963,
+      "b_mot_mean_A2": 4.543633937835693
+    },
+    {
+      "index": 6,
+      "stem": "0706_apoF_set3_noEF_314-102_0000_Jul12_18_14_31",
+      "wall_s": 4.453992755152285,
+      "input_sha256": "4ade1d9c2f551418fb575b268b26b898d35aa18108f4874a0119cfa3c57779d2",
+      "gpu_observations": [
+        "3856667, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "bb3dfea483c59d88444edccb954fedb2d1b189866ce7c45c5f705fe637275705",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.2085765417675087,
+      "stage2_iters": 21,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 37.02247233922624,
+      "b_mot_mean_A2": 4.098012447357178
+    },
+    {
+      "index": 7,
+      "stem": "0706_apoF_set3_noEF_314-102_0001_Jul12_18_14_55",
+      "wall_s": 5.371026153676212,
+      "input_sha256": "d8cef8a3fa66b222dd7a817db32fe722039f5591ba6a73c09548de572c20f57d",
+      "gpu_observations": [
+        "3856749, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "dc19ea67f146f27741db668bcfa0a9c64fec8173ce572c3653523d1770e11dab",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.3854502390587847,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 38.5563422414162,
+      "b_mot_mean_A2": 4.390606880187988
+    },
+    {
+      "index": 8,
+      "stem": "0706_apoF_set3_noEF_314-102_0002_Jul12_18_15_15",
+      "wall_s": 5.32530805002898,
+      "input_sha256": "11e8f38bdc9d996b4213d9969950709905b5856284bb61da84255c9f60dc2bd7",
+      "gpu_observations": [
+        "3856839, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "669750ca08c3f05069f5353b928777020b270dea26fa5cc0503e874742977b3a",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.6508202703838774,
+      "stage2_iters": 18,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 34.357371919098796,
+      "b_mot_mean_A2": 4.102972030639648
+    },
+    {
+      "index": 9,
+      "stem": "0706_apoF_set3_noEF_314-102_0003_Jul12_18_15_35",
+      "wall_s": 5.183555943891406,
+      "input_sha256": "d6c45b0ac23ec1f1bfde29e4a3b7436a363218389ca81ee5ca7bc735a92089ae",
+      "gpu_observations": [
+        "3856930, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "6ac59f67bfd99936177cc7922c5e3490d9d5fab3d0ce98a27eb051338a702b23",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.29100356314955256,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 31.979838555984152,
+      "b_mot_mean_A2": 4.323505401611328
+    },
+    {
+      "index": 10,
+      "stem": "0706_apoF_set3_noEF_314-103_0000_Jul12_18_17_13",
+      "wall_s": 4.62008539494127,
+      "input_sha256": "b0fc85055dbdd1d8e844249827ab9b18f00277b876b7ca4624aa9d84a06c795c",
+      "gpu_observations": [
+        "3857082, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "389aff2aea334c3b91f6a5ca319d0b903564d83107b8372ee8bc3514e0304379",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.1177590397759805,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 42.121366886405816,
+      "b_mot_mean_A2": 4.535928249359131
+    },
+    {
+      "index": 11,
+      "stem": "0706_apoF_set3_noEF_314-103_0001_Jul12_18_17_36",
+      "wall_s": 4.5775864161551,
+      "input_sha256": "06104f1b477331997788024526dc0f3802f657b22c2e64ca3d6c6d88c0bd0b18",
+      "gpu_observations": [
+        "3857164, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "3a02a6718207741b3763644b382f264646d884d96d9d60592c3a8b9d6912556a",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.9653340709141272,
+      "stage2_iters": 17,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 36.476674096329695,
+      "b_mot_mean_A2": 3.9208285808563232
+    },
+    {
+      "index": 12,
+      "stem": "0706_apoF_set3_noEF_314-103_0002_Jul12_18_17_56",
+      "wall_s": 4.9671504916623235,
+      "input_sha256": "e473305acd34c706b99f0b185426db208a479e2fa2ea32d86171ad9d928fd644",
+      "gpu_observations": [
+        "3857254, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "f624b4dee2a2831b1f7cd95e1d9f0a0079fada1c90b07153c1741fa3aed579dc",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.135466360148255,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 33.2093446510126,
+      "b_mot_mean_A2": 3.499356746673584
+    },
+    {
+      "index": 13,
+      "stem": "0706_apoF_set3_noEF_314-103_0003_Jul12_18_18_16",
+      "wall_s": 6.245030090212822,
+      "input_sha256": "af79a80f841f9647035005c38a03879ea71db07361c9aca0548ef8bed987bb37",
+      "gpu_observations": [
+        "3858205, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "b8712ef0d687151686de445b30d9f24a3330da79033cb04b0f957706de70001a",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.8051199958985655,
+      "stage2_iters": 23,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 30.327253306028524,
+      "b_mot_mean_A2": 4.970252990722656
+    },
+    {
+      "index": 14,
+      "stem": "0706_apoF_set3_noEF_314-104_0000_Jul12_18_19_54",
+      "wall_s": 4.786995754111558,
+      "input_sha256": "9d41ce99c9c0a0ea2ed1ee18b882dd9793a6d4d1943d0cb90ef2e2c5392c4a26",
+      "gpu_observations": [
+        "3858303, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "b056d6d886886f94d5f2836bc3b031a3a14aefa2caf9d1a503b3cc257d3bde4a",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.200832081650241,
+      "stage2_iters": 26,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 40.59636873305958,
+      "b_mot_mean_A2": 5.404350757598877
+    },
+    {
+      "index": 15,
+      "stem": "0706_apoF_set3_noEF_314-104_0001_Jul12_18_20_18",
+      "wall_s": 4.47558268206194,
+      "input_sha256": "13b0338fd875a736b4f8adc462dd879fbe77ce2ae388da73d96107810a510239",
+      "gpu_observations": [
+        "3858454, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "44bbf48cc28bca7093aaa736f2520665e60ce0ac0db79e6847119c5da519d8a1",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.2079708756995542,
+      "stage2_iters": 24,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 34.84805668683864,
+      "b_mot_mean_A2": 5.41303825378418
+    },
+    {
+      "index": 16,
+      "stem": "0706_apoF_set3_noEF_314-104_0002_Jul12_18_20_38",
+      "wall_s": 4.880776959005743,
+      "input_sha256": "acb1cf08c580f4c9c7068579c72f58c590577dc18e6b482601c38c7646db46fa",
+      "gpu_observations": [
+        "3858547, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "c173f45aa00b159f67fc43ff1aef838d3cf64f8f7670b711336fec9e7398c17b",
+      "stage0_temporal_group_size": 8,
+      "stage0_pairwise_residual_px": 1.2738091693365683,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 35.594544882223005,
+      "b_mot_mean_A2": 3.8293347358703613
+    },
+    {
+      "index": 17,
+      "stem": "0706_apoF_set3_noEF_314-104_0003_Jul12_18_20_58",
+      "wall_s": 5.326229713857174,
+      "input_sha256": "4aa568689d4af4f6be13af2c0e9ee1705de9531dbcbd4958a3f609282330f1b2",
+      "gpu_observations": [
+        "3859222, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "d8dac285ec7a372745a057997da5b8edc35bf4a172cc4fd20ef3aa66054a94d8",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.43129124797885743,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 30.378199189048736,
+      "b_mot_mean_A2": 4.149445056915283
+    },
+    {
+      "index": 18,
+      "stem": "0706_apoF_set3_noEF_314-105_0000_Jul12_18_22_37",
+      "wall_s": 4.532116975169629,
+      "input_sha256": "4488244e74d070fad68d2bf3d92ab6384ca3ad26245814408c9982b0ce9f7265",
+      "gpu_observations": [
+        "3859326, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "3f650b41f4f8cee8855a47ca2da272f5a1c4a059b84dc8560d9120981b68f526",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.0630921013769383,
+      "stage2_iters": 22,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 38.183679815334884,
+      "b_mot_mean_A2": 4.563899993896484
+    },
+    {
+      "index": 19,
+      "stem": "0706_apoF_set3_noEF_314-105_0001_Jul12_18_23_00",
+      "wall_s": 4.776973260100931,
+      "input_sha256": "c4602464d99c2ec1cd193ae8c4511081c949146356b5ae6185dcdd8657d9a5fc",
+      "gpu_observations": [
+        "3859410, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "70df32807b6183dae077e736c5067741f767865abddf0087e7eb8cfc221d2b92",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.868746279932427,
+      "stage2_iters": 22,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 36.317809035291106,
+      "b_mot_mean_A2": 4.082584857940674
+    },
+    {
+      "index": 20,
+      "stem": "0706_apoF_set3_noEF_314-105_0002_Jul12_18_23_20",
+      "wall_s": 4.5877545000985265,
+      "input_sha256": "78b31e032e41ba2211f0e0bf4e3739cdc9f1545651497616d5f756a84f9716da",
+      "gpu_observations": [
+        "3859492, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "fc6ca34c1f66f0f5ff5e2092494e280c7a8d046a36177d4fa489aac420a45a02",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.3929199527418596,
+      "stage2_iters": 18,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.437430499032036,
+      "b_mot_mean_A2": 3.563218355178833
+    },
+    {
+      "index": 21,
+      "stem": "0706_apoF_set3_noEF_314-105_0003_Jul12_18_23_40",
+      "wall_s": 5.395790242124349,
+      "input_sha256": "76dcf75535b7f9ff9948922d16dc3cc484e8b0a1f3dab502dd986530a0e25cc5",
+      "gpu_observations": [
+        "3859593, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "d74dc26f6adc94f79b580bb8d3d46db11edbf222537df75a5c18ff4fe075da47",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.3437957090604443,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 28.598986282435533,
+      "b_mot_mean_A2": 3.894033908843994
+    },
+    {
+      "index": 22,
+      "stem": "0706_apoF_set3_noEF_314-106_0000_Jul12_18_25_14",
+      "wall_s": 4.763532179873437,
+      "input_sha256": "352414807f5aa301c566ae9a7d14b826572c0fe725020c6d9a8c2629e68d65fc",
+      "gpu_observations": [
+        "3859737, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "cc943f6f1df3a4320c6ff0d739e1245512d9d389659c3d5ecdf1c06cec282049",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.2110603333244367,
+      "stage2_iters": 21,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 36.25789714936422,
+      "b_mot_mean_A2": 4.229454517364502
+    },
+    {
+      "index": 23,
+      "stem": "0706_apoF_set3_noEF_314-106_0001_Jul12_18_25_38",
+      "wall_s": 4.560012382920831,
+      "input_sha256": "7242cb40e0fbf12eaca6f9b0b4032067b02f67c69f45f15e955f9dc48d5c00b6",
+      "gpu_observations": [
+        "3859819, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "67f8c7ce24d4f3e958f3a74872d4a9bca9803771864e9c96dced6229236e988a",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.0860912907317928,
+      "stage2_iters": 23,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 35.529996560630806,
+      "b_mot_mean_A2": 3.7607412338256836
+    },
+    {
+      "index": 24,
+      "stem": "0706_apoF_set3_noEF_314-106_0002_Jul12_18_25_58",
+      "wall_s": 4.653069010004401,
+      "input_sha256": "484697019449d9b1ac4e7a0630e5c5b753233411a2e4de77dd2d511224261788",
+      "gpu_observations": [
+        "3859908, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "82267c5db318cb7fb245e4d72b86a9f2b359c0c6638d79951ed19a132c95c519",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.8486409811528643,
+      "stage2_iters": 17,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 30.995567283232077,
+      "b_mot_mean_A2": 3.124232769012451
+    },
+    {
+      "index": 25,
+      "stem": "0706_apoF_set3_noEF_314-106_0003_Jul12_18_26_18",
+      "wall_s": 4.351399436127394,
+      "input_sha256": "6115bd1b2282b300302a0f04b1bd8a9cf2f33628cb68d4176e9f1db817a1c9e5",
+      "gpu_observations": [
+        "3860036, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "947fa8704dd739305247114bee3ae9050f46b5c55c198fbc2222d540353e4821",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.0928036357841715,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.00907746178339,
+      "b_mot_mean_A2": 4.129455089569092
+    },
+    {
+      "index": 26,
+      "stem": "0706_apoF_set3_noEF_314-107_0000_Jul12_18_27_52",
+      "wall_s": 5.093768807128072,
+      "input_sha256": "2b3944952d19497ef87bc8b99b954da06b67a1e09164c6e1d47c67cf38e31f2d",
+      "gpu_observations": [
+        "3860720, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "8a3c1dfbfaf9d6e361cc77b5867174d027a668b96349ff700e0ebec2a5c4c3c0",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.9470344488939457,
+      "stage2_iters": 22,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 33.00383638704141,
+      "b_mot_mean_A2": 4.41522741317749
+    },
+    {
+      "index": 27,
+      "stem": "0706_apoF_set3_noEF_314-107_0001_Jul12_18_28_16",
+      "wall_s": 4.747972126118839,
+      "input_sha256": "7c9fd59b4f6dccf2916162450668de2617f1d6409471e186c41b1685d9243128",
+      "gpu_observations": [
+        "3860834, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "3f4fe2a8e3f70bcf6748b4ece7ad0182a4e63bcc2ddc3207a789480dfcba7a5f",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.526798033120842,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 32.92647773460094,
+      "b_mot_mean_A2": 3.9461581707000732
+    },
+    {
+      "index": 28,
+      "stem": "0706_apoF_set3_noEF_314-107_0002_Jul12_18_28_36",
+      "wall_s": 4.424090160056949,
+      "input_sha256": "8f26353e08409aac23bc67ef6774edaef9e40ada925ac1a60ba5745e2a23231f",
+      "gpu_observations": [
+        "3861028, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "53880151c83158913c1cb1a4a3d940b4e42630e5b39ccadb9e3cffb5389b437f",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.6825038260587042,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 32.55148562089681,
+      "b_mot_mean_A2": 3.3378024101257324
+    },
+    {
+      "index": 29,
+      "stem": "0706_apoF_set3_noEF_314-107_0003_Jul12_18_28_56",
+      "wall_s": 5.767894812859595,
+      "input_sha256": "b972fd0c2677fe8982bbfd764e1042864484d953efa27762b73274680a1ab52b",
+      "gpu_observations": [
+        "3861116, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "e988ea54e79631642568b86c532a4b8f978b15fcf3e780fc8d0d0a587eb4fb61",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.3886987256837897,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.20873574659462,
+      "b_mot_mean_A2": 3.982758045196533
+    },
+    {
+      "index": 30,
+      "stem": "0706_apoF_set3_noEF_314-108_0000_Jul12_18_30_35",
+      "wall_s": 4.543286490254104,
+      "input_sha256": "803552a59534f2551c3569ed7d0ec2e49363aea9cca997139133d07b5526d628",
+      "gpu_observations": [
+        "3861212, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "3c3729726b9a7d63ed6586aed44e018b8032a31c307a49e140fd653c12c0cde9",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.369532877721908,
+      "stage2_iters": 22,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 40.02081968599821,
+      "b_mot_mean_A2": 4.427361965179443
+    },
+    {
+      "index": 31,
+      "stem": "0706_apoF_set3_noEF_314-108_0001_Jul12_18_30_58",
+      "wall_s": 4.670183594804257,
+      "input_sha256": "9fe21d1a3f742ade2b763525af616b6f43197bc309badf63facbdb4c998eeae7",
+      "gpu_observations": [
+        "3861303, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "dfa2fe9e067a0c79eee9e5b33ed2589552375440fd06b48eba096653169277df",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.2334942605603674,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 34.28383383200137,
+      "b_mot_mean_A2": 3.61403226852417
+    },
+    {
+      "index": 32,
+      "stem": "0706_apoF_set3_noEF_314-108_0002_Jul12_18_31_19",
+      "wall_s": 5.6518807131797075,
+      "input_sha256": "a2026601708048746224d987ba5adf36297a852c3d805c8c414a6a5bed7b5895",
+      "gpu_observations": [
+        "3861393, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "112968a9d24dfc77f180ed8303719195b93e86b88ee1e706dc53286acb30bd7f",
+      "stage0_temporal_group_size": 8,
+      "stage0_pairwise_residual_px": 1.7875204499534691,
+      "stage2_iters": 18,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 31.485122874709212,
+      "b_mot_mean_A2": 3.4351847171783447
+    },
+    {
+      "index": 33,
+      "stem": "0706_apoF_set3_noEF_314-108_0003_Jul12_18_31_39",
+      "wall_s": 4.683543669059873,
+      "input_sha256": "fadaa3123f46ef8c351058326768bc14b601fc6fb1abd7b57c5e4234e01cd863",
+      "gpu_observations": [
+        "3861490, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "003316c2fc2d3dd339d148942dc72a4c8679d1240cab80f57d69c70ac60efcd0",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.7641227372003547,
+      "stage2_iters": 18,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.758629146367134,
+      "b_mot_mean_A2": 3.2379181385040283
+    },
+    {
+      "index": 34,
+      "stem": "0706_apoF_set3_noEF_314-109_0000_Jul12_18_33_18",
+      "wall_s": 4.582949698902667,
+      "input_sha256": "aa9ee467804866f7ea2b13e2b554447dead50447aa63a138182fff57ce92497b",
+      "gpu_observations": [
+        "3861893, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "15f07884741ac1a0701f482039c0cfa4d9bff2a5d8ab1cdafd6f1b89c9e5c6fd",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.9588570224623726,
+      "stage2_iters": 18,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 30.550644862957274,
+      "b_mot_mean_A2": 2.9504194259643555
+    },
+    {
+      "index": 35,
+      "stem": "0706_apoF_set3_noEF_314-109_0001_Jul12_18_33_42",
+      "wall_s": 5.184013286605477,
+      "input_sha256": "85290fbdfa7fe22b18baf743a5eb26fdaf2e28f33822d234a6118028895cb44c",
+      "gpu_observations": [
+        "3862244, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "f56ec180229ec3d020a7cdc9e9866dbd67f025457fbe9ab838145daa925e6b4a",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.5996646650377414,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 27.58207100030982,
+      "b_mot_mean_A2": 2.4523425102233887
+    },
+    {
+      "index": 36,
+      "stem": "0706_apoF_set3_noEF_314-109_0002_Jul12_18_34_02",
+      "wall_s": 4.445342655759305,
+      "input_sha256": "b7dfd53cb0544bc2784e2f78722f4fabf9140d433e6bb456c3c8b81947aedead",
+      "gpu_observations": [
+        "3862332, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "070f1729c1127622089b5d3b677e4551d73cbe95d1d24b5456d6e4716b988904",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.7420642880441761,
+      "stage2_iters": 16,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 27.783857842761364,
+      "b_mot_mean_A2": 2.40240740776062
+    },
+    {
+      "index": 37,
+      "stem": "0706_apoF_set3_noEF_314-109_0003_Jul12_18_34_23",
+      "wall_s": 4.4141298262402415,
+      "input_sha256": "acc917bc78f3790a40269126a186460c80762ffe8889f67cafb9460da80d938b",
+      "gpu_observations": [
+        "3862464, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "fe43616c954a54403278702aee886c366565f2a8fbfaad3808b9f8c9a766b1a7",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.900241041364447,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 25.630567905014658,
+      "b_mot_mean_A2": 2.5216026306152344
+    },
+    {
+      "index": 38,
+      "stem": "0706_apoF_set3_noEF_314-110_0000_Jul12_18_36_01",
+      "wall_s": 4.497063003946096,
+      "input_sha256": "548da11cd4af7cc0b3df2668bbd25af69835fd0d38a03542093f828b88a83e2b",
+      "gpu_observations": [
+        "3862636, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "fcf609c6a71149560e29de06fb678ec08a9b83ccd24d3d12b178ca5a4f64023e",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.6929334801833915,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.92627593826554,
+      "b_mot_mean_A2": 2.8749096393585205
+    },
+    {
+      "index": 39,
+      "stem": "0706_apoF_set3_noEF_314-110_0001_Jul12_18_36_24",
+      "wall_s": 4.431903495918959,
+      "input_sha256": "375670bc692e1c5ae0ce10e4e92fe7c8f09a350decc7a39204dd2148235b715c",
+      "gpu_observations": [
+        "3862922, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "0f37a530e25e31b15223e346f0c3d27e170e51a21b0ba68ed51de839a047d6d5",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.8545121914517657,
+      "stage2_iters": 22,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 35.77535341500768,
+      "b_mot_mean_A2": 2.749697685241699
+    },
+    {
+      "index": 40,
+      "stem": "0706_apoF_set3_noEF_314-110_0002_Jul12_18_36_45",
+      "wall_s": 4.442201111931354,
+      "input_sha256": "f848e4a04d036c32e59562878898e3e5d29cb098d5a63d374acd59c475128afd",
+      "gpu_observations": [
+        "3863356, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "64547faa75825eb34246e9209d8f349ed75999092dde0c18f070e1d494aa873c",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.8037597486230263,
+      "stage2_iters": 16,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.254057794423055,
+      "b_mot_mean_A2": 2.529311180114746
+    },
+    {
+      "index": 41,
+      "stem": "0706_apoF_set3_noEF_314-110_0003_Jul12_18_37_05",
+      "wall_s": 5.611101287882775,
+      "input_sha256": "85e8f6932374e80dfb2b584ab7840f0bbc4a851b3e18c232f2508af042d0ade0",
+      "gpu_observations": [
+        "3863897, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "d5e8156dca297a7f7909fee46584d8f5501c7c0898a7659a45446989d7423432",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.6206025911956812,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 28.28995343041328,
+      "b_mot_mean_A2": 2.659313201904297
+    },
+    {
+      "index": 42,
+      "stem": "0706_apoF_set3_noEF_314-111_0000_Jul12_18_38_43",
+      "wall_s": 4.582179170101881,
+      "input_sha256": "e69b4c77e78357af5e0e56a5d49dbe6e3991b85ce097ef292ee8ed88f7ca982f",
+      "gpu_observations": [
+        "3863986, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "a47fa7f17bce4dfdfbf394666f0757a46cdeb9b6abaf76a95672a40928f6cfb7",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.7674656931620836,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 37.06774191171547,
+      "b_mot_mean_A2": 3.561744213104248
+    },
+    {
+      "index": 43,
+      "stem": "0706_apoF_set3_noEF_314-111_0001_Jul12_18_39_07",
+      "wall_s": 4.456839605700225,
+      "input_sha256": "be2e4d7a97845a8da60bf3dbcfa39fbdeb74bf8ad5bb82db5d96b952a27553fa",
+      "gpu_observations": [
+        "3864077, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "a2d861b925d13ea670aad6b92ebb985ee08df98c2a931da686a98360c2c5e6f4",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.8774730787604288,
+      "stage2_iters": 22,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 42.05963474457252,
+      "b_mot_mean_A2": 4.32134485244751
+    },
+    {
+      "index": 44,
+      "stem": "0706_apoF_set3_noEF_314-111_0002_Jul12_18_39_27",
+      "wall_s": 4.550568658858538,
+      "input_sha256": "d8c7c412a82a5c31f65eb99a762aad690c41734628843f8523abec08522bec2f",
+      "gpu_observations": [
+        "3864157, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "7a9ccdd8b9c15511241b9a52bd9e25d82285d564a3bf8dbdfe1d8f836ecedd8b",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.249293270916667,
+      "stage2_iters": 16,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 30.20010002442099,
+      "b_mot_mean_A2": 3.293576240539551
+    },
+    {
+      "index": 45,
+      "stem": "0706_apoF_set3_noEF_314-111_0003_Jul12_18_39_47",
+      "wall_s": 5.0861068922095,
+      "input_sha256": "66c6b1be01faad130c12d2b1782b477129b8ae3009d116a883e6cc577bb77ce7",
+      "gpu_observations": [
+        "3864239, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "c899e745b91d40873fe14370b8c2fc8819fd86a5e2b29989f6613d2bd3307360",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.40699014667342354,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 30.68655272968876,
+      "b_mot_mean_A2": 4.480454444885254
+    },
+    {
+      "index": 46,
+      "stem": "0706_apoF_set3_noEF_314-112_0000_Jul12_18_41_25",
+      "wall_s": 4.723623763304204,
+      "input_sha256": "1a73b1f53d1b6ed23c5c9066bd2f036550ca40bf415a8b9be129f30376841298",
+      "gpu_observations": [
+        "3864334, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "08d0f66be50e1f7ff0713d00f0cff19fb6e1ea0e25ee031981870a655cbdab45",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.1860565611647582,
+      "stage2_iters": 17,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 36.57966426449248,
+      "b_mot_mean_A2": 3.7248029708862305
+    },
+    {
+      "index": 47,
+      "stem": "0706_apoF_set3_noEF_314-112_0001_Jul12_18_41_48",
+      "wall_s": 5.129844650160521,
+      "input_sha256": "16ee091cfce82634ad3b12b70234992e5da190569612fac85e30aeed38dc2d65",
+      "gpu_observations": [
+        "3864422, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "1b4154e6e8b51489b66a9abf99667c2bfb06f1447ac5287b3e68132b95fefda9",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.1064878749431355,
+      "stage2_iters": 18,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 35.34943134443399,
+      "b_mot_mean_A2": 3.8027029037475586
+    },
+    {
+      "index": 48,
+      "stem": "0706_apoF_set3_noEF_314-112_0002_Jul12_18_42_09",
+      "wall_s": 5.253053673077375,
+      "input_sha256": "0b3a32e1aba68c96754548f5ebf457c793f111b105247c11d92cd272e2d0d950",
+      "gpu_observations": [
+        "3864707, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "554ffebcb78c416e7a249399d025224ad8e724af47471d9e76f040af2aa772a3",
+      "stage0_temporal_group_size": 8,
+      "stage0_pairwise_residual_px": 1.803962574301109,
+      "stage2_iters": 16,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 31.212447037269225,
+      "b_mot_mean_A2": 3.3860857486724854
+    },
+    {
+      "index": 49,
+      "stem": "0706_apoF_set3_noEF_314-112_0003_Jul12_18_42_29",
+      "wall_s": 5.1651103110052645,
+      "input_sha256": "ddce530d6987ba3b22412b11cbad77bb3e3c43dfd0595db6c3aceba26d78b15f",
+      "gpu_observations": [
+        "3864797, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "170b4deef6035f97d2c7b5413de8891e8ee23fc0c2b081ecf4e98f28981e261d",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.3043573329560416,
+      "stage2_iters": 16,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 28.326705086945154,
+      "b_mot_mean_A2": 3.537580728530884
+    },
+    {
+      "index": 50,
+      "stem": "0706_apoF_set3_noEF_314-113_0000_Jul12_18_44_07",
+      "wall_s": 4.9798867790959775,
+      "input_sha256": "d4d1465aef293569e62f70c316796d5e9f22f7b4ef352ebe64cdc4c07d22207b",
+      "gpu_observations": [
+        "3864942, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "9e41e99c7c6f73b1a018bf1288b9e25ec42d13ed506bad40102cc513d43892d4",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.630214894312505,
+      "stage2_iters": 16,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 40.376791538715665,
+      "b_mot_mean_A2": 4.711376667022705
+    },
+    {
+      "index": 51,
+      "stem": "0706_apoF_set3_noEF_314-113_0001_Jul12_18_44_31",
+      "wall_s": 5.103557937312871,
+      "input_sha256": "109e9f052c2c3fd1ce18e557afe3de510b30cb1d3f9a45bf53d831489486487e",
+      "gpu_observations": [
+        "3865088, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "18fa2f79f80a111b604687f33e3b22268240c32cceb1c405be6a7c992419e9f0",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.0976877693113882,
+      "stage2_iters": 21,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 41.10636085140351,
+      "b_mot_mean_A2": 4.032182216644287
+    },
+    {
+      "index": 52,
+      "stem": "0706_apoF_set3_noEF_314-113_0002_Jul12_18_44_51",
+      "wall_s": 4.732268461026251,
+      "input_sha256": "4640f3451b4bdd10b7b62a6dbbe198f20ae23bcfe4c7f0d373812d1adba30414",
+      "gpu_observations": [
+        "3865187, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "7eb6909a285e71846dde97b1a0c5f90218f7f51f36dc8cb1f3cc71c8b35c18f9",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.6183420746183177,
+      "stage2_iters": 20,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 28.467927280072267,
+      "b_mot_mean_A2": 3.2679617404937744
+    },
+    {
+      "index": 53,
+      "stem": "0706_apoF_set3_noEF_314-113_0003_Jul12_18_45_11",
+      "wall_s": 5.006506628822535,
+      "input_sha256": "008d150861175f5ae295c715ca569bdc2ead2c6baee643ecdcc5f6eda2aaf11b",
+      "gpu_observations": [
+        "3865662, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "2cce678035623a029ff2cbe9adb8209ba52e47834b59ed491efae8b0881b2462",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.43938061559171926,
+      "stage2_iters": 17,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.941132705532272,
+      "b_mot_mean_A2": 4.629302024841309
+    },
+    {
+      "index": 54,
+      "stem": "0706_apoF_set3_noEF_314-114_0000_Jul12_18_46_50",
+      "wall_s": 4.464657260105014,
+      "input_sha256": "9f5e79c116edc7b730d7feac05a56b4fb8f0ecdff934c2babb13dc1eb7cd4613",
+      "gpu_observations": [
+        "3865774, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "da57a8dc02fe969bad63cec73d11387232ec2aa6b9dc64c2673fb31c4d241917",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.0046303071942584,
+      "stage2_iters": 16,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 36.756494992717805,
+      "b_mot_mean_A2": 3.288647174835205
+    },
+    {
+      "index": 55,
+      "stem": "0706_apoF_set3_noEF_314-114_0001_Jul12_18_47_13",
+      "wall_s": 4.470252308994532,
+      "input_sha256": "78ea9bb9bbc76be495a3b9a118751dc027f2d7835214a2690942df02875e4399",
+      "gpu_observations": [
+        "3865903, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "58627565a8283248ed9a75a3a07a87b5605833600a225a3836955ad1c81e414a",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.0885569235576407,
+      "stage2_iters": 22,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 40.1177194329081,
+      "b_mot_mean_A2": 4.598134994506836
+    },
+    {
+      "index": 56,
+      "stem": "0706_apoF_set3_noEF_314-114_0002_Jul12_18_47_33",
+      "wall_s": 4.682967936154455,
+      "input_sha256": "b62e59681005b7961c43fb2f3bd63c2f29dfb49515c4f318eed2fb29fbdef114",
+      "gpu_observations": [
+        "3865988, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "01a9990e4254816008598430790b965b70a38a5cdccbccdf6c217a79ff4ccf49",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.2127394489599452,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 28.608790590374323,
+      "b_mot_mean_A2": 3.5870161056518555
+    },
+    {
+      "index": 57,
+      "stem": "0706_apoF_set3_noEF_314-114_0003_Jul12_18_47_53",
+      "wall_s": 4.9918792000971735,
+      "input_sha256": "de3b7f808b0d5831fb5333facd8c07fbf698979a981e3e2038cc82e2652c06e5",
+      "gpu_observations": [
+        "3866082, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "391316c0be4723b289a58bbe425a0ef21dde097b342638ae39a554f582178d91",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 0.9937293955963993,
+      "stage2_iters": 17,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.941756641722495,
+      "b_mot_mean_A2": 3.0977423191070557
+    },
+    {
+      "index": 58,
+      "stem": "0706_apoF_set3_noEF_314-115_0000_Jul12_18_49_31",
+      "wall_s": 4.914096999913454,
+      "input_sha256": "0a9f2dae4b49ad803324d8dc41fd7963755fceceb8d4e7302453158af46a454b",
+      "gpu_observations": [
+        "3866169, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "f84eea4b21c2d1bcc24d404fbacbfd6f35ba45f51c0836f40b36282bd0d7924d",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.1595582587582236,
+      "stage2_iters": 40,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 39.369955000915716,
+      "b_mot_mean_A2": 3.875598192214966
+    },
+    {
+      "index": 59,
+      "stem": "0706_apoF_set3_noEF_314-115_0001_Jul12_18_49_55",
+      "wall_s": 4.511779657565057,
+      "input_sha256": "85cb9e90ad0a5b418881ee89f0d8ed88829c28caa786e433e9c9e810c8e64c83",
+      "gpu_observations": [
+        "3866253, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "3c9def39d4b56a3abbb5208912ab63bcdafaa2e927cc9e48cf4d58ef096816fd",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.4588627681309303,
+      "stage2_iters": 21,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 41.96313708335209,
+      "b_mot_mean_A2": 4.065869331359863
+    },
+    {
+      "index": 60,
+      "stem": "0706_apoF_set3_noEF_314-115_0002_Jul12_18_50_15",
+      "wall_s": 4.927714777644724,
+      "input_sha256": "fccb81077a4754835991db0b9e619ffafc72cbb79247dd1fe834e5e588d32e3a",
+      "gpu_observations": [
+        "3866344, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "378d1a6e3a57b6e77fd604cfa0edda3eb4acc9f45be9684e35b731b5e06d940a",
+      "stage0_temporal_group_size": 8,
+      "stage0_pairwise_residual_px": 1.302203963042833,
+      "stage2_iters": 18,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 29.65152249298925,
+      "b_mot_mean_A2": 3.4784798622131348
+    },
+    {
+      "index": 61,
+      "stem": "0706_apoF_set3_noEF_314-115_0003_Jul12_18_50_35",
+      "wall_s": 5.0660635330714285,
+      "input_sha256": "4d937a2e2e3f7b66681d55c7895cc43c2e62aabb0d146855a1b4859f95de425a",
+      "gpu_observations": [
+        "3866428, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "5b47b95015e69366e42e1a3c7f91324aad86a8d018be0fc54e8f60becc38b87a",
+      "stage0_temporal_group_size": 16,
+      "stage0_pairwise_residual_px": 0.765492283101093,
+      "stage2_iters": 19,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 28.96472469348273,
+      "b_mot_mean_A2": 4.642050266265869
+    },
+    {
+      "index": 62,
+      "stem": "0706_apoF_set3_noEF_314-116_0000_Jul12_18_52_13",
+      "wall_s": 4.5751211028546095,
+      "input_sha256": "b25a5444979cc092df50d40d978aa839f51fe60a4b3ab4b0cc57e543eecda046",
+      "gpu_observations": [
+        "3866512, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "13b3c14ff9a229fdc5240bcad6717b236aa1014221e21d63429982b5c0974354",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.5361061637871385,
+      "stage2_iters": 23,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 40.61834238273613,
+      "b_mot_mean_A2": 4.807775974273682
+    },
+    {
+      "index": 63,
+      "stem": "0706_apoF_set3_noEF_314-116_0001_Jul12_18_52_37",
+      "wall_s": 4.797882138285786,
+      "input_sha256": "7a008e3bebbbfb9188d167f5c78ec7e45268f406f30f0a0cf2622700f1c4fded",
+      "gpu_observations": [
+        "3866613, GPU-cd5b9f86-26e6-0a03-bdd2-effcfa0fe42d"
+      ],
+      "cpu_affinity": "24-47",
+      "receipt_sha256": "14f99a6c5dd049d16cee0741be8925725bc6b17142fab71c27034b9ff5de1d55",
+      "stage0_temporal_group_size": 4,
+      "stage0_pairwise_residual_px": 1.0928092599961523,
+      "stage2_iters": 25,
+      "stage2_converged": true,
+      "stage2_stop_reason": "rel_obj_tol",
+      "total_global_drift_px": 37.3315677112918,
+      "b_mot_mean_A2": 5.148469924926758
+    }
+  ]
+}

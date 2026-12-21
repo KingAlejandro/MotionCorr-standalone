@@ -306,10 +306,10 @@ def rewrite_ctf_micrograph_suffix(
     return n_changed
 
 
-def write_provenance(arm_dir: Path, metadata: Dict[str, Any]) -> Path:
+def write_provenance(arm_dir: Path, metadata: Dict[str, Any], movie_stems=None) -> Path:
     """Write provenance.json after computing payload hashes for all 24 movie pairs."""
     movies: Dict[str, Dict[str, Any]] = {}
-    for stem in MOVIE_STEMS:
+    for stem in (MOVIE_STEMS if movie_stems is None else movie_stems):
         dw_path = arm_dir / f"{stem}.mrc"
         nodw_path = arm_dir / f"{stem}_noDW.mrc"
         if not dw_path.is_file():
@@ -333,7 +333,7 @@ def write_provenance(arm_dir: Path, metadata: Dict[str, Any]) -> Path:
     return prov_path
 
 
-def validate_arm_dir(arm_dir: Path, verify_hashes: bool = False) -> Dict[str, Any]:
+def validate_arm_dir(arm_dir: Path, verify_hashes: bool = False, movie_stems=None) -> Dict[str, Any]:
     """Validate that an arm directory satisfies the benchmark contract."""
     prov_path = arm_dir / "provenance.json"
     if not prov_path.is_file():
@@ -346,7 +346,7 @@ def validate_arm_dir(arm_dir: Path, verify_hashes: bool = False) -> Dict[str, An
         raise ValueError(
             f"Unsupported provenance schema_version={prov['schema_version']} in {arm_dir}"
         )
-    for stem in MOVIE_STEMS:
+    for stem in (MOVIE_STEMS if movie_stems is None else movie_stems):
         dw = arm_dir / f"{stem}.mrc"
         nodw = arm_dir / f"{stem}_noDW.mrc"
         if not dw.is_file():

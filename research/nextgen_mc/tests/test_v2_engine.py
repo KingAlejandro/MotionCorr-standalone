@@ -602,6 +602,9 @@ class TestV2Engine(unittest.TestCase):
         ny, nx, n_frames = 256, 256, 20
         rng = np.random.Generator(np.random.PCG64(5005))
         frames = (20.0 + rng.poisson(1.5, size=(n_frames, ny, nx))).astype("<f4")
+        # This checks mask transport through a successful correction, so supply
+        # identifiable stationary texture rather than an unalignable noise-only movie.
+        frames += _make_bandlimited_scene(ny, nx, seed=5006).astype(np.float32)[None]
         frames[:, 10:50, 10:26] = 0.0  # 640-px dead cluster (0.98% < 1% max_fraction)
         seen_masks = []
 

@@ -1,0 +1,25 @@
+test_low_dose_many_frame_known_motion (research.nextgen_mc.tests.test_low_snr_capture.TestLowSNRCapture.test_low_dose_many_frame_known_motion) ... FAIL
+test_weak_zero_motion_does_not_capture_noise_peaks (research.nextgen_mc.tests.test_low_snr_capture.TestLowSNRCapture.test_weak_zero_motion_does_not_capture_noise_peaks) ... FAIL
+
+======================================================================
+FAIL: test_low_dose_many_frame_known_motion (research.nextgen_mc.tests.test_low_snr_capture.TestLowSNRCapture.test_low_dose_many_frame_known_motion)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/alex.konstantinov/.t3/worktrees/MotionCorr/80f690e6-eb9f7e02d8bd690f/research/nextgen_mc/tests/test_low_snr_capture.py", line 44, in test_low_dose_many_frame_known_motion
+    self.assertLess(rms, .5, f"Known-motion capture RMS: {rms:.6f} px")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 74.34258406262904 not less than 0.5 : Known-motion capture RMS: 74.342584 px
+
+======================================================================
+FAIL: test_weak_zero_motion_does_not_capture_noise_peaks (research.nextgen_mc.tests.test_low_snr_capture.TestLowSNRCapture.test_weak_zero_motion_does_not_capture_noise_peaks)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/alex.konstantinov/.t3/worktrees/MotionCorr/80f690e6-eb9f7e02d8bd690f/research/nextgen_mc/tests/test_low_snr_capture.py", line 22, in test_weak_zero_motion_does_not_capture_noise_peaks
+    self.assertLess(rms, .5, f"Hallucinated zero-motion trajectory: {rms:.6f} px")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 65.13497082312958 not less than 0.5 : Hallucinated zero-motion trajectory: 65.134971 px
+
+----------------------------------------------------------------------
+Ran 2 tests in 3.325s
+
+FAILED (failures=2)

@@ -15,6 +15,14 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 
+class Stage0CaptureError(RuntimeError):
+    """No consistent capture graph; callers must record this movie's failure."""
+
+    def __init__(self, diagnostics):
+        super().__init__('Stage 0 capture failed: inconsistent pairwise shifts after temporal pooling')
+        self.diagnostics = diagnostics
+
+
 @dataclass
 class Stage0Result:
     """Output of Stage 0 global alignment."""
@@ -24,6 +32,8 @@ class Stage0Result:
     pyramid_factor: int
     n_pairs: int
     n_fine_iters: int
+    temporal_group_size: int = 1
+    pairwise_residual_px: float = 0.0
 
 
 def tukey_1d(n: int, alpha: float = 0.1) -> np.ndarray:
@@ -173,6 +183,52 @@ def _build_stage0_pairs(n_frames: int, band: int = 6) -> List[Tuple[int, int]]:
     return sorted(pair_set)
 
 
+def _pairwise_residual(u: np.ndarray, pairs, deltas: np.ndarray) -> float:
+    """Worst node's median incident-edge inconsistency, in full image pixels.
+
+    A global median can hide a frame connected mostly by noise peaks. Unlike
+    displacement magnitude, graph consistency does not penalise real large drift.
+    """
+    incident = [[] for _ in u]
+    for (i, j), delta in zip(pairs, deltas):
+        residual = float(np.linalg.norm(u[j] - u[i] - delta))
+        incident[i].append(residual)
+        incident[j].append(residual)
+    return max((float(np.median(r)) for r in incident if r), default=0.0)
+
+
+def _capture_temporal_groups(ds_frames, ds, pixel_size, gauge_weights, initial_residual):
+    """Recover weak-frame capture by pooling adjacent frames, then interpolate.
+
+    Pool only after the original graph fails its consistency check. Retain at
+    least four independently observed groups; if none is consistent, fail rather
+    than publish a trajectory fitted to unrelated noise maxima. Fine refinement
+    still uses every original frame, and no displacement search limit is added.
+    """
+    n_frames = len(ds_frames)
+    attempts = [dict(group_size=1, pairwise_residual_px=initial_residual)]
+    group_size = 2
+    while int(np.ceil(n_frames / group_size)) >= 4:
+        starts = np.arange(0, n_frames, group_size)
+        stops = np.minimum(starts + group_size, n_frames)
+        pooled = np.stack([ds_frames[a:b].mean(axis=0) for a, b in zip(starts, stops)])
+        group_weights = np.array([gauge_weights[a:b].sum() for a, b in zip(starts, stops)])
+        diagnostics = {}
+        grouped, n_pairs = _pairwise_pyramid_level(
+            pooled, ds, pixel_size, group_weights, ds_frames=pooled,
+            diagnostics=diagnostics,
+        )
+        residual = diagnostics['pairwise_residual_px']
+        attempts.append(dict(group_size=group_size, pairwise_residual_px=residual))
+        if residual <= 2.0 * ds:
+            centers = (starts + stops - 1) * .5
+            u = np.column_stack([np.interp(np.arange(n_frames), centers, grouped[:, k]) for k in range(2)])
+            u -= np.sum(gauge_weights[:, None] * u, axis=0, keepdims=True)
+            return u, n_pairs, group_size, residual
+        group_size *= 2
+    raise Stage0CaptureError(dict(pyramid_factor=ds, residual_limit_px=2.0*ds, attempts=attempts))
+
+
 def _pairwise_pyramid_level(
     frames: np.ndarray,
     ds: int,
@@ -183,6 +239,7 @@ def _pairwise_pyramid_level(
     max_search_px: Optional[float] = None,
     cuda_backend=None,
     ds_frames: Optional[np.ndarray] = None,
+    diagnostics: Optional[dict] = None,
 ) -> Tuple[np.ndarray, int]:
     """Run banded + anchor pairwise bandpass phase correlation at downsample factor ds."""
     n_frames = frames.shape[0]
@@ -274,6 +331,8 @@ def _pairwise_pyramid_level(
         gauge_weights=gauge_weights,
         huber_delta=max(0.75, 0.5 * ds),
     )
+    if diagnostics is not None:
+        diagnostics['pairwise_residual_px'] = _pairwise_residual(u_res, pairs, deltas)
     if init_shifts is not None:
         u_total = init_shifts + u_res
         u_total -= np.sum(gauge_weights[:, None] * u_total, axis=0, keepdims=True)
@@ -596,6 +655,16 @@ def run_stage0_global(
             gauge_weights=gauge_weights,
             huber_delta=max(0.75, 0.5 * ds),
         )
+        residual = _pairwise_residual(u_coarse, pairs, deltas)
+        group_size = 1
+        n_pairs = len(pairs)
+        if residual > 2.0 * ds:
+            # Transfer only the existing reduced grid; preserve resident full
+            # frames and their fine-refinement workspace.
+            ds_frames = cuda_backend.downsample_frames(None, ds)
+            u_coarse, n_pairs, group_size, residual = _capture_temporal_groups(
+                ds_frames, ds, pixel_size, gauge_weights, residual,
+            )
         if do_fine_refine:
             u_fine, n_fine_iters = _refine_global_fourier_resident(
                 cuda_session=cuda_backend,
@@ -614,8 +683,10 @@ def run_stage0_global(
             shifts=u_fine,
             coarse_shifts=u_coarse,
             pyramid_factor=ds,
-            n_pairs=len(pairs),
+            n_pairs=n_pairs,
             n_fine_iters=n_fine_iters,
+            temporal_group_size=group_size,
+            pairwise_residual_px=residual,
         )
 
     if frames is None:
@@ -630,6 +701,7 @@ def run_stage0_global(
         ds_frames = _downsample_frames(frames, ds)
 
     # Level 1: Coarse 4x (or 2x/1x) unrestricted pairwise phase correlation + IRLS Huber
+    diagnostics = {}
     u_coarse, n_pairs = _pairwise_pyramid_level(
         frames=frames,
         ds=ds,
@@ -638,7 +710,14 @@ def run_stage0_global(
         band=min(6, n_frames - 1),
         cuda_backend=cuda_backend,
         ds_frames=ds_frames,
+        diagnostics=diagnostics,
     )
+    residual = diagnostics['pairwise_residual_px']
+    group_size = 1
+    if residual > 2.0 * ds:
+        u_coarse, n_pairs, group_size, residual = _capture_temporal_groups(
+            ds_frames, ds, pixel_size, gauge_weights, residual,
+        )
 
     # Level 2: Direct continuous Fourier leave-one-out refinement (Stage 2 then
     # jointly refines global + local shifts at full resolution).
@@ -660,4 +739,6 @@ def run_stage0_global(
         pyramid_factor=ds,
         n_pairs=n_pairs,
         n_fine_iters=n_fine_iters,
+        temporal_group_size=group_size,
+        pairwise_residual_px=residual,
     )

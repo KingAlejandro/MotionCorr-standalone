@@ -1,0 +1,219 @@
+{
+  "capture_coherence.json": [
+    {
+      "factor": 1,
+      "median": 679.0593809435295,
+      "q90": 1394.1046756333303,
+      "node_max": 1119.3058215773144
+    },
+    {
+      "factor": 2,
+      "median": 30.636015134945204,
+      "q90": 1197.2901544073766,
+      "node_max": 1055.4285643727376
+    },
+    {
+      "factor": 4,
+      "median": 0.6633964428396232,
+      "q90": 2.7673271198673732,
+      "node_max": 1.312746728375104
+    },
+    {
+      "factor": 8,
+      "median": 0.5662784852446006,
+      "q90": 1.8165017814481648,
+      "node_max": 1.7363711167911937
+    },
+    {
+      "factor": 16,
+      "median": 0.3416729627535386,
+      "q90": 0.5098679539741007,
+      "node_max": 0.4153548485964529
+    }
+  ],
+  "diagnose/ctf_causal.json": {
+    "v2_default": {
+      "defocusU": 3108.769531,
+      "defocusV": 2952.024414,
+      "CC": 0.023387,
+      "maxres_A": 717.322388
+    },
+    "v2_skip_defect": {
+      "defocusU": 5952.880371,
+      "defocusV": 5449.658691,
+      "CC": 0.041711,
+      "maxres_A": 4.321219
+    },
+    "v1_seed": {
+      "defocusU": 5916.616699,
+      "defocusV": 5793.974609,
+      "CC": 0.158098,
+      "maxres_A": 3.118793
+    },
+    "group16_seed": {
+      "defocusU": 5928.457031,
+      "defocusV": 5789.626953,
+      "CC": 0.160227,
+      "maxres_A": 3.320937
+    },
+    "v1": {
+      "defocusU": 5891.026855,
+      "defocusV": 5831.564941,
+      "CC": 0.136066,
+      "maxres_A": 3.516286
+    }
+  },
+  "movie00": {
+    "v2_default": {
+      "stage2_iters": 80,
+      "stage2_stop_reason": "max_iters",
+      "stage2_final_step_px": 2.5,
+      "total_global_drift_px": 18863.285110823614,
+      "input": {
+        "shape": [
+          76,
+          2046,
+          2880
+        ],
+        "dtype": "float32",
+        "angpix": 0.7988,
+        "dose_per_frame": 0.9078947368421053,
+        "mean": 0.5122777819633484,
+        "frame0_mean": 0.9583802819252014,
+        "first4_sum_correlation": 0.9843591903121498,
+        "first4_relative_RMSE": 0.13574616611003876
+      },
+      "defect_stats": {
+        "n_gain_zero": 0,
+        "n_all_zero": 0,
+        "n_hot_cold": 132,
+        "overflow_all_zero": 0,
+        "overflow_hot_cold": 0,
+        "n_total": 132
+      }
+    },
+    "v2_skip_defect": {
+      "stage2_iters": 80,
+      "stage2_stop_reason": "max_iters",
+      "stage2_final_step_px": 2.5,
+      "total_global_drift_px": 17710.796523688503,
+      "input": {
+        "shape": [
+          76,
+          2046,
+          2880
+        ],
+        "dtype": "float32",
+        "angpix": 0.7988,
+        "dose_per_frame": 0.9078947368421053,
+        "mean": 0.512295663356781,
+        "frame0_mean": 0.9595758318901062,
+        "first4_sum_correlation": 0.9999999999999999,
+        "first4_relative_RMSE": 0.0
+      },
+      "defect_stats": null
+    }
+  },
+  "movie03": {
+    "v2_default": {
+      "stage2_iters": 80,
+      "stage2_stop_reason": "max_iters",
+      "stage2_final_step_px": 2.5,
+      "total_global_drift_px": 19202.596313066348,
+      "input": {
+        "shape": [
+          76,
+          2046,
+          2880
+        ],
+        "dtype": "float32",
+        "angpix": 0.7988,
+        "dose_per_frame": 0.9078947368421053,
+        "mean": 0.5120413303375244,
+        "frame0_mean": 0.9559540152549744,
+        "first4_sum_correlation": 0.9999876834316657,
+        "first4_relative_RMSE": 0.002196511486545205
+      },
+      "defect_stats": {
+        "n_gain_zero": 0,
+        "n_all_zero": 0,
+        "n_hot_cold": 8,
+        "overflow_all_zero": 0,
+        "overflow_hot_cold": 0,
+        "n_total": 8
+      }
+    },
+    "v2_skip_defect": {
+      "stage2_iters": 80,
+      "stage2_stop_reason": "max_iters",
+      "stage2_final_step_px": 2.5,
+      "total_global_drift_px": 19129.312056280618,
+      "input": {
+        "shape": [
+          76,
+          2046,
+          2880
+        ],
+        "dtype": "float32",
+        "angpix": 0.7988,
+        "dose_per_frame": 0.9078947368421053,
+        "mean": 0.5120421648025513,
+        "frame0_mean": 0.9559549689292908,
+        "first4_sum_correlation": 1.0,
+        "first4_relative_RMSE": 0.0
+      },
+      "defect_stats": null
+    }
+  },
+  "movie63": {
+    "v2_default": {
+      "stage2_iters": 80,
+      "stage2_stop_reason": "max_iters",
+      "stage2_final_step_px": 2.5,
+      "total_global_drift_px": 19687.87409464207,
+      "input": {
+        "shape": [
+          76,
+          2046,
+          2880
+        ],
+        "dtype": "float32",
+        "angpix": 0.7988,
+        "dose_per_frame": 0.9078947368421053,
+        "mean": 0.5118609070777893,
+        "frame0_mean": 0.9552556872367859,
+        "first4_sum_correlation": 0.9999956535763426,
+        "first4_relative_RMSE": 0.0015366803854703903
+      },
+      "defect_stats": {
+        "n_gain_zero": 0,
+        "n_all_zero": 0,
+        "n_hot_cold": 6,
+        "overflow_all_zero": 0,
+        "overflow_hot_cold": 0,
+        "n_total": 6
+      }
+    },
+    "v2_skip_defect": {
+      "stage2_iters": 80,
+      "stage2_stop_reason": "max_iters",
+      "stage2_final_step_px": 2.5,
+      "total_global_drift_px": 19037.669449481607,
+      "input": {
+        "shape": [
+          76,
+          2046,
+          2880
+        ],
+        "dtype": "float32",
+        "angpix": 0.7988,
+        "dose_per_frame": 0.9078947368421053,
+        "mean": 0.5118620991706848,
+        "frame0_mean": 0.955256462097168,
+        "first4_sum_correlation": 0.9999999999999999,
+        "first4_relative_RMSE": 0.0
+      },
+      "defect_stats": null
+    }
+  }
+}

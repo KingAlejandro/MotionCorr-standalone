@@ -1091,5 +1091,361 @@ class TestV2Engine(unittest.TestCase):
             self.assertEqual(got, stage3_reconstruct.compute_intratile_displacement_spread(b, theta_b))
             self.assertEqual(first, stage3_reconstruct.compute_intratile_displacement_spread(a, theta_a))
 
+
+class TestV2FastNumerics(unittest.TestCase):
+    """Tests for the 2x-numeric fast defaults, opt-out flags, and CPU/CUDA parity."""
+
+    def test_next_smooth_235_even(self) -> None:
+        from research.nextgen_mc.stage0_global import next_smooth_235_even
+
+        def _is_smooth_235_even(n: int) -> bool:
+            if n <= 0 or (n & 1):
+                return False
+            m = n
+            for p in (2, 3, 5):
+                while m % p == 0:
+                    m //= p
+            return m == 1
+
+        for raw, expected in [(1, 2), (2, 2), (370, 384), (382, 384), (462, 480), (512, 512), (928, 960), (960, 960), (1855, 1920), (1919, 1920)]:
+            got = next_smooth_235_even(raw)
+            self.assertGreaterEqual(got, raw)
+            self.assertTrue(_is_smooth_235_even(got), f"next_smooth_235_even({raw})={got} not 2,3,5-smooth even")
+            self.assertEqual(got, expected)
+
+    def test_gaussian_filter_2d_nearest_matches_scipy(self) -> None:
+        from scipy.ndimage import gaussian_filter
+        from research.nextgen_mc.stage1_weights import _gaussian_filter_2d_nearest
+
+        rng = np.random.Generator(np.random.PCG64(9001))
+        for shape in [(33, 41), (64, 64), (17, 29)]:
+            arr = rng.standard_normal(shape).astype(np.float64)
+            for sigma in (0.8, 1.5, 2.5, 4.0):
+                got = _gaussian_filter_2d_nearest(arr, sigma=sigma)
+                want = gaussian_filter(arr, sigma=sigma, mode="nearest")
+                max_diff = float(np.max(np.abs(got - want)))
+                self.assertLess(max_diff, 1e-13, f"shape={shape} sigma={sigma} diff={max_diff}")
+
+    def test_stage0_smooth_pad_and_d_s0_F_reuse_cpu_gpu_parity(self) -> None:
+        """Stage 0 with prime-factor dimensions + smooth_pad=True/False must match CPU and GPU."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.stage0_global import run_stage0_global
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        # 370 = 2*5*37, 382 = 2*191 -> smooth_pad pads to 384x384; exercises ds=1 smooth pad
+        ny, nx, nf = 370, 382, 10
+        scene = _make_bandlimited_scene(ny, nx, seed=9101)
+        rng = np.random.Generator(np.random.PCG64(9102))
+        true_shifts = np.stack([np.linspace(0.0, 14.3, nf), np.linspace(0.0, -9.7, nf)], axis=-1)
+        frames = np.stack(
+            [_shift_fourier(scene, true_shifts[t, 0], true_shifts[t, 1]) + 0.6 * rng.standard_normal((ny, nx)) for t in range(nf)],
+            axis=0,
+        ).astype(np.float32)
+
+        with backend.open_session(frames) as sess:
+            for smooth_pad in (True, False, True):
+                s0_cpu = run_stage0_global(
+                    frames, pixel_size=0.885, band=4, n_fine_iters=5, max_ds=8,
+                    smooth_pad=smooth_pad, cuda_backend=None,
+                )
+                s0_gpu = run_stage0_global(
+                    None, pixel_size=0.885, band=4, n_fine_iters=5, max_ds=8,
+                    smooth_pad=smooth_pad, cuda_backend=sess,
+                )
+                self.assertLess(
+                    float(np.max(np.abs(s0_cpu.coarse_shifts - s0_gpu.coarse_shifts))),
+                    2e-2,
+                    f"Stage 0 coarse mismatch (smooth_pad={smooth_pad})",
+                )
+                self.assertLess(
+                    float(np.max(np.abs(s0_cpu.shifts - s0_gpu.shifts))),
+                    2e-3,
+                    f"Stage 0 fine mismatch (smooth_pad={smooth_pad})",
+                )
+                est_f0 = s0_gpu.shifts - s0_gpu.shifts[0:1]
+                self.assertLess(float(np.max(np.abs(est_f0 - true_shifts))), 0.12)
+
+    def test_stage1_ds2_aa_stride75_smooth_fp_cpu_gpu_parity(self) -> None:
+        """Stage 1 2x AA halfband decimation + stride_ratio=0.75 + smooth-padded FP must match CPU/GPU,
+        including odd half-width (ny=510 -> ny2=255, nx=514 -> nx2=257)."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.stage1_weights import decimate_2x_aa_cpu, estimate_fixed_pattern, run_stage1
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        ny, nx, nf = 510, 514, 10
+        rng = np.random.Generator(np.random.PCG64(9201))
+        scene = _make_bandlimited_scene(ny, nx, seed=9202)
+        yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+        stripes = (0.4 * np.sin(2.0 * np.pi * xx / 16.0) + 0.25 * np.cos(2.0 * np.pi * yy / 24.0)).astype(np.float32)
+        shifts = np.stack([np.linspace(0.0, 9.5, nf), np.linspace(0.0, -6.2, nf)], axis=-1)
+        frames = np.stack(
+            [_shift_fourier(scene, shifts[t, 0], shifts[t, 1]) + stripes + 0.5 * rng.standard_normal((ny, nx)) for t in range(nf)],
+            axis=0,
+        ).astype(np.float32)
+
+        # Verify smooth-padded fixed pattern on decimated frames directly
+        frames_ds2 = decimate_2x_aa_cpu(frames)
+        self.assertEqual(frames_ds2.shape, (nf, ny // 2, nx // 2))
+        b_cpu, rel_cpu = estimate_fixed_pattern(frames_ds2, shifts * 0.5, smooth_pad=True)
+
+        s1_cpu = run_stage1(
+            frames, shifts, pixel_size=0.885, voltage=300.0, dose_per_frame=1.0,
+            tile_size=128, k_max=0.25, remove_fixed_pattern=True,
+            stride_ratio=0.75, decimate=2, smooth_pad_fp=True, decimate_min_dim=256,
+            cuda_backend=None,
+        )
+        # Full-res coordinates must be preserved so Stage 2 needs no rescaling
+        self.assertGreater(float(s1_cpu.geometry.centers_x.max()), 350.0)
+        self.assertLessEqual(float(s1_cpu.kx.max()), 0.251)
+
+        with backend.open_session(frames) as sess:
+            s1_gpu = run_stage1(
+                None, shifts, pixel_size=0.885, voltage=300.0, dose_per_frame=1.0,
+                tile_size=128, k_max=0.25, remove_fixed_pattern=True,
+                stride_ratio=0.75, decimate=2, smooth_pad_fp=True, decimate_min_dim=256,
+                cuda_backend=sess,
+            )
+            b_gpu, rel_gpu = sess.estimate_fixed_pattern(
+                None, shifts * 0.5, return_host=True, use_ds2=True, smooth_pad=True,
+            )
+
+        np.testing.assert_allclose(b_gpu, b_cpu, rtol=2e-4, atol=5e-4)
+        self.assertAlmostEqual(rel_gpu, rel_cpu, places=4)
+        np.testing.assert_allclose(s1_gpu.W_eff, s1_cpu.W_eff, rtol=5e-4, atol=1e-6)
+        np.testing.assert_allclose(s1_gpu.S_cross, s1_cpu.S_cross, rtol=5e-4, atol=1e-5)
+        np.testing.assert_allclose(s1_gpu.N_pow, s1_cpu.N_pow, rtol=5e-4, atol=1e-5)
+        self.assertAlmostEqual(s1_gpu.fixed_pattern_rms_rel, s1_cpu.fixed_pattern_rms_rel, places=4)
+        np.testing.assert_allclose(s1_gpu.geometry.centers_x, s1_cpu.geometry.centers_x, atol=1e-12)
+        np.testing.assert_allclose(s1_gpu.geometry.centers_y, s1_cpu.geometry.centers_y, atol=1e-12)
+
+    def test_stage3_tukey_pou_output_mask_and_blend_cache_invalidation(self) -> None:
+        """Stage 3 Tukey POU (blend=32, pad=24) must satisfy exact partition-of-unity,
+        preserve Nyquist MTF, match CPU/GPU, honor compute_dw/compute_nodw mask, and
+        invalidate wsum_cached when blend changes on the same MovieSession."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.stage3_reconstruct import _build_recon_tile_plan, reconstruct_single_pass_cpu
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        # 1. Exact POU & high-k Nyquist MTF on non-multiple dimensions
+        ny, nx, nf = 320, 336, 8
+        c0y_t, c0x_t, syn_t, fft_t, pad_t = _build_recon_tile_plan(ny, nx, fft_size=128, pad=16, blend=24)
+        core_t = fft_t - 2 * pad_t
+        wsum_t = np.zeros((ny, nx), dtype=np.float64)
+        for cy, cx in zip(c0y_t, c0x_t):
+            y0, y1 = max(0, int(cy)), min(ny, int(cy) + core_t)
+            x0, x1 = max(0, int(cx)), min(nx, int(cx) + core_t)
+            wsum_t[y0:y1, x0:x1] += syn_t[y0 - int(cy) : y1 - int(cy), x0 - int(cx) : x1 - int(cx)]
+        self.assertLess(float(np.max(np.abs(wsum_t - 1.0))), 1e-6, "Tukey POU synthesis window sum != 1.0")
+
+        yy, xx = np.mgrid[:ny, :nx].astype(np.float64)
+        kx0, ky0 = 0.34, -0.23
+        dx, dy = 0.42, -0.31
+        frames = np.stack(
+            [np.cos(2.0 * np.pi * (kx0 * (xx - t * dx) + ky0 * (yy - t * dy))) for t in range(nf)],
+            axis=0,
+        ).astype(np.float32)
+        true_ref = np.cos(2.0 * np.pi * (kx0 * xx + ky0 * yy))
+
+        basis = build_displacement_basis(n_frames=nf, nx=nx, ny=ny, dose_per_frame=1.2)
+        shifts = np.stack([np.arange(nf) * dx, np.arange(nf) * dy], axis=-1)
+        theta = basis.pack_global_only(shifts)
+
+        s3_cpu_tukey = reconstruct_single_pass_cpu(
+            frames=frames, basis=basis, theta=theta, Sigma_theta=None,
+            pixel_size=0.885, voltage=300.0, dose_per_frame=1.2,
+            do_dose_weighting=True, use_velocity_blur=False, use_uncertainty_envelope=False,
+            gauge="frame0", fft_size=128, pad=16, blend=24,
+        )
+        s3_cpu_hann = reconstruct_single_pass_cpu(
+            frames=frames, basis=basis, theta=theta, Sigma_theta=None,
+            pixel_size=0.885, voltage=300.0, dose_per_frame=1.2,
+            do_dose_weighting=True, use_velocity_blur=False, use_uncertainty_envelope=False,
+            gauge="frame0", fft_size=128, pad=16, blend=0,
+        )
+        sl = np.s_[24:-24, 24:-24]
+        # Full interior frame support coverage == 1.0
+        self.assertLess(float(np.max(np.abs(s3_cpu_tukey.coverage_mask[sl] - 1.0))), 1e-5)
+        est = s3_cpu_tukey.micrograph_nodw[sl] / float(nf)
+        ref = true_ref[sl]
+        transfer = float(np.sum(est * ref) / np.sum(ref * ref))
+        self.assertGreater(transfer, 0.995, f"Tukey POU high-k MTF transfer degraded: {transfer}")
+
+        # 2. GPU parity, output_mask combinations, and wsum_cached invalidation across blend changes
+        with backend.open_session(frames) as sess:
+            # First run Hann (blend=0), then Tukey (blend=24), then back to Hann (blend=0)
+            g_hann1 = sess.reconstruct_single_pass(
+                None, basis, theta, None, pixel_size=0.885, voltage=300.0, dose_per_frame=1.2,
+                do_dose_weighting=True, use_velocity_blur=False, use_uncertainty_envelope=False,
+                gauge="frame0", fft_size=128, pad=16, blend=0, compute_dw=True, compute_nodw=True,
+            )
+            g_tukey = sess.reconstruct_single_pass(
+                None, basis, theta, None, pixel_size=0.885, voltage=300.0, dose_per_frame=1.2,
+                do_dose_weighting=True, use_velocity_blur=False, use_uncertainty_envelope=False,
+                gauge="frame0", fft_size=128, pad=16, blend=24, compute_dw=True, compute_nodw=True,
+            )
+            g_hann2 = sess.reconstruct_single_pass(
+                None, basis, theta, None, pixel_size=0.885, voltage=300.0, dose_per_frame=1.2,
+                do_dose_weighting=True, use_velocity_blur=False, use_uncertainty_envelope=False,
+                gauge="frame0", fft_size=128, pad=16, blend=0, compute_dw=True, compute_nodw=True,
+            )
+            # Output mask: DW only
+            g_dw_only = sess.reconstruct_single_pass(
+                None, basis, theta, None, pixel_size=0.885, voltage=300.0, dose_per_frame=1.2,
+                do_dose_weighting=True, use_velocity_blur=False, use_uncertainty_envelope=False,
+                gauge="frame0", fft_size=128, pad=16, blend=24, compute_dw=True, compute_nodw=False,
+            )
+            # Output mask: noDW only
+            g_nodw_only = sess.reconstruct_single_pass(
+                None, basis, theta, None, pixel_size=0.885, voltage=300.0, dose_per_frame=1.2,
+                do_dose_weighting=False, use_velocity_blur=False, use_uncertainty_envelope=False,
+                gauge="frame0", fft_size=128, pad=16, blend=24, compute_dw=False, compute_nodw=True,
+            )
+
+        for name, a, b in [
+            ("tukey_dw", g_tukey.micrograph_dw, s3_cpu_tukey.micrograph_dw),
+            ("tukey_nodw", g_tukey.micrograph_nodw, s3_cpu_tukey.micrograph_nodw),
+            ("hann1_dw", g_hann1.micrograph_dw, s3_cpu_hann.micrograph_dw),
+            ("hann2_dw", g_hann2.micrograph_dw, s3_cpu_hann.micrograph_dw),
+        ]:
+            rel_rmse = float(np.sqrt(np.mean((a[sl] - b[sl]) ** 2)) / (np.std(b[sl]) + 1e-12))
+            self.assertLess(rel_rmse, 2e-3, f"{name} CPU vs GPU relRMSE: {rel_rmse}")
+        np.testing.assert_allclose(g_hann2.micrograph_dw, g_hann1.micrograph_dw, rtol=1e-6, atol=1e-5)
+        self.assertIsNone(g_dw_only.micrograph_nodw)
+        np.testing.assert_allclose(g_dw_only.micrograph_dw, g_tukey.micrograph_dw, rtol=1e-6, atol=1e-5)
+        self.assertIsNone(g_nodw_only.micrograph_dw)
+        np.testing.assert_allclose(g_nodw_only.micrograph_nodw, g_tukey.micrograph_nodw, rtol=1e-6, atol=1e-5)
+
+    def test_stage2_new_caches_id_reuse_safe_and_fast_defaults_parity(self) -> None:
+        """_PHI_S_CACHE and _BMOT_PHI_CACHE must resist id() reuse; fast Stage 2 defaults
+        must match CPU vs GPU."""
+        from unittest.mock import patch
+        from research.nextgen_mc import stage2_solver
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.stage1_weights import run_stage1
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        def same_id(_obj):
+            return 0
+
+        # 1. _BMOT_PHI_CACHE under constant id()
+        with patch.object(stage2_solver, "id", same_id, create=True):
+            stage2_solver._BMOT_PHI_CACHE.clear()
+            a = build_displacement_basis(n_frames=8, nx=256, ny=256, bspline_grid=5)
+            sa = np.eye(a.n_params, dtype=np.float64) * 1e-2
+            bm_a = stage2_solver.compute_b_mot_map(a, sa, pixel_size=1.0, grid_n=9)[0]
+            b = build_displacement_basis(n_frames=8, nx=256, ny=256, bspline_grid=4)
+            sb = np.eye(b.n_params, dtype=np.float64) * 1e-2
+            bm_b_got = stage2_solver.compute_b_mot_map(b, sb, pixel_size=1.0, grid_n=9)[0]
+            stage2_solver._BMOT_PHI_CACHE.clear()
+            bm_b_want = stage2_solver.compute_b_mot_map(b, sb, pixel_size=1.0, grid_n=9)[0]
+            np.testing.assert_array_equal(bm_b_got, bm_b_want)
+            self.assertGreater(float(np.max(np.abs(bm_a - bm_b_want))), 1e-4)
+
+            # 2. _PHI_S_CACHE under constant id()
+            stage2_solver._PHI_S_CACHE.clear()
+            rng = np.random.Generator(np.random.PCG64(9301))
+            fr = rng.standard_normal((8, 256, 256)).astype(np.float32)
+            sh = np.zeros((8, 2), dtype=np.float64)
+            s1_a = run_stage1(fr, sh, tile_size=128, remove_fixed_pattern=False, decimate=1, cuda_backend=None)
+            s1_b = run_stage1(fr, sh, tile_size=128, stride_ratio=0.75, remove_fixed_pattern=False, decimate=1, cuda_backend=None)
+            res_a = stage2_solver.run_stage2_solver(s1_a, a, sh, max_iters=3, eb_outer_rounds=1)
+            res_b_got = stage2_solver.run_stage2_solver(s1_b, b, sh, max_iters=3, eb_outer_rounds=1)
+            stage2_solver._PHI_S_CACHE.clear()
+            res_b_want = stage2_solver.run_stage2_solver(s1_b, b, sh, max_iters=3, eb_outer_rounds=1)
+            np.testing.assert_allclose(res_b_got.theta, res_b_want.theta, atol=1e-12)
+            self.assertEqual(res_a.theta.shape[0], a.n_params)
+
+        # 3. Full pipeline CPU vs CUDA parity under new fast defaults
+        ny, nx, nf = 384, 384, 10
+        scene = _make_bandlimited_scene(ny, nx, seed=9302)
+        rng = np.random.Generator(np.random.PCG64(9303))
+        shifts = np.stack([np.linspace(0.0, 6.1, nf), np.linspace(0.0, -4.4, nf)], axis=-1)
+        frames = np.stack(
+            [_shift_fourier(scene, shifts[t, 0], shifts[t, 1]) + 0.6 * rng.standard_normal((ny, nx)) for t in range(nf)],
+            axis=0,
+        ).astype(np.float32)
+        movie = MovieData(frames=frames, pixel_size=0.885, voltage=300.0, dose_per_frame=1.2)
+        cfg_cpu = MotionCorrConfig(use_cuda=False, tile_size=128, recon_fft_size=128, recon_pad=16, recon_blend=24)
+        cfg_gpu = MotionCorrConfig(use_cuda=True, tile_size=128, recon_fft_size=128, recon_pad=16, recon_blend=24)
+        res_cpu = run_motion_correction(movie, cfg_cpu)
+        res_gpu = run_motion_correction(movie, cfg_gpu, cuda_backend=backend)
+        xs = np.linspace(16, nx - 17, 13)
+        ys = np.linspace(16, ny - 17, 13)
+        xx, yy = np.meshgrid(xs, ys)
+        u_cpu = res_cpu.eval_field(xx.ravel(), yy.ravel(), gauge="frame0")
+        u_gpu = res_gpu.eval_field(xx.ravel(), yy.ravel(), gauge="frame0")
+        self.assertLess(float(np.max(np.abs(u_cpu - u_gpu))), 2e-3)
+        self.assertAlmostEqual(res_cpu.stage2.b_mot_mean, res_gpu.stage2.b_mot_mean, delta=5e-3)
+
+    def test_legacy_numerics_and_cli_opt_out_flags(self) -> None:
+        """--legacy_numerics and individual opt-out flags must restore pre-2x-numeric defaults;
+        PEP 562 lazy package exports must work."""
+        import research.nextgen_mc as ngmc
+        from research.nextgen_mc.cli import build_parser
+
+        # PEP 562 lazy exports
+        self.assertIs(ngmc.MotionCorrConfig, MotionCorrConfig)
+        self.assertIs(ngmc.run_motion_correction, run_motion_correction)
+        with self.assertRaises(AttributeError):
+            _ = ngmc.nonexistent_symbol_xyz
+
+        # apply_legacy_numerics restores all 13 fields
+        cfg = MotionCorrConfig()
+        self.assertEqual(cfg.stage0_max_ds, 8)
+        self.assertEqual(cfg.stage0_band, 4)
+        self.assertEqual(cfg.stage0_fine_iters, 5)
+        self.assertTrue(cfg.stage0_smooth_pad)
+        self.assertEqual(cfg.stage1_stride_ratio, 0.75)
+        self.assertEqual(cfg.stage1_decimate, 2)
+        self.assertTrue(cfg.stage1_smooth_pad_fp)
+        self.assertEqual(cfg.max_iters, 40)
+        self.assertEqual(cfg.tol_step_px, 1e-3)
+        self.assertEqual(cfg.tol_rel_obj, 1e-5)
+        self.assertEqual(cfg.eb_outer_rounds, 2)
+        self.assertEqual(cfg.recon_pad, 24)
+        self.assertEqual(cfg.recon_blend, 32)
+
+        cfg.apply_legacy_numerics()
+        self.assertEqual(cfg.stage0_max_ds, 4)
+        self.assertEqual(cfg.stage0_band, 6)
+        self.assertEqual(cfg.stage0_fine_iters, 8)
+        self.assertFalse(cfg.stage0_smooth_pad)
+        self.assertEqual(cfg.stage1_stride_ratio, 0.5)
+        self.assertEqual(cfg.stage1_decimate, 1)
+        self.assertFalse(cfg.stage1_smooth_pad_fp)
+        self.assertEqual(cfg.max_iters, 80)
+        self.assertEqual(cfg.tol_step_px, 1e-4)
+        self.assertEqual(cfg.tol_rel_obj, 1e-7)
+        self.assertEqual(cfg.eb_outer_rounds, 3)
+        self.assertEqual(cfg.recon_pad, 32)
+        self.assertEqual(cfg.recon_blend, 0)
+
+        # CLI flags parse cleanly
+        parser = build_parser()
+        args = parser.parse_args([
+            "--i", "in.star", "--o", "out",
+            "--legacy_numerics", "--stage0_exact", "--stage1_fullres",
+            "--stage1_stride_ratio", "0.5", "--stage1_no_smooth_pad",
+            "--stage2_exact", "--stage3_exact_hann",
+            "--recon_pad", "32", "--recon_blend", "0",
+        ])
+        self.assertTrue(args.legacy_numerics)
+        self.assertTrue(args.stage0_exact)
+        self.assertTrue(args.stage1_fullres)
+        self.assertEqual(args.stage1_stride_ratio, 0.5)
+        self.assertTrue(args.stage1_no_smooth_pad)
+        self.assertTrue(args.stage2_exact)
+        self.assertTrue(args.stage3_exact_hann)
+        self.assertEqual(args.recon_pad, 32)
+        self.assertEqual(args.recon_blend, 0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

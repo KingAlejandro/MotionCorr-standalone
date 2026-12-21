@@ -4,7 +4,7 @@
 
 ## Current result (quiet host, 2026-12-19 20:22 UTC)
 
-Superseded for batch throughput and VRAM by Section 6 (#327: 1.22–1.57× faster than `v1` on multi-movie batches, 33–38% lower peak VRAM) and for K3 low-dose movies by Section 6.6 (#328).
+Superseded by Section 7 (2× numeric defaults: 1.98–2.37× faster than this v2 on batches, 1.81–2.43× faster than `v1`), and before that for batch throughput and VRAM by Section 6 (#327: 1.22–1.57× faster than `v1` on multi-movie batches, 33–38% lower peak VRAM) and for K3 low-dose movies by Section 6.6 (#328).
 
 The busy-host ratios in section 1 overstated the speed-up: contention slowed `v1` (16 CPU threads) more than `nextgen_mc`. Re-measured on a quiet host (1-minute load `2.8–5.5`, GPUs 1–3 idle) with the same protocol, script and `v1` binary, on the final v2 head (#323 `d1297a73`, which contains this PR's driver unchanged):
 
@@ -232,3 +232,51 @@ Measured on `4GPUs` (`CUDA_VISIBLE_DEVICES=0`, `taskset -c 0-23`, `OPENBLAS_NUM_
 - **K3 GPU pooled vs frozen `#326` (`dataset2/arms/v2_capture_fix`, n=8):** `max |Δu_f0| = 2.29e-7 px` (gate `≤ 1e-3 px`), `DW relRMSE = 8.65e-8` (gate `≤ 1e-4`), `noDW relRMSE = 8.99e-8` (gate `≤ 1e-4`), `8/8` identical `stage0_temporal_group_size` (`4, 4, 4, 8, 8, 16, 16, 16`).
 - **Tutorial no-trigger parity (`tut24` vs `#326`, n=24):** `0/24` pooling triggers, `max |Δu_f0| = 0.000e+00 px`, `DW relRMSE = 2.00e-8`, `noDW relRMSE = 1.99e-8`, identical defect stats.
 - **Unit tests:** `45/45` passed (`0` skipped) on GPU 0, including the new `test_low_dose_many_frame_known_motion_gpu_matches_cpu` test using the `#319` low-dose real-drift fixture (verifying zero CPU fallback and GPU-vs-CPU parity).
+
+## 7. 2× numeric: faster defaults with small validated numerical changes (2026-12-21)
+
+**Result.** With new numerical defaults (`perf/v2-2x-numeric-20261221`, `4d6b2890`), v2 is **1.98–2.37× faster than v2 before the speed PRs** (`a5896eb7`) on multi-movie batches. That makes it **1.81–2.43× faster than `v1`** on batches and **2.59× on K3**. The known-motion census and the RELION refinement benchmark stay within the gates below. `--legacy_numerics` restores the previous defaults. With it, the DEV census reproduces `0.074008 Å` exactly.
+
+### 7.1 Quiet-host paired timing
+
+`4GPUs`, one A100 (`CUDA_VISIBLE_DEVICES=0`, `GPU-eddb42fe`), `OPENBLAS_NUM_THREADS=1`, inside `flock /tmp/motioncorr-bench.lock` with `QUIET_REQUEST` set, GPUs 1–3 at 0%. Each workload ran 1 warm-up plus 5 rounds, rotating the arm order. Medians are in s/movie. The arms are this branch (`new`), merged `v2` (`90c72fdb`), v2 before #327/#328 (`base`: engine code of `d1297a73`, identical to `a5896eb7`) and `v1` (`031ccc93`, `--j 16`). Raw data: `perf_2x_numeric_20261221/timing_quiet.json`.
+
+| Workload | new | `90c72fdb` | base | `v1` | new vs base | new vs `v1` | Peak VRAM new |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `tut24` 3710×3838×24 TIFF+gain | 0.1994 | 0.3018 | 0.3947 | 0.3627 | **1.98×** | **1.82×** | 8.5 GiB (`v1` 3.3) |
+| `r12` 4096²×40 MRCS | 0.2573 | 0.4056 | 0.6095 | 0.6242 | **2.37×** | **2.43×** | 12.2 GiB (`v1` 6.0) |
+| `r4` 4096²×40 | 0.4149 | 0.5895 | 0.8474 | 0.7499 | **2.04×** | 1.81× | 12.2 GiB |
+| `tut1` (1 movie) | 1.1101 | 1.3968 | 1.6495 | 1.0159 | 1.49× | 0.92× | 7.1 GiB |
+| `r1` (1 movie) | 1.0238 | 1.4390 | 1.7679 | 1.2363 | 1.73× | 1.21× | 9.7 GiB |
+| K3 8×2046×2880×76 (pooled Stage 0) | 0.3237 | 0.4608 | — | 0.8389 | 1.42× vs `90c72fdb` | **2.59×** | 11.5 GiB (`v1` 4.3) |
+
+`tut24` reaches 1.98×, just under 2× (rounds ranged 0.194–0.203 s/movie for new and 0.389–0.417 for base). A single tutorial movie is still 8% slower than `v1` because of fixed start-up cost (`first_movie_wall` 0.44 s for new vs 0.58 s for `90c72fdb`).
+
+### 7.2 What changed (all default, each with an opt-out flag)
+
+| Stage | Old default | New default | Opt-out |
+|---|---|---|---|
+| 0 | `max_ds=4`, `band=6`, `fine_iters=8`, unpadded FFT | `max_ds=8`, `band=4`, `fine_iters=5`, 2,3,5-smooth padded FFT | `--stage0_exact` |
+| 1 | full-res frames, tile stride 0.5, unpadded fixed-pattern FFT | 2× anti-aliased decimation, stride 0.75, smooth-padded fixed-pattern FFT | `--stage1_fullres`, `--stage1_stride_ratio 0.5`, `--stage1_no_smooth_pad` |
+| 2 | `max_iters=80`, `tol_step=1e-4`, `tol_rel_obj=1e-7`, 3 EB rounds | 40, 1e-3, 1e-5, 2 EB rounds (median iterations 9 → 6 on DEV) | `--stage2_exact` |
+| 3 | 50%-overlap Hann tiles, pad 32 | Tukey partition-of-unity tiles, pad 24, blend 32 | `--stage3_exact_hann` |
+| all | | | `--legacy_numerics` |
+
+Plus runtime changes that do not alter numbers, such as lazy imports and a parallel output path. Per-lever opt-out timing (3 rounds, `perf_2x_numeric_20261221/timing_quiet.json` → `ablation`): the Stage 3 Tukey tiling saves 12.5 / 35.3 ms per movie (tut24 / r12) and Stage 1 decimation saves 15.1 / 7.5 ms. Every other single lever is within ±6 ms, inside the noise of 3 rounds. `--legacy_numerics` costs +102 / +117 ms per movie. The single-lever opt-outs add up to much less than that, so the levers interact (for example, decimation and padding together change which cuFFT paths run). The remaining gap is not attributed lever by lever.
+
+### 7.3 Acceptance gates
+
+| Gate | Criterion | Result |
+|---|---|---|
+| Known-motion DEV census (24 movies, truth protocol `use_dose_env=False`) | overall ≤ +2%, every class ≤ +5% vs `0.074008 Å`, 0 failures | **PASS**: 0.07257 Å (−1.95%), worst class `inmodel_d05` +0.89%, 0/24 failures (`truth_dev.json`, re-run on the committed code) |
+| RELION 5 refinement, 24 K2 tutorial movies, same seeds and seed→GPU mapping as `v2_candidate3` (101 and 202 on GPU 3, 303 on GPU 1) | paired ρ ≥ 0.99 vs `v2_candidate3` | **PASS**: paired ρ 0.9964 ± 0.0040 SD (3 seeds); LOMO 0.9990 ± 0.0088 SE; d0.143 3.144 Å for both arms. Against `v1`: LOMO 1.1285 ± 0.0285 (z +4.50), paired 1.1102 ± 0.0209 (`refine_vs_*.json`) |
+| GPU unit/parity tests and `tools/mceval` tests | all pass, 0 skipped, real `.so` | **PASS**: 56/56 engine tests, 40/40 mceval tests |
+
+The refinement used the RELION 5.x accelerated build (SIF sha256 `96753831916890d2ab689390d12b0ae17341585af3b1cf58e8e09ea70b4117f7`). The control rows in `refine_vs_*.md` read "missing" because the noise controls were not re-run; the calibration from `docs/v2/eval_refinement.md` applies. Neon's first refinement pass used a different seed→GPU mapping from the reference arm (paired ρ 0.9958). It was re-run with the matching mapping, and the table reports the re-run.
+
+**TEST census (4th evaluation, scored once after the defaults were frozen):** 0.0998 Å vs 0.1031 Å for the previous v2 (`d1297a73`), −3.2% overall; every one of the 14 classes is equal or better (`frames5` +0.1%, others −0.0% to −6.6%), 0/36 failures, high-band transfer 0.9947 vs 0.9952 (`truth_test.json`).
+
+### 7.4 Not covered
+
+- K3 science was not re-gated. The Stage 0 defaults changed, and #326's K3 fix sits in Stage 0. The K3 timing run above produced different pooling group sizes on 2 of 8 movies than `90c72fdb` did. Run a K3 refinement check (as in `eval_dataset2.md`) before relying on K3 results with these defaults.
+- Single-movie latency is still above `v1` on the tutorial (0.92×).

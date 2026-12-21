@@ -477,6 +477,8 @@ def run_refine_seed(
     pp_dir.mkdir(parents=True)
 
     refine_cmd = [
+        # Preserve the outer taskset allocation; Open MPI otherwise rebinds
+        # ranks to whole sockets outside the requested CPU range.
         "mpirun", "--bind-to", "none", "-n", "3", "relion_refine_mpi",
         "--o", f"Refine_{tag}/run",
         "--auto_refine",

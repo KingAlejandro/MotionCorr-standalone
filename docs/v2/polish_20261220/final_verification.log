@@ -1,0 +1,10 @@
+..................Stage 3 max intra-tile displacement spread 15.979 px exceeds 0.55 px threshold (fft_size=384, pad=32, core=320); high-k strain attenuation possible. Use --stage3_adaptive_tiles to shrink tile cores.
+..............Stage 3 max intra-tile displacement spread 1.139 px exceeds 0.55 px threshold (fft_size=128, pad=16, core=96); high-k strain attenuation possible. Use --stage3_adaptive_tiles to shrink tile cores.
+[nextgen_mc:cuda] m1.mrcs: compute=0.161s io=0.000s wall=0.162s iters=80 alpha=31 B_mot=3612.053 A^2
+.......
+----------------------------------------------------------------------
+Ran 39 tests in 14.224s
+
+OK
+TEST_RC=0
+{'default_repeat': {'median': 1.946671203732542e-08, 'maximum': 3.0315263326222966e-05}, 'star_vs_default': {'median': 1.9371639414457056e-08, 'maximum': 3.0315270394766074e-05}}

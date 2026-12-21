@@ -547,6 +547,67 @@ class TestNextGenMC(unittest.TestCase):
                 quiet=True,
             )
             self.assertEqual(len(recs), 2)
+            # STAR emission must leave batch pixels unchanged and describe the
+            # same model as the per-movie writer, including duplicate stems.
+            from research.nextgen_mc.relion_io import write_relion_motion_star
+            from research.nextgen_mc.pipeline import run_motion_correction_on_session
+            from unittest.mock import patch
+            import research.nextgen_mc.cli as cli
+            seen = []
+            def capture(*args, **kwargs):
+                result = run_motion_correction_on_session(*args, **kwargs)
+                seen.append(result)
+                return result
+            star_out = tdp / "star_out"
+            with patch.object(cli, "run_motion_correction_on_session", side_effect=capture):
+                run_movie_batch_cuda(
+                    movie_paths, star_out, cfg_gpu, .885, 300., 1.2,
+                    save_noDW=True, quiet=True, write_relion_star=True,
+                )
+            manifest = (star_out / "corrected_micrographs.star").read_text()
+            self.assertIn("data_micrographs", manifest)
+            # Importing from a RELION project elsewhere must resolve all files.
+            for stem in ("s00_movie", "s01_movie"):
+                for suffix in (".mrc", "_noDW.mrc", ".star"):
+                    path = (star_out / f"{stem}{suffix}").resolve()
+                    self.assertTrue(path.is_file())
+                    self.assertIn(str(path), manifest)
+            for idx, result in enumerate(seen):
+                stem = f"s0{idx}_movie"
+                expected = tdp / f"expected{idx}.star"
+                write_relion_motion_star(
+                    expected, movie_paths[idx], result.basis, result.stage2.theta,
+                    .885, 300., 1.2, gauge=cfg_gpu.output_gauge,
+                )
+                self.assertEqual(expected.read_bytes(), (star_out / f"{stem}.star").read_bytes())
+                # Also fit the independently executed per-movie CUDA result.
+                raw, _ = read_mrc(movie_paths[idx])
+                single = run_motion_correction(
+                    MovieData(frames=raw, pixel_size=.885, voltage=300., dose_per_frame=1.2),
+                    cfg_gpu,
+                )
+                from research.nextgen_mc.relion_io import fit_third_order_poly_model
+                batch_fit = fit_third_order_poly_model(result.basis, result.stage2.theta, .885)
+                single_fit = fit_third_order_poly_model(single.basis, single.stage2.theta, .885)
+                np.testing.assert_allclose(batch_fit.global_shift_x, single_fit.global_shift_x, atol=2e-3)
+                np.testing.assert_allclose(batch_fit.global_shift_y, single_fit.global_shift_y, atol=2e-3)
+                np.testing.assert_allclose(batch_fit.coeff_x, single_fit.coeff_x, atol=2e-3)
+                np.testing.assert_allclose(batch_fit.coeff_y, single_fit.coeff_y, atol=2e-3)
+                for original, emitted in [(f"{stem}_DW.mrc", f"{stem}.mrc"),
+                                          (f"{stem}.mrc", f"{stem}_noDW.mrc")]:
+                    before, _ = read_mrc(outdir / original)
+                    after, _ = read_mrc(star_out / emitted)
+                    np.testing.assert_allclose(after, before, rtol=3e-5, atol=3e-5)
+            from dataclasses import replace
+            no_dw = tdp / "no_dw"
+            run_movie_batch_cuda(
+                movie_paths[:1], no_dw, replace(cfg_gpu, do_dose_weighting=False),
+                .885, 300., 1.2, save_noDW=True, quiet=True, write_relion_star=True,
+            )
+            self.assertTrue((no_dw / "movie.mrc").is_file())
+            self.assertFalse((no_dw / "movie_noDW.mrc").exists())
+            self.assertIn(str((no_dw / "movie.mrc").resolve()),
+                          (no_dw / "corrected_micrographs.star").read_text())
             sl = np.s_[16:-16, 16:-16]
             for idx, ref in enumerate(cpu_refs):
                 dw_path = outdir / f"s0{idx}_movie_DW.mrc"

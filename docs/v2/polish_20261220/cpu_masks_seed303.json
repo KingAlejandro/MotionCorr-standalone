@@ -1,0 +1,50 @@
+[
+  {
+    "pid": 3827020,
+    "cpu_mask": "48-71",
+    "cwd": "/mnt/clathrin/alex-research-20261219/polish/proj/v2",
+    "command": "relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "launcher": "/usr/bin/mpirun --bind-to none -n 3 relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "seed": 303
+  },
+  {
+    "pid": 3827021,
+    "cpu_mask": "48-71",
+    "cwd": "/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish",
+    "command": "relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "launcher": "/usr/bin/mpirun --bind-to none -n 3 relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "seed": 303
+  },
+  {
+    "pid": 3827022,
+    "cpu_mask": "48-71",
+    "cwd": "/mnt/clathrin/alex-research-20261219/polish/proj/v2",
+    "command": "relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "launcher": "/usr/bin/mpirun --bind-to none -n 3 relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "seed": 303
+  },
+  {
+    "pid": 3827023,
+    "cpu_mask": "48-71",
+    "cwd": "/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish",
+    "command": "relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "launcher": "/usr/bin/mpirun --bind-to none -n 3 relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "seed": 303
+  },
+  {
+    "pid": 3827024,
+    "cpu_mask": "48-71",
+    "cwd": "/mnt/clathrin/alex-research-20261219/polish/proj/v2",
+    "command": "relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "launcher": "/usr/bin/mpirun --bind-to none -n 3 relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "seed": 303
+  },
+  {
+    "pid": 3827025,
+    "cpu_mask": "48-71",
+    "cwd": "/mnt/clathrin/alex-research-20261219/polish/proj/v2_polish",
+    "command": "relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "launcher": "/usr/bin/mpirun --bind-to none -n 3 relion_refine_mpi --o Refine_seed303/run --auto_refine --split_random_halves --i Extract_arm/particles.star --ref Class3D/job016/run_it025_class002_box256.mrc --firstiter_cc --ini_high 50.0 --dont_combine_weights_via_disc --preread_images --pool 30 --pad 2 --auto_ignore_angles --auto_resol_angles --ctf --particle_diameter 200 --flatten_solvent --zero_mask --oversampling 1 --healpix_order 2 --auto_local_healpix_order 4 --offset_range 5 --offset_step 2 --sym D2 --low_resol_join_halves 40 --norm --scale --j 4 --gpu 0 --random_seed 303 ",
+    "seed": 303
+  }
+]

@@ -55,6 +55,121 @@ Warning threshold is set to `0.55 px` (`T(0.35 cyc/px) ≈ 0.980` at `0.25%` exp
 - **Dataset STAR:** `corrected_micrographs.star` (`data_optics` + `data_micrographs` with `rlnAccumMotionTotal/Early/Late` in Å).
 - **RELION 5 validation (`eng_ng_defects`):** `relion_star_handler` (`corrected_micrographs.star` and motion STAR), `ctffind` (4.1.14 on MRC2014 header), and `relion_motion_refine --corr_mic` all exit `0`.
 
+## Bayesian polishing integration (2026-12-20)
+
+Polishing closes most of v2's pre-polish advantage on the 24 tutorial movies.
+With the documented default polishing parameters, v2 finishes above v1 in all
+three paired seeds, with a small residual SSNR ratio **1.020 ± 0.016**.
+
+| Contrast | ρ, mean ± SD (3 paired seeds) |
+|---|---:|
+| v2 / v1, before polishing | 1.1126 ± 0.0122 |
+| v2 / v1, after polishing | 1.0204 ± 0.0159 |
+| v1 polished / v1 before | 1.2230 ± 0.0104 |
+| v2 polished / v2 before | 1.1084 ± 0.0104 |
+
+The polish gains are **+22.3% for v1** and **+10.8% for v2** over their own
+pre-polish reconstructions. The residual v2 advantage is uncertain with three
+seeds: the seed-mean 95% t interval is **0.981–1.060**, conditional on this dataset
+and polishing reference split. These runs do not establish a robust general
+advantage after polishing. Mean masked d0.143 improves from 3.154 to 3.113 Å for
+v1 and from 3.124 to 3.064 Å for v2.
+
+![Paired-seed SSNR ratios before and after polishing](polish_20261220/summary.svg)
+
+No sign, origin, frame-0 gauge, unit or coefficient-order error was identified.
+The spline-to-polynomial export is approximate: median fit RMS is 0.0617 px,
+worst-movie RMS 0.597 px, and maximum point residual 3.16 px. These diagnostics
+are emitted in each movie's JSON. The smaller relative polish gain for v2 is
+consistent with its higher starting SSNR; both arms improve in every seed.
+
+`--write_relion_star` now works in `run_movie_batch_cuda`. It uses the same
+polynomial fitter as the per-movie path and defers fitting until the GPU batch
+and its pending MRC writes have finished. Only the basis and a copy of the fitted
+parameters are retained; resident output-ring arrays are not retained for STAR
+emission. The flag changes file names to `<stem>.mrc` (DW) and
+`<stem>_noDW.mrc`; it does not change reconstruction. The dataset STAR contains
+absolute micrograph and metadata paths so it can be imported from another
+RELION project directory. `--refine_gain` still uses the per-movie path.
+
+For the tutorial, generate motion metadata with:
+
+```bash
+python3 -m research.nextgen_mc.cli --i movies.star --o MotionCorr_v2 \
+  --gainref Movies/gain.mrc --angpix 0.885 --voltage 200 \
+  --dose_per_frame 1.277 --dose_weighting --save_noDW --write_relion_star
+```
+
+The polishing reader takes the negative of the stored displacement and scales
+movie pixels by `movie_angpix / particle_angpix`. The writer stores `D = -u`,
+so the initial polishing tracks recover the forward field in particle pixels.
+Frame numbers are one-based, the polynomial uses `z = frame - 1`, spatial
+coordinates are `x / width - 0.5`, `y / height - 0.5`, and the local polynomial
+vanishes at frame 1. Keep the default `frame0` gauge; the reported polynomial fit
+residual quantifies the approximation of v2's spline/relaxation field.
+
+For an existing per-arm refinement and its postprocessing STAR:
+
+```bash
+relion_motion_refine --i Refine_seed101/run_data.star \
+  --f PostProcess_seed101/postprocess.star \
+  --corr_mic MotionCorr_v2/corrected_micrographs.star --o Polish/ \
+  --s_vel 0.5 --s_div 5000 --s_acc 2 --angpix_ref 1.24453125 \
+  --combine_frames --j 12
+```
+
+These are the documented default motion parameters; parameter training is
+**UNRUN**. Pass the particle pixel size explicitly with `--angpix_ref`: the
+reference MRC header says 1.24484 Å/pixel, whereas the extraction used
+0.885 × 360 / 256 = 1.24453125 Å/pixel. The default-header attempt was retained
+and excluded from the final comparison; a one-movie native smoke run confirms
+the explicit setting produces the intended sampling. The 24-movie evaluation uses each arm's own seed-101 reference halves,
+particles and CTF estimates, a shared mask, and unchanged original micrographs.
+The post-polish refinements retain the reference half-set assignments to avoid
+mixing particles between the halves used for polishing. Poses, origins and
+normalisation are removed before independent refinement. Matching pre-polish
+refinements use the same retained assignments. Seeds 101, 202 and 303 all run on
+physical GPU 2 (`GPU-063e5232-7fc5-f1e6-7a0d-260577c4e598`). CPU allocation was
+48–71, with the MPI caveat below;
+polishing runs concurrently with 12 threads per arm, and pre/post refinements
+are paired concurrently, with four threads per MPI worker.
+**MPI allocation caveat:** the first eight completed refinements used Open MPI's
+socket-binding default, which overrides an outer `taskset`. They are **not clean
+CPU-resource passes**; GPU pairing was retained, so their scientific scores are
+retained. Two subsequent default-bound seed-202 attempts were stopped and archived
+with observed rank masks `0–61` / `62–123`. Remaining runs and the benchmark
+launcher now use `mpirun --bind-to none`; live masks are recorded per rank in
+`cpu_masks_seed*.json`. Timings are operational records, not a performance
+comparison under the assigned CPU allocation.
+
+This measures refinement variation conditional on one polishing reference/split,
+not three independent polishing reference splits. The container is the
+**RELION 5.x accelerated build**; it receives explicit
+`--env CUDA_VISIBLE_DEVICES=2 --env CUDA_DEVICE_ORDER=PCI_BUS_ID` despite
+`--cleanenv`.
+
+Native build and all **39/39 tests PASS**, with zero skips, including independent
+per-movie/batch motion-model agreement, identical serialized STARs for the same
+model, duplicate stems, manifest resolution and non-dose-weighted output. The
+expanded batch regression fails on `79e233a6` because it lacks the new flag.
+Existing refinement-scoring tests also PASS (12/12) after the MPI launcher fix.
+Here relRMSE is `||candidate − reference||₂ / ||reference||₂`.
+Across all 48 tutorial outputs, the final flag-on/default comparison has median
+relRMSE `1.94e-8`, maximum `3.03153e-5`; a repeat with the flag off has median
+`1.95e-8`, maximum `3.03153e-5`. An earlier synchronous-fit implementation had a
+`5.28e-5` outlier; that evidence is retained. No numerical tolerance was changed.
+
+Both polishing arms completed with exit code 0, all 4,452 particles and the
+intended pixel size (v1: 637.6 s; v2: 619.7 s, concurrent, 12 threads each).
+The container lacks Ghostscript, so its diagnostic PDF is empty; particle STAR
+and MRCS outputs are present. All 12 refinements and postprocessing steps exited
+0. Full curves, per-seed scores, command receipts and drivers are retained in
+`docs/v2/polish_20261220/`; full outputs and logs are under the allocated
+`/mnt/clathrin/alex-research-20261219/polish/` scratch tree. Completed parity-control
+MRCs are archived losslessly as `.mrc.gz`; `compressed_artifacts.json` records
+byte-identical restoration hashes. Scientific particle and map outputs remain
+uncompressed.
+
 ## Key Results
 
 ### 1. Real-data 2×2+ attribution (PR #322 full RELION 5 refinement, 24 tutorial K2 movies, 5 seeds)
@@ -103,8 +218,7 @@ Scored **twice** on TEST (`36` movies, `14` classes; 1st evaluation at `95a166c2
 
 ## Limitations & Open Risks
 
-- **`v2_candidate3` refinement score pending:** the 5 attribution arms were generated from `16ad3c97` (pre-`#320` rebase, without `zero_stripe_axes`/`radial_gate`). Score `evalRefine/arms/v2_candidate3` because it differs from `v2_candidate2` by `1–7` borderline pixels on `15/24` movies (`max_dw_relRMSE = 2.62e-3`).
 - **Single real dataset:** 24 K2 200 kV tutorial movies (`4,452` particles). LOO gain refinement (`--refine_gain`) may help on larger sessions (`M ≳ 200–500`) where broadband gain SNR rises; leave off by default until tested there.
 - **Floating-point atomic non-determinism:** float atomics in frame statistics, Stage 2 objective accumulation, and `#320`'s `k_stage3_overlap_add` make outputs differ between identical runs, so they are not bit-identical across repeats. Two identical runs of the 24 tutorial movies (`4GPUs` GPU 0) differ by median DW relRMSE `2.0e-8`, but by `2–3e-5` on 2/24 movies (`00046`, `00028`), where the noise flips a discrete decision (e.g. `stage0_fine_iters` 7↔8). Compare candidates against that floor, not against `1e-7`.
 - **Velocity-blur envelope:** `use_velocity_blur = False` by default based on 24 moderate-drift K2 movies; benchmark on high-flux/high-drift K3 or Falcon 4 datasets before changing default.
-- **`--write_relion_star` and `--refine_gain` CLI modes:** currently route through the single-movie/non-overlapped loop (still using CUDA if enabled) rather than `run_movie_batch_cuda`.
+- **`--refine_gain` CLI mode:** still uses the per-movie loop. `--write_relion_star` now supports the resident batch driver; see the polishing integration above.

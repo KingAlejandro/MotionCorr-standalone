@@ -883,6 +883,213 @@ class TestV2Engine(unittest.TestCase):
         self.assertLess(t_def, 0.78)
         self.assertGreater(t_adp, 0.97)
 
+    def test_stage2_gpu_theta_and_split_eval_matches_cpu_oracle(self) -> None:
+        """GPU-resident Stage 2 theta projection and split obj/grad eval must match CPU fp64 oracle."""
+        from research.nextgen_mc.basis import build_displacement_basis
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.stage1_weights import run_stage1
+        from research.nextgen_mc.stage2_solver import (
+            _project_grad_to_theta,
+            eval_likelihood_and_grad_cpu,
+        )
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        rng = np.random.Generator(np.random.PCG64(7001))
+        n_frames, ny, nx = 12, 512, 512
+        base = rng.standard_normal((ny, nx)).astype(np.float32)
+        frames = np.stack(
+            [np.roll(base, shift=(int(t // 2), int(t % 3)), axis=(0, 1)) + 0.3 * rng.standard_normal((ny, nx)).astype(np.float32) for t in range(n_frames)],
+            axis=0,
+        )
+        g_shifts = np.zeros((n_frames, 2), dtype=np.float64)
+        s1_cpu = run_stage1(
+            frames, g_shifts, pixel_size=1.0, voltage=300.0, dose_per_frame=1.0,
+            tile_size=256, remove_fixed_pattern=False, cuda_backend=None,
+        )
+        basis = build_displacement_basis(n_frames=n_frames, nx=nx, ny=ny, bspline_grid=4)
+        Phi_s = basis.eval_spatial(s1_cpu.geometry.centers_x, s1_cpu.geometry.centers_y)
+        theta = 0.25 * rng.standard_normal(basis.n_params)
+        rho_wt = rng.uniform(0.5, 1.0, size=(len(s1_cpu.geometry.y0s), n_frames))
+
+        u_wt = basis.eval_field_with_phi(theta, Phi_s, gauge="centroid").transpose(1, 0, 2)
+        obj_cpu, grad_u_cpu, scores_cpu = eval_likelihood_and_grad_cpu(
+            s1_cpu.F_tiles, s1_cpu.kx, s1_cpu.ky, s1_cpu.dose_amp, s1_cpu.W_eff, u_wt, rho_wt
+        )
+        grad_th_cpu = _project_grad_to_theta(basis, Phi_s, grad_u_cpu)
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=False)
+            s1_gpu = run_stage1(
+                None, g_shifts, pixel_size=1.0, voltage=300.0, dose_per_frame=1.0,
+                tile_size=256, remove_fixed_pattern=False, cuda_backend=sess,
+            )
+            sess.create_stage2_context(None, None, None, None, s1_gpu.W_eff)
+            sess.stage2_set_basis(basis.Q_global, basis.Psi, Phi_s)
+            sess.stage2_set_rho(rho_wt)
+
+            # Combined eval_theta
+            obj_g, grad_g, scores_g = sess.stage2_eval_theta(theta, need_scores=True)
+            self.assertAlmostEqual(obj_g, obj_cpu, delta=max(1e-5 * abs(obj_cpu), 1e-6))
+            np.testing.assert_allclose(grad_g, grad_th_cpu, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(scores_g, scores_cpu, rtol=1e-4, atol=1e-4)
+
+            # Split eval_obj_theta + finish_grad_theta (line-search fast path)
+            obj_s = sess.stage2_eval_obj_theta(theta)
+            self.assertAlmostEqual(obj_s, obj_g, delta=max(1e-12 * abs(obj_g), 1e-12))
+            grad_s, scores_none = sess.stage2_finish_grad_theta(need_scores=False)
+            self.assertIsNone(scores_none)
+            np.testing.assert_allclose(grad_s, grad_g, rtol=1e-12, atol=1e-12)
+            grad_s2, scores_s2 = sess.stage2_finish_grad_theta(need_scores=True)
+            np.testing.assert_allclose(grad_s2, grad_g, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(scores_s2, scores_g, rtol=1e-12, atol=1e-12)
+        finally:
+            sess.destroy()
+
+    def test_stage1_separable_fixed_pattern_and_vec4_tiles_match_cpu(self) -> None:
+        """Separable-phase fixed-pattern (no mean-sub copy) + vec4 tile extraction must match CPU."""
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+        from research.nextgen_mc.stage1_weights import estimate_fixed_pattern, run_stage1
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        rng = np.random.Generator(np.random.PCG64(7002))
+        n_frames, ny, nx = 10, 512, 512
+        b_true = 0.8 * rng.standard_normal((ny, nx)).astype(np.float32)
+        b_true -= b_true.mean()
+        scene = rng.standard_normal((ny, nx)).astype(np.float32)
+        shifts = np.stack([np.linspace(0.0, 4.5, n_frames), np.linspace(0.0, -3.2, n_frames)], axis=-1)
+        frames = np.stack(
+            [scene + b_true + 0.1 * rng.standard_normal((ny, nx)).astype(np.float32) for _ in range(n_frames)],
+            axis=0,
+        )
+        # Apply integer shifts to scene only so fixed-pattern separates cleanly
+        for t in range(n_frames):
+            s_roll = np.roll(scene, shift=(int(round(shifts[t, 1])), int(round(shifts[t, 0]))), axis=(0, 1))
+            frames[t] = s_roll + b_true + 0.2 * rng.standard_normal((ny, nx)).astype(np.float32)
+
+        b_cpu, _ = estimate_fixed_pattern(frames, shifts)
+        s1_cpu = run_stage1(
+            frames, shifts, pixel_size=1.0, voltage=300.0, dose_per_frame=1.0,
+            tile_size=256, remove_fixed_pattern=True, cuda_backend=None,
+        )
+
+        sess = backend.create_resident_session()
+        try:
+            sess.load_frames_f32(frames, apply_gain=False, clean_hot=False)
+            b_gpu, _ = sess.estimate_fixed_pattern(frames, shifts, return_host=True)
+            np.testing.assert_allclose(b_gpu, b_cpu, rtol=1e-4, atol=2e-4)
+
+            s1_gpu = run_stage1(
+                None, shifts, pixel_size=1.0, voltage=300.0, dose_per_frame=1.0,
+                tile_size=256, remove_fixed_pattern=True, cuda_backend=sess,
+            )
+            np.testing.assert_allclose(s1_gpu.W_eff, s1_cpu.W_eff, rtol=1e-4, atol=1e-6)
+        finally:
+            sess.destroy()
+
+    def test_stage3_async_d2h_and_vec4_sep_matches_sync(self) -> None:
+        """Stage 3 vec4 extraction + separable phase combine + async D2H + release_gpu must match sync."""
+        from research.nextgen_mc.basis import build_displacement_basis
+        from research.nextgen_mc.cuda.wrapper import get_cuda_backend
+
+        backend = get_cuda_backend(device_id=0)
+        self.assertIsNotNone(backend, "libnextgen_mc_cuda.so must be built")
+
+        rng = np.random.Generator(np.random.PCG64(7003))
+        n_frames, ny, nx = 8, 512, 512
+        frames = rng.standard_normal((n_frames, ny, nx)).astype(np.float32) + 5.0
+        basis = build_displacement_basis(n_frames=n_frames, nx=nx, ny=ny, bspline_grid=4)
+        theta = 0.4 * rng.standard_normal(basis.n_params)
+
+        sess_sync = backend.create_resident_session(use_pinned_output_ring=True, async_stage3_d2h=False)
+        sess_async = backend.create_resident_session(use_pinned_output_ring=True, async_stage3_d2h=True)
+        try:
+            sess_sync.load_frames_f32(frames, apply_gain=False, clean_hot=False)
+            res_sync = sess_sync.reconstruct_single_pass(
+                None, basis, theta, None, pixel_size=0.885, voltage=300.0,
+                dose_per_frame=1.0, do_dose_weighting=True,
+                use_velocity_blur=False, use_uncertainty_envelope=False,
+                gauge="frame0", fft_size=256, pad=32,
+            )
+            st_sync = dict(sess_sync._last_stage3_stats)
+
+            sess_async.load_frames_f32(frames, apply_gain=False, clean_hot=False)
+            res_async = sess_async.reconstruct_single_pass(
+                None, basis, theta, None, pixel_size=0.885, voltage=300.0,
+                dose_per_frame=1.0, do_dose_weighting=True,
+                use_velocity_blur=False, use_uncertainty_envelope=False,
+                gauge="frame0", fft_size=256, pad=32,
+            )
+            st_async = sess_async.wait_stage3_d2h()
+            # release_gpu must keep host output ring intact for reading!
+            sess_async.release_gpu()
+
+            np.testing.assert_allclose(res_async.micrograph_dw, res_sync.micrograph_dw, rtol=1e-6, atol=1e-5)
+            np.testing.assert_allclose(res_async.micrograph_nodw, res_sync.micrograph_nodw, rtol=1e-6, atol=1e-5)
+            np.testing.assert_allclose(res_async.coverage_mask, res_sync.coverage_mask, rtol=1e-6, atol=1e-5)
+            for key in ("dw", "nodw", "cov"):
+                np.testing.assert_allclose(st_async[key], st_sync[key], rtol=1e-6, atol=1e-6)
+        finally:
+            sess_sync.destroy()
+            sess_async.destroy()
+
+    def test_id_keyed_caches_never_serve_a_reused_id(self) -> None:
+        """A cache keyed on id(obj) must not serve a later object that reuses the id.
+
+        CPython can hand a freed object's address to the next object, so id()
+        is shadowed to a constant here to force that collision deterministically.
+        """
+        from unittest.mock import patch
+
+        from research.nextgen_mc import stage2_solver, stage3_reconstruct
+
+        def same_id(_obj):
+            return 0
+
+        lam = (1.0, 1e-3, 1e-2)
+        with patch.object(stage2_solver, "id", same_id, create=True):
+            stage2_solver._PRIOR_CACHE.clear()
+            a = build_displacement_basis(n_frames=8, nx=256, ny=256, dose_per_frame=1.0)
+            stage2_solver._prior_blocks(a, *lam)
+            b = build_displacement_basis(n_frames=8, nx=256, ny=256, dose_per_frame=4.0)
+            got = stage2_solver._prior_blocks(b, *lam)[0]
+            want = b.build_prior_precision(lambda_global_accel=lam[0], alpha_local=0.0,
+                                           local_ridge=lam[1], local_bend=lam[2])
+            self.assertGreater(np.abs(want - a.build_prior_precision(
+                lambda_global_accel=lam[0], alpha_local=0.0,
+                local_ridge=lam[1], local_bend=lam[2])).max(), 1.0)
+            np.testing.assert_array_equal(got, want)
+
+            n, ky, kx = 6, 9, 5
+            kxv = np.linspace(0.0, 0.5, kx)
+            kyv = np.fft.fftfreq(ky)
+            rng = np.random.default_rng(0)
+            s_cross = rng.random((ky, kx))
+            w_eff = rng.random((ky, kx))
+            stage2_solver._A2_CACHE.clear()
+            da = np.full((n, ky, kx), 0.5, dtype=np.float32)
+            stage2_solver._compute_K_blocks(n, kxv, kyv, da, s_cross, w_eff)
+            db = np.full((n, ky, kx), 0.9, dtype=np.float32)
+            got = stage2_solver._compute_K_blocks(n, kxv, kyv, db, s_cross, w_eff)[0]
+            stage2_solver._A2_CACHE.clear()
+            want = stage2_solver._compute_K_blocks(n, kxv, kyv, db, s_cross, w_eff)[0]
+            np.testing.assert_array_equal(got, want)
+
+        with patch.object(stage3_reconstruct, "id", same_id, create=True):
+            stage3_reconstruct._SPREAD_PHI_CACHE.clear()
+            a = build_displacement_basis(n_frames=8, nx=512, ny=512, bspline_grid=5)
+            theta_a = np.random.default_rng(1).normal(scale=0.5, size=a.n_params)
+            first = stage3_reconstruct.compute_intratile_displacement_spread(a, theta_a)
+            b = build_displacement_basis(n_frames=8, nx=512, ny=512, bspline_grid=4)
+            theta_b = np.random.default_rng(2).normal(scale=0.5, size=b.n_params)
+            got = stage3_reconstruct.compute_intratile_displacement_spread(b, theta_b)
+            stage3_reconstruct._SPREAD_PHI_CACHE.clear()
+            self.assertEqual(got, stage3_reconstruct.compute_intratile_displacement_spread(b, theta_b))
+            self.assertEqual(first, stage3_reconstruct.compute_intratile_displacement_spread(a, theta_a))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

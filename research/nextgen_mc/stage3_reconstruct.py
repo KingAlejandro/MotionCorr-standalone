@@ -99,6 +99,9 @@ def _build_recon_tile_plan(
     return c0y_arr, c0x_arr, syn_win, fft_size, pad
 
 
+_SPREAD_PHI_CACHE: dict[tuple, tuple] = {}
+
+
 def compute_intratile_displacement_spread(
     basis: DisplacementBasis,
     theta: np.ndarray,
@@ -112,27 +115,42 @@ def compute_intratile_displacement_spread(
     and reconstruction gauge. Cheap: evaluates only 9 points per tile.
     """
     ny, nx = basis.ny, basis.nx
-    c0y_arr, c0x_arr, _, fft_size, pad = _build_recon_tile_plan(
-        ny, nx, fft_size=fft_size, pad=pad
-    )
-    hw = fft_size - 2 * pad
-    cx = c0x_arr.astype(np.float64) + 0.5 * hw
-    cy = c0y_arr.astype(np.float64) + 0.5 * hw
-    x0 = np.maximum(0.0, c0x_arr.astype(np.float64))
-    x1 = np.minimum(float(nx), c0x_arr.astype(np.float64) + hw)
-    y0 = np.maximum(0.0, c0y_arr.astype(np.float64))
-    y1 = np.minimum(float(ny), c0y_arr.astype(np.float64) + hw)
-    xm = 0.5 * (x0 + x1)
-    ym = 0.5 * (y0 + y1)
+    key = (id(basis), ny, nx, int(fft_size), int(pad))
+    # Entries keep the keyed object alive so its id() cannot be reused by
+    # another movie's object while the entry exists; check identity on hit.
+    hit = _SPREAD_PHI_CACHE.get(key)
+    cached = hit[1] if hit is not None and hit[0] is basis else None
+    if cached is None:
+        c0y_arr, c0x_arr, _, fft_size_eff, pad_eff = _build_recon_tile_plan(
+            ny, nx, fft_size=fft_size, pad=pad
+        )
+        hw = fft_size_eff - 2 * pad_eff
+        cx = c0x_arr.astype(np.float64) + 0.5 * hw
+        cy = c0y_arr.astype(np.float64) + 0.5 * hw
+        x0 = np.maximum(0.0, c0x_arr.astype(np.float64))
+        x1 = np.minimum(float(nx), c0x_arr.astype(np.float64) + hw)
+        y0 = np.maximum(0.0, c0y_arr.astype(np.float64))
+        y1 = np.minimum(float(ny), c0y_arr.astype(np.float64) + hw)
+        xm = 0.5 * (x0 + x1)
+        ym = 0.5 * (y0 + y1)
+        pts_x = np.stack([x0, x1, x0, x1, xm, xm, x0, x1], axis=0).ravel()
+        pts_y = np.stack([y0, y0, y1, y1, y0, y1, ym, ym], axis=0).ravel()
+        Phi_c = basis.eval_spatial(cx, cy)
+        Phi_p = basis.eval_spatial(pts_x, pts_y)
+        n_tiles = len(c0y_arr)
+        if len(_SPREAD_PHI_CACHE) >= 16:
+            _SPREAD_PHI_CACHE.clear()
+        cached = (Phi_c, Phi_p, n_tiles)
+        _SPREAD_PHI_CACHE[key] = (basis, cached)
+    else:
+        Phi_c, Phi_p, n_tiles = cached
 
-    u_center = basis.eval_field(theta, cx, cy, gauge=gauge)  # (N, W, 2)
-    pts_x = np.stack([x0, x1, x0, x1, xm, xm, x0, x1], axis=0).ravel()
-    pts_y = np.stack([y0, y0, y1, y1, y0, y1, ym, ym], axis=0).ravel()
-    u_pts = basis.eval_field(theta, pts_x, pts_y, gauge=gauge).reshape(
-        basis.n_frames, 8, len(c0y_arr), 2
+    u_center = basis.eval_field_with_phi(theta, Phi_c, gauge=gauge)  # (N, W, 2)
+    u_pts = basis.eval_field_with_phi(theta, Phi_p, gauge=gauge).reshape(
+        basis.n_frames, 8, n_tiles, 2
     )
     diff = u_pts - u_center[:, None, :, :]
-    return float(np.max(np.hypot(diff[..., 0], diff[..., 1])))
+    return float(np.sqrt(np.max(diff[..., 0] ** 2 + diff[..., 1] ** 2)))
 
 
 def choose_adaptive_recon_tile_params(

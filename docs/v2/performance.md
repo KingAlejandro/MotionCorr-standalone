@@ -4,6 +4,8 @@
 
 ## Current result (quiet host, 2026-12-19 20:22 UTC)
 
+Superseded for batch throughput and VRAM by Section 6 (#327: 1.22–1.57× faster than `v1` on multi-movie batches, 33–38% lower peak VRAM) and for K3 low-dose movies by Section 6.6 (#328).
+
 The busy-host ratios in section 1 overstated the speed-up: contention slowed `v1` (16 CPU threads) more than `nextgen_mc`. Re-measured on a quiet host (1-minute load `2.8–5.5`, GPUs 1–3 idle) with the same protocol, script and `v1` binary, on the final v2 head (#323 `d1297a73`, which contains this PR's driver unchanged):
 
 | Workload | Movies | `v1` med s/movie | v2 med s/movie | v2 / `v1` | Peak VRAM (`v1` / v2) |
@@ -118,14 +120,103 @@ All **14/14** unit tests in `research/nextgen_mc/tests/test_nextgen_mc.py` pass 
 
 1. **Single-movie (`tut1`, `r1`) and tiny-batch (`r4`) CLI wall time:** `nextgen_mc` pays `~0.8–1.0 s` of fixed one-time overhead per process that `v1` (compiled C++ binary) avoids or minimizes: Python + NumPy/SciPy import (`~0.17 s`), CUDA context init (`~0.28 s`), first-movie cuFFT plan creation + device buffer `cudaMalloc` (`~0.30 s`), and final output write drain + `cudaFree` teardown (`~0.25 s`). On `tut1` (`1.77 s` vs `1.17 s`) and `r1` (`2.02 s` vs `1.58 s`) this dominates; on `r4` (`3.55 s` vs `3.46 s`, `+2.7%`) it nearly cancels out; on `r12` (`0.616` vs `0.727 s/m`, `-15.3%`) and `tut24` (`0.393` vs `0.424 s/m`, `-7.4%`), steady-state throughput (`0.311 s/m` tutorial, `0.467 s/m` 4K×40) wins decisively.
 2. **Extra disk output volume:** `nextgen_mc` writes three full-resolution 2D MRCs per movie (`_DW.mrc`, `.mrc`, `_coverage.mrc`) plus `_Bmot.mrc` and JSON — 50% more full-frame output bytes than `v1`'s two MRCs (`_DW.mrc`, `.mrc`), increasing final write-drain latency on busy shared storage.
+3. **Peak GPU VRAM:** Double-buffered `d_frames_bank[2]` + resident tile/reconstruction buffers peak at `16.5 GiB` (tutorial) and `23.2 GiB` (4K×40) vs `v1`'s `3.4–6.1 GiB`. Fits comfortably on 80 GB A100 and 24+ GB GPUs; for 12–16 GB GPUs, a single-bank flag (`enable_prefetch=False` / single `d_frames_bank`) would cut 4K×40 VRAM by `2.68 GiB` and reducing Stage 1/3 batch caps would cut another `6–8 GiB`.
+4. **Shared-host measurement noise:** All runs were collected under active multi-tenant load (`load 16–25.6`, GPUs 1/3 up to 100%). Interleaved A/B pairing controls for drift, but quiet-window re-measurement is recommended before publishing final production throughput numbers.
 
-## 6. Stage 0 GPU Adaptive Temporal Pooling (K3 Low-Dose, 2026-12-20)
+---
+
+## 6. Throughput, VRAM and GPU Stage 0 Pooling (#327, #328; 2026-12-20)
+
+#327 (6.1–6.5) and #328 (6.6) were developed and timed on separate branches from the same v2 base and are combined in `v2`. Their timings below are per-branch; neither branch was timed with the other's changes, so the combined effect on K3 (#327 pipeline changes on top of #328 GPU pooling) is unmeasured. Merged-head test and parity results are in `docs/v2/README.md`.
+
+### #327: 2× efficiency investigation (`perf/v2-2x-20261220`)
+
+**Goal:** Push `nextgen_mc` (`v2`) end-to-end CLI throughput toward `2×` over the `79e233a6`/`d1297a73` baseline (`tut24 ≤ 0.2025 s/movie`, `r12 ≤ 0.306 s/movie`) with zero scientific change (all 30 reference movies within `max |Δu_f0| ≤ 1e-3 px`, DW/noDW `relRMSE ≤ 1e-4`, identical defect counts, defaults unchanged).
+
+**Outcome:** Verified **1.32–1.47×** end-to-end speedup on batches (**1.47×** on `r12` [best `1.59×`], **1.32–1.35×** on `tut24`, **1.37×** on `r4`, **1.19–1.20×** on single movies), **1.22×–1.57× faster than `v1`** on all multi-movie batches (`tut24`, `r4`, `r12`), and **33–38% lower peak VRAM** (`9.5–15.4 GiB`, down from `15.1–23.1 GiB`), at `~1e-7` numerical parity. Full `2×` end-to-end is blocked by A100 cuFFT and fixed startup/drain floors under unmodified algorithms and defaults (quantified in Section 6.5).
+
+### 6.1 Quiet-Host Paired 3-Way Timing (v2 baseline vs v2 optimized vs `v1`)
+
+**Conditions:** `4GPUs` (AMD EPYC 7452, A100-PCIE-80GB), `CUDA_VISIBLE_DEVICES=0`, `taskset -c 0-23`, `OPENBLAS_NUM_THREADS=1`, serialized with `flock /tmp/motioncorr-gpu0-correctness.lock`. Coordinated quiet window (`QUIET_REQUEST`): GPUs 1–3 at `0%` utilization across all rounds; 1-minute load `3.5–6.3`. Protocol: 1 warm-up + 5 rotating 3-way rounds (`new`, `base` = `final_timing/repo`, `v1` = `031ccc93`), full CLI subprocess wall time including disk reads, compute, and MRC/JSON writes.
+
+| Workload | Movies | v2 baseline med [min–max] | **v2 optimized med [min–max]** | Speedup vs v2 base | `v1` (`031ccc93`) med | Speedup vs `v1` | Peak VRAM (base → **new**) | 1m load |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`tut24`** `3710×3838×24` TIFF+gain | 24 | 0.3958 s/m [0.3896–0.4090] | **0.3003 s/m** [0.2962–0.3031] | **1.32×** | 0.3665 s/m | **1.22×** | 16,547 → **10,941 MiB** (-33.9%) | 5.2–6.3 |
+| **`r12`** `4096×4096×40` MRCS | 12 | 0.5868 s/m [0.5752–0.5889] | **0.3982 s/m** [0.3697–0.4136] | **1.47×** | 0.6235 s/m | **1.57×** | 23,145 → **15,407 MiB** (-33.4%) | 4.7–6.1 |
+| **`r4`** `4096×4096×40` MRCS | 4 | 0.8445 s/m [0.8181–0.8621] | **0.6155 s/m** [0.6084–0.6268] | **1.37×** | 0.7305 s/m | **1.19×** | 23,043 → **15,305 MiB** (-33.6%) | 3.5–4.7 |
+| **`tut1`** single TIFF+gain | 1 | 1.6542 s [1.6468–1.7108] | **1.3904 s** [1.3840–1.4223] | **1.19×** | 1.0210 s | 0.73× | 15,061 → **9,457 MiB** (-37.2%) | 4.1–5.1 |
+| **`r1`** single 4K×40 MRCS | 1 | 1.7532 s [1.7282–1.7810] | **1.4557 s** [1.3926–1.4617] | **1.20×** | 1.2242 s | 0.84× | 20,471 → **12,733 MiB** (-37.8%) | 3.5–4.3 |
+
+Total batch medians:
+- `tut24`: **7.207 s** vs `9.500 s` v2 baseline (`8.797 s` `v1`).
+- `r12`: **4.778 s** (best `4.436 s`) vs `7.041 s` v2 baseline (`7.482 s` `v1`).
+- `r4`: **2.462 s** vs `3.378 s` v2 baseline (`2.922 s` `v1`).
+
+### 6.2 Before / After Per-Stage Profile (Quiet Host, Median Run)
+
+Because Stage 3 now uses asynchronous D2H (`ngmc_session_stage3_reconstruct_pinned_ex(..., async_d2h=1)`) and returns immediately after enqueueing kernels on `s->stream`, Movie $n$'s Stage 3 GPU kernels finish concurrently with Movie $n+1$'s `finish_async_load` / Stage 0 start (shifting apparent wall time from `s3` into `up`/`s0` while reducing total steady-state wall time). Comparing combined `up + s0 + s3` and individual `s1`/`s2` medians:
+
+| Workload | Metric | v2 baseline | **v2 optimized** | Delta |
+|---|---|---:|---:|---:|
+| **`tut24`** (24 movies) | First movie wall | 728 ms | **594 ms** | -134 ms (-18%) |
+| | Steady-state loop wall/movie | 305.0 ms | **243.9 ms** | -61.1 ms (-20%) |
+| | `up + s0 + s3` (async-overlapped) | 125.7 ms (`9.5+25.2+91.0`) | **110.4 ms** (`84.1+22.4+3.9`) | -15.3 ms |
+| | Stage 1 (`stage1_weights`) | 75.8 ms | **67.1 ms** | -8.7 ms |
+| | Stage 2 (`stage2_solver`) | 95.8 ms | **59.3 ms** | **-36.5 ms (-38%)** |
+| | Outside-loop (`startup + drain + teardown`) | 1,170 ms | **855 ms** | **-315 ms (-27%)** |
+| **`r12`** (12 movies) | First movie wall | 920 ms | **622 ms** | **-298 ms (-32%)** |
+| | Steady-state loop wall/movie | 472.6 ms | **298.0 ms** | **-174.6 ms (-37%)** |
+| | `up + s0 + s3` (async-overlapped) | 172.0 ms (`2.5+26.3+143.2`) | **134.5 ms** (`59.6+68.4+6.5`) | **-37.5 ms** |
+| | Stage 1 (`stage1_weights`) | 100.1 ms | **81.3 ms** | **-18.8 ms (-19%)** |
+| | Stage 2 (`stage2_solver`) | 188.4 ms | **74.0 ms** | **-114.4 ms (-61%)** |
+| | Outside-loop (`startup + drain + teardown`) | 975 ms | **905 ms** | -70 ms |
+
+### 6.3 Optimizations Shipped
+
+1. **Stage 2 GPU/CPU Solver (`stage2_solver.py`, `resident_session.cuh`, `nextgen_mc_cuda.cu`, `wrapper.py`):**
+   - GPU-resident basis evaluation (`k_stage2_eval_u_wt`) and gradient projection (`k_stage2_proj_grad`), plus split line-search (`stage2_eval_obj_theta` / `stage2_finish_grad_theta`) that skips gradient computation on all rejected backtracking trials and skips LOO score computation except once per outer round.
+   - Precomputed active-$k$ temporal Fisher blocks `_compute_K_blocks` (reused across outer rounds), cached prior blocks (`_PRIOR_CACHE`) with block-diagonal whitening via direct F-order LAPACK `dtrtrs`, fast broadcast Kronecker assembly (eliminating `np.kron` overhead), direct F-order LAPACK `dpotrf` + `dpotrs` Newton solve, F-order `dpotrf` + `dtrtri` MacKay EB, and `dpotrf` + `dpotri` Laplace covariance.
+2. **Stage 1 (`stage1_weights.py`, `resident_session.cuh`, `nextgen_mc_cuda.cu`):**
+   - Eliminated `k_copy_sub_mean_batch` + `d_fp_buf` (~800 MiB VRAM) by running fixed-pattern `cufftExecR2C` directly on `d_frames` (DC $k=0$ is zeroed by Wiener solve); 1D separable fp64 phase tables (`k_fp_build_phase_1d` + `k_fp_accum_batch_sep`); vectorized `float4` tile mean (`k_tile_mean_2d`) and tile extraction (`k_extract_windowed_tiles_fp_vec4`); exact-divisor `batch_cap` (`15` for 225 tiles, `16` for 144 tiles, saving 600 wasted `512×512` FFTs on `r12` and ~2–3 GiB VRAM); cached `_make_dose_amp` and `_finalize_fisher_weights` invariants.
+3. **Stage 3 (`stage3_reconstruct.py`, `resident_session.cuh`, `nextgen_mc_cuda.cu`, `wrapper.py`):**
+   - Pre-normalized `d_s3_H_norm` (`k_stage3_build_hnorm`), 1D separable phase tables (`k_stage3_build_phase_1d` + `k_stage3_combine_fourier_sep_pure`), vectorized 4-float/thread tile extraction (`k_stage3_extract_tiles_vec4`), exact-divisor `batch_cap` (`27` for 729 tiles, `32` for 576 tiles, cutting ~3.5 GiB VRAM), cached `d_s3_wsum` (skips 1/3 of overlap-add `atomicAdd`s after Movie 0), cached B-spline `Phi_s` for Stage 3 tile centers, 65×65 coverage grid, and intra-tile spread check.
+   - Asynchronous Stage 3 D2H (`d2h_stream` + `d2h_thread` + dedicated `d2h_memcpy_pool` eliminating `FastMemcpyPool` mutex contention with H2D).
+4. **Pipeline, Startup & Teardown (`cli.py`, `nextgen_mc_cuda.cu`):**
+   - Overlapped CUDA device context initialization (`_preinit_cuda_device`) with `numpy`/`scipy`/`io`/`pipeline` imports (`-180 ms` startup).
+   - Started Movie $n+1$ direct-fd MRC async H2D immediately before Stage 0 (guarded by `s3_compute_done_ev`) and moved `finish_async_load` hot-pixel cleaning/stats onto `h2d_stream`.
+   - Parallelized per-movie MRC writes (`_DW.mrc`, `.mrc`, `_coverage.mrc`) across a 6-worker `writer_pool`, hid `ingest_pool.close()` during the final movie's compute, and overlapped `session.release_gpu()` with the final movie's parallel disk writes.
+
+### 6.4 Numerical Parity vs Run-to-Run Floor & Unit Tests
+
+Measured on all 24 tutorial movies (`tut24`) and all 6 realistic 4K×40 fixtures (`r6`) against unmodified `79e233a6` reference outputs:
+
+| Suite | Comparison | `max \|Δu_f0\|` (gate `≤ 1e-3 px`) | `med \|Δu_f0\|` | DW `max relRMSE` (gate `≤ 1e-4`) | noDW `max relRMSE` (gate `≤ 1e-4`) | Defect mismatch | Result |
+|---|---|---:|---:|---:|---:|---:|---|
+| `tut24` (24 movies) | Run-to-run floor (`79e233a6` vs itself) | 0.000e+00 px | 0.000e+00 px | 1.991e-8 | 1.980e-8 | 0 | Floor |
+| `tut24` (24 movies) | **Optimized vs `79e233a6`** | **2.039e-6 px** | 1.527e-7 px | **1.127e-7** | **1.155e-7** | **0** | **PASS** |
+| `r6` (6 fixtures) | Run-to-run floor (`79e233a6` vs itself) | 0.000e+00 px | 0.000e+00 px | 1.960e-8 | 1.957e-8 | 0 | Floor |
+| `r6` (6 fixtures) | **Optimized vs `79e233a6`** | **3.929e-7 px** | 1.261e-7 px | **1.002e-7** | **9.617e-8** | **0** | **PASS** |
+
+- **Unit tests:** **42/42 PASS (0 skipped)** on `4GPUs` GPU 0 (`python3 -m unittest discover -s research/nextgen_mc/tests -v`, 13.4 s), including 3 new discriminating tests covering GPU-resident Stage 2 theta/split eval vs CPU fp64 oracle, Stage 1 separable fixed-pattern + vec4 tiles vs CPU, and Stage 3 vec4 + separable combine + async D2H + `release_gpu` vs synchronous reference.
+
+### 6.5 Remaining Bottlenecks (What Blocks 2× Under Fixed Algorithms & Gates)
+
+1. **Pure A100 cuFFT + HBM floor (`~160 ms/m` on `tut24`, `~202 ms/m` on `r12`):**
+   - On `r12` (`4096²×40`), Stage 3 executes `729 × 40 = 29,160` fp32 `384×384` R2C FFTs (`60.5 ms` in cuFFT alone; 5.76× area overlap = 17.2 GB) plus `extract_vec4` + `combine` + `C2R` + `overlap` (`~40 ms`, total `~100 ms`), Stage 1 executes `4096²×40` fixed-pattern (`~16 ms`) + `225 × 40 = 9,000` `512×512` R2C FFTs + mean/extract/crop (`~60 ms`), and Stage 0 takes `~26 ms`. Pure GPU compute before Stage 2 is already `~202 ms/m`.
+   - On `tut24` (`3710×3838×24`), `3710 = 2×5×7×53` and `3838 = 2×19×101` (and Stage 0 `ds=4` `926×958` has primes `463` and `479`), forcing cuFFT Bluestein paths in Stage 0 (`~25 ms`) and Stage 1 fixed-pattern (`~25 ms`), plus Stage 1 tiles (`~38 ms`) and Stage 3 (`~72 ms`) = `~160 ms/m` pure GPU compute before Stage 2 (`~59 ms/m`).
+   - Microbenchmarks of `cufftXtSetCallback` (242 ms vs 110 ms separate) and custom radix-2 shared-memory fused FFTs (216 ms vs 142 ms) were slower than cuFFT's radix-8/16 SASS. FP16 cuFFT would breach the `1e-4` DW relRMSE gate.
+2. **Stage 2 active-$k$ HBM bandwidth + single-thread LAPACK (`59–74 ms/m`):**
+   - GPU likelihood/gradient evaluations (`~24–29 ms/m`) are HBM-bandwidth bound reading `d_F_act`; switching phase computation from `__sincosf` to separable 1D `sincosf` did not speed up the kernel and shifted 1 knife-edge movie (`20170629_00029`, `du = 3.37e-3 px`), so it was rejected. CPU linear algebra (`dpotrf`/`dtrtri`/`dpotrs`/Hessian/K-blocks under `OPENBLAS_NUM_THREADS=1`) accounts for `~28 ms/m`.
+3. **Fixed per-process startup, cuFFT plan compilation, and 3-MRC drain (`~0.85–0.91 s` + `~0.35 s` Movie 0 plan creation):**
+   - Amortized over 12 movies (`r12`), fixed overhead is `~100 ms/m`; over 24 movies (`tut24`), `~50 ms/m`. Reaching `2×` E2E (`0.2025 s/m` on `tut24`, `0.306 s/m` on `r12`) would require algorithmic changes outside the parity/defaults constraint: e.g. padding Bluestein FFT dimensions to smooth sizes, increasing Stage 3 tile stride / reducing overlap, persistent daemon mode to amortize Python/CUDA/cuFFT-plan startup, or FP16/mixed-precision Stage 3 FFTs.
+
+### 6.6 Stage 0 GPU Adaptive Temporal Pooling on K3 (#328)
 
 PR #326 added adaptive temporal pooling to Stage 0 (`research/nextgen_mc/stage0_global.py`) to recover low-SNR K3 capture when the initial pairwise graph fails its consistency check (`residual > 2 * ds`). In #326, pooled pairwise correlations fell back to NumPy on CPU (`~3.5 s/movie` in Stage 0, `4.02 s/movie` end-to-end on EMPIAR-10579 K3 movies).
 
-This branch (`perf/v2-stage0-pool-gpu-20261220`, branched from `eval/dataset2-20261220` and kept independent of PR #327) moves temporal pooling onto the GPU inside `MovieGPUSession` via `k_temporal_pool_frames` and `ngmc_session_stage0_pairwise_pooled` (averaging resident `d_s0_ds` into a separate `d_s0_pool` buffer so full-frame fine LOO refinement is preserved, computing the exact passband whitening median across all pooled groups, and fixing a tail-block `__syncthreads()` bug in `k_s0_build_bp`). Non-pooled datasets (tutorial, DEV/TEST census) never trigger pooling and remain on the unchanged unpooled path.
+#328 (`perf/v2-stage0-pool-gpu-20261220`, branched from #326 and independent of #327) moves temporal pooling onto the GPU inside `MovieGPUSession` via `k_temporal_pool_frames` and `ngmc_session_stage0_pairwise_pooled` (averaging resident `d_s0_ds` into a separate `d_s0_pool` buffer so full-frame fine LOO refinement is preserved, computing the exact passband whitening median across all pooled groups, and fixing a tail-block `__syncthreads()` bug in `k_s0_build_bp`). Non-pooled datasets (tutorial, DEV/TEST census) never trigger pooling and remain on the unchanged unpooled path.
 
-### Quiet-Window 3-Way Timing (8 × EMPIAR-10579 K3 `2046×2880×76` MRCS)
+#### Quiet-window 3-way timing (8 × EMPIAR-10579 K3 `2046×2880×76` MRCS)
 
 Measured on `4GPUs` (`CUDA_VISIBLE_DEVICES=0`, `taskset -c 0-23`, `OPENBLAS_NUM_THREADS=1`, `flock /tmp/motioncorr-gpu0-correctness.lock`, GPUs 1–3 at `0%` throughout, 1-minute load `2.04–11.09` settling to `2.04–3.91` in rounds 4–5). Protocol: 1 warm-up + 5 paired rotating rounds across 8 distinct K3 movies spanning all three triggered group sizes (`3× group=4`, `2× group=8`, `3× group=16`).
 
@@ -135,11 +226,9 @@ Measured on `4GPUs` (`CUDA_VISIBLE_DEVICES=0`, `taskset -c 0-23`, `OPENBLAS_NUM_
 | `v1` (`031ccc93`) | 0.8418 [0.8264–0.8970] (0.0453) | — | 4.78× | 1.000× | 4,363 MiB |
 | **GPU pooled (`perf/v2-stage0-pool-gpu-20261220`)** | **0.6494** [0.6298–0.6700] (0.0253) | **58.8** | **6.19×** (**60.1×** Stage 0) | **0.771×** (**1.30×** faster, 5/5 wins) | 21,857 MiB |
 
-### Parity & Tests
+#### Parity and tests
 
 - **K3 run-to-run floor (`#326` run1 vs run2, n=8):** `max |Δu_f0| = 0.000e+00 px`, `DW relRMSE = 1.51e-8`, `noDW relRMSE = 1.50e-8`, `group_mismatch = 0`.
 - **K3 GPU pooled vs frozen `#326` (`dataset2/arms/v2_capture_fix`, n=8):** `max |Δu_f0| = 2.29e-7 px` (gate `≤ 1e-3 px`), `DW relRMSE = 8.65e-8` (gate `≤ 1e-4`), `noDW relRMSE = 8.99e-8` (gate `≤ 1e-4`), `8/8` identical `stage0_temporal_group_size` (`4, 4, 4, 8, 8, 16, 16, 16`).
 - **Tutorial no-trigger parity (`tut24` vs `#326`, n=24):** `0/24` pooling triggers, `max |Δu_f0| = 0.000e+00 px`, `DW relRMSE = 2.00e-8`, `noDW relRMSE = 1.99e-8`, identical defect stats.
 - **Unit tests:** `45/45` passed (`0` skipped) on GPU 0, including the new `test_low_dose_many_frame_known_motion_gpu_matches_cpu` test using the `#319` low-dose real-drift fixture (verifying zero CPU fallback and GPU-vs-CPU parity).
-3. **Peak GPU VRAM:** Double-buffered `d_frames_bank[2]` + resident tile/reconstruction buffers peak at `16.5 GiB` (tutorial) and `23.2 GiB` (4K×40) vs `v1`'s `3.4–6.1 GiB`. Fits comfortably on 80 GB A100 and 24+ GB GPUs; for 12–16 GB GPUs, a single-bank flag (`enable_prefetch=False` / single `d_frames_bank`) would cut 4K×40 VRAM by `2.68 GiB` and reducing Stage 1/3 batch caps would cut another `6–8 GiB`.
-4. **Shared-host measurement noise:** All runs were collected under active multi-tenant load (`load 16–25.6`, GPUs 1/3 up to 100%). Interleaved A/B pairing controls for drift, but quiet-window re-measurement is recommended before publishing final production throughput numbers.

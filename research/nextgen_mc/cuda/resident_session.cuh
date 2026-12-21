@@ -1482,9 +1482,421 @@ __global__ void k_stage2_build_Z_fast(
     }
 }
 
+// Compute u_wt (W, N, 2) on GPU from theta (2*(ng + Ms*Rt)), Q (N, ng), Psi (N, Rt), Phi_s (W, Ms)
+__global__ void k_stage2_eval_u_wt(
+    const double* __restrict__ theta,
+    const double* __restrict__ Q,     // (N, ng)
+    const double* __restrict__ Psi,   // (N, Rt)
+    const double* __restrict__ Phi_s, // (W, Ms)
+    double* __restrict__ u_wt,        // (W, N, 2)
+    int W, int N, int ng, int Ms, int Rt
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= W * N) return;
+    int w = idx / N;
+    int t = idx - w * N;
+    int na = ng + Ms * Rt;
+    const double* qt = Q + (size_t)t * ng;
+    const double* pt = Psi + (size_t)t * Rt;
+    const double* phiw = Phi_s + (size_t)w * Ms;
+
+    for (int axis = 0; axis < 2; ++axis) {
+        const double* th_g = theta + (size_t)axis * na;
+        const double* th_l = th_g + ng;
+        double val = 0.0;
+        for (int j = 0; j < ng; ++j) val += qt[j] * th_g[j];
+        for (int m = 0; m < Ms; ++m) {
+            double pm = phiw[m];
+            const double* lm = th_l + (size_t)m * Rt;
+            double lsum = 0.0;
+            for (int r = 0; r < Rt; ++r) lsum += lm[r] * pt[r];
+            val += pm * lsum;
+        }
+        u_wt[(size_t)idx * 2 + axis] = val;
+    }
+}
+
+// Fast Stage 2 gradient (+ optional scores) kernel: skips score accumulation when need_scores == 0.
+__global__ void k_stage2_grad_fast(
+    const cufftComplex* __restrict__ F,
+    const float* __restrict__ kx_arr,
+    const float* __restrict__ ky_arr,
+    const float* __restrict__ dose_amp,
+    const float* __restrict__ W_eff,
+    const double* __restrict__ u_wt,
+    const double* __restrict__ rho_wt,
+    const float2* __restrict__ Z_in,
+    double* __restrict__ grad_u,
+    double* __restrict__ scores_wt, // NULL if !need_scores
+    int n_tiles, int n_frames, int n_k, int need_scores
+) {
+    int wt = blockIdx.x;
+    int w = wt / n_frames;
+    int t = wt - w * n_frames;
+    if (w >= n_tiles) return;
+
+    float ux_f = (float)u_wt[(size_t)wt * 2];
+    float uy_f = (float)u_wt[(size_t)wt * 2 + 1];
+    double r = rho_wt[wt];
+
+    const cufftComplex* Fwt = F + ((size_t)w * n_frames + t) * n_k;
+    const float* a_t = dose_amp + (size_t)t * n_k;
+    const float2* Zw = Z_in + (size_t)w * n_k;
+
+    double gx = 0.0;
+    double gy = 0.0;
+    double sc = 0.0;
+    const double neg_4pi = -4.0 * M_PI;
+    const float two_pi = (float)(2.0 * M_PI);
+
+    for (int k = threadIdx.x; k < n_k; k += blockDim.x) {
+        float kx = kx_arr[k];
+        float ky = ky_arr[k];
+        float ph = two_pi * (kx * ux_f + ky * uy_f);
+        float s, c;
+        __sincosf(ph, &s, &c);
+        double scale = r * (double)a_t[k];
+        cufftComplex fv = Fwt[k];
+        double gr = scale * ((double)fv.x * (double)c - (double)fv.y * (double)s);
+        double gi = scale * ((double)fv.x * (double)s + (double)fv.y * (double)c);
+        float2 zv = Zw[k];
+        double zr = (double)zv.x;
+        double zi = (double)zv.y;
+
+        double prod_im = gi * zr - gr * zi;
+        double w_val = (double)W_eff[k];
+        double w_im = neg_4pi * w_val * prod_im;
+        gx += w_im * (double)kx;
+        gy += w_im * (double)ky;
+        if (need_scores) {
+            double prod_re = gr * zr + gi * zi;
+            sc += w_val * (prod_re - (gr * gr + gi * gi));
+        }
+    }
+
+    __shared__ double sh[32];
+    double sum_gx = block_reduce_sum(gx, sh);
+    __syncthreads();
+    double sum_gy = block_reduce_sum(gy, sh);
+    if (threadIdx.x == 0) {
+        grad_u[(size_t)wt * 2] = sum_gx;
+        grad_u[(size_t)wt * 2 + 1] = sum_gy;
+    }
+    if (need_scores) {
+        __syncthreads();
+        double sum_sc = block_reduce_sum(sc, sh);
+        if (threadIdx.x == 0) {
+            scores_wt[wt] = sum_sc;
+        }
+    }
+}
+
+// 1D separable phase tables for fixed-pattern accumulation (eliminates 99.9% of sincos calls)
+__global__ void k_fp_build_phase_1d(
+    const double* __restrict__ shifts, // (B, 2)
+    double2* __restrict__ ex_out,      // (B, nfx)
+    double2* __restrict__ ey_out,      // (B, ny)
+    int B, int ny, int nx, int nfx
+) {
+    int b = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    if (i < nfx) {
+        double kx = (double)i / (double)nx;
+        double ph = 2.0 * M_PI * kx * shifts[2 * b];
+        double s, c;
+        sincos(ph, &s, &c);
+        ex_out[(size_t)b * nfx + i] = make_double2(c, s);
+    }
+    if (i < ny) {
+        int sy = (i < (ny + 1) / 2) ? i : (i - ny);
+        double ky = (double)sy / (double)ny;
+        double ph = 2.0 * M_PI * ky * shifts[2 * b + 1];
+        double s, c;
+        sincos(ph, &s, &c);
+        ey_out[(size_t)b * ny + i] = make_double2(c, s);
+    }
+}
+
+// Separable-phase fixed-pattern accumulator (exact fp64, zero per-pixel trig)
+__global__ void k_fp_accum_batch_sep(
+    const cufftComplex* __restrict__ F_batch, // (B, ny, nfx)
+    const double2* __restrict__ ex_tab,       // (B, nfx)
+    const double2* __restrict__ ey_tab,       // (B, ny)
+    float2* __restrict__ Y_det,
+    float2* __restrict__ Y_aligned,
+    float* __restrict__ P_sum,
+    float2* __restrict__ M_acc,
+    int B, int ny, int nfx
+) {
+    size_t k = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t plane = (size_t)ny * nfx;
+    if (k >= plane) return;
+    int y = (int)(k / nfx);
+    int x = (int)(k - (size_t)y * nfx);
+
+    double yd_r = 0.0, yd_i = 0.0;
+    double ya_r = 0.0, ya_i = 0.0;
+    double ps = 0.0;
+    double mr = 0.0, mi = 0.0;
+
+    for (int b = 0; b < B; ++b) {
+        cufftComplex fv = F_batch[(size_t)b * plane + k];
+        double fr = (double)fv.x;
+        double fi = (double)fv.y;
+        yd_r += fr;
+        yd_i += fi;
+        ps += fr * fr + fi * fi;
+
+        double2 ex = ex_tab[(size_t)b * nfx + x];
+        double2 ey = ey_tab[(size_t)b * ny + y];
+        double c = ex.x * ey.x - ex.y * ey.y;
+        double s = ex.x * ey.y + ex.y * ey.x;
+        ya_r += fr * c - fi * s;
+        ya_i += fr * s + fi * c;
+        mr += c;
+        mi -= s;
+    }
+
+    Y_det[k].x += (float)yd_r;
+    Y_det[k].y += (float)yd_i;
+    Y_aligned[k].x += (float)ya_r;
+    Y_aligned[k].y += (float)ya_i;
+    P_sum[k] += (float)ps;
+    M_acc[k].x += (float)mr;
+    M_acc[k].y += (float)mi;
+}
+
+// Compute b_map mean per tile ONCE (avoids reading b_map N times in k_tile_mean_fp)
+__global__ void k_bmap_tile_mean(
+    const float* __restrict__ b_map,
+    const int* __restrict__ y0s,
+    const int* __restrict__ x0s,
+    double* __restrict__ bmap_means, // (batch_tiles,)
+    int tile_offset, int batch_tiles, int W, int th, int tw
+) {
+    int b = blockIdx.x;
+    if (b >= batch_tiles) return;
+    int y0 = y0s[tile_offset + b];
+    int x0 = x0s[tile_offset + b];
+    double acc = 0.0;
+    for (int dy = threadIdx.y; dy < th; dy += blockDim.y) {
+        const float* row = b_map + (size_t)(y0 + dy) * W + x0;
+        for (int dx = threadIdx.x; dx < tw; dx += blockDim.x) {
+            acc += (double)row[dx];
+        }
+    }
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    acc = warp_reduce_sum(acc);
+    __shared__ double sh[32];
+    if (lane == 0) sh[wid] = acc;
+    __syncthreads();
+    int n_warps = (blockDim.x * blockDim.y + 31) >> 5;
+    double v = (tid < n_warps) ? sh[lane] : 0.0;
+    if (wid == 0) v = warp_reduce_sum(v);
+    if (tid == 0) bmap_means[b] = v / (double)(th * tw);
+}
+
+// 2D-block zero-division tile mean kernel (reads frames only, subtracts precomputed bmap mean)
+__global__ void k_tile_mean_2d(
+    const float* __restrict__ frames,
+    const double* __restrict__ bmap_means, // NULL or (batch_tiles,)
+    const int* __restrict__ y0s,
+    const int* __restrict__ x0s,
+    float* __restrict__ means,             // (batch_tiles * n_frames)
+    int tile_offset, int batch_tiles, int n_frames, int H, int W, int th, int tw
+) {
+    int idx = blockIdx.x;
+    int b = idx / n_frames;
+    int t = idx - b * n_frames;
+    int y0 = y0s[tile_offset + b];
+    int x0 = x0s[tile_offset + b];
+    const float* frame = frames + (size_t)t * H * W;
+    double acc = 0.0;
+    if (((tw & 3) == 0) && (((uintptr_t)(frame + (size_t)y0 * W + x0) & 15) == 0) && ((W & 3) == 0)) {
+        int tw4 = tw >> 2;
+        for (int dy = threadIdx.y; dy < th; dy += blockDim.y) {
+            const float4* row4 = reinterpret_cast<const float4*>(frame + (size_t)(y0 + dy) * W + x0);
+            for (int dx4 = threadIdx.x; dx4 < tw4; dx4 += blockDim.x) {
+                float4 v4 = row4[dx4];
+                acc += (double)v4.x + (double)v4.y + (double)v4.z + (double)v4.w;
+            }
+        }
+    } else {
+        for (int dy = threadIdx.y; dy < th; dy += blockDim.y) {
+            const float* row = frame + (size_t)(y0 + dy) * W + x0;
+            for (int dx = threadIdx.x; dx < tw; dx += blockDim.x) {
+                acc += (double)__ldg(row + dx);
+            }
+        }
+    }
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    acc = warp_reduce_sum(acc);
+    __shared__ double sh[32];
+    if (lane == 0) sh[wid] = acc;
+    __syncthreads();
+    int n_warps = (blockDim.x * blockDim.y + 31) >> 5;
+    double v = (tid < n_warps) ? sh[lane] : 0.0;
+    if (wid == 0) v = warp_reduce_sum(v);
+    if (tid == 0) {
+        double m = v / (double)(th * tw);
+        if (bmap_means != nullptr) m -= bmap_means[b];
+        means[idx] = (float)m;
+    }
+}
+
+// Project grad_u (W, N, 2) -> grad_theta (2*(ng + Ms*Rt)) on GPU
+__global__ void k_stage2_proj_grad(
+    const double* __restrict__ grad_u, // (W, N, 2)
+    const double* __restrict__ Q,      // (N, ng)
+    const double* __restrict__ Psi,    // (N, Rt)
+    const double* __restrict__ Phi_s,  // (W, Ms)
+    double* __restrict__ grad_theta,   // (2*na)
+    int W, int N, int ng, int Ms, int Rt
+) {
+    int p = blockIdx.x;
+    int na = ng + Ms * Rt;
+    if (p >= 2 * na) return;
+    int axis = (p < na) ? 0 : 1;
+    int lp = (p < na) ? p : (p - na);
+
+    double acc = 0.0;
+    if (lp < ng) {
+        // Global param j = lp: sum_{w, t} Q[t, j] * grad_u[w, t, axis]
+        int total = W * N;
+        for (int i = threadIdx.x; i < total; i += blockDim.x) {
+            int t = i % N;
+            acc += Q[(size_t)t * ng + lp] * grad_u[(size_t)i * 2 + axis];
+        }
+    } else {
+        // Local param (m, r): sum_{w, t} Phi_s[w, m] * Psi[t, r] * grad_u[w, t, axis]
+        int lr = lp - ng;
+        int m = lr / Rt;
+        int r = lr - m * Rt;
+        int total = W * N;
+        for (int i = threadIdx.x; i < total; i += blockDim.x) {
+            int w = i / N;
+            int t = i - w * N;
+            acc += Phi_s[(size_t)w * Ms + m] * Psi[(size_t)t * Rt + r] * grad_u[(size_t)i * 2 + axis];
+        }
+    }
+    __shared__ double sh[32];
+    acc = block_reduce_sum(acc, sh);
+    if (threadIdx.x == 0) grad_theta[p] = acc;
+}
+
 // ---------------------------------------------------------------------------
 // Stage 3 optimized Fourier combine + GPU coverage mask + GPU MRC stats
 // ---------------------------------------------------------------------------
+// Precompute normalized H_norm[t, k] = H_dose[t, k] * sqrt(N) / sqrt(sum_s H_dose[s, k]^2 + 1e-12)
+// once per batch so default Stage 3 (use_vel==0 && use_unc==0) skips H2_sum and sqrtf per tile!
+__global__ void k_stage3_build_hnorm(
+    const float* __restrict__ H_dose, // (N, plane)
+    float* __restrict__ H_norm,       // (N, plane)
+    int n_frames, size_t plane
+) {
+    size_t k = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= plane) return;
+    float h2 = 0.0f;
+    for (int t = 0; t < n_frames; ++t) {
+        float h = H_dose[(size_t)t * plane + k];
+        h2 += h * h;
+    }
+    float norm = sqrtf((float)n_frames) / sqrtf(h2 + 1e-12f);
+    for (int t = 0; t < n_frames; ++t) {
+        H_norm[(size_t)t * plane + k] = H_dose[(size_t)t * plane + k] * norm;
+    }
+}
+
+// 1D separable Hermitian-exact phase tables for Stage 3 (eliminates 2B+ trig calls per movie!)
+__global__ void k_stage3_build_phase_1d(
+    const float* __restrict__ u_frac, // (B, N, 2)
+    float2* __restrict__ mx_out,      // (B*N, nfx)
+    float2* __restrict__ my_out,      // (B*N, fft_size)
+    int bn, int fft_size, int nfx
+) {
+    int bt = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bt >= bn) return;
+    const float two_pi = 2.0f * (float)M_PI;
+    if (i < nfx) {
+        float ux = u_frac[2 * bt];
+        float c, s;
+        if (i == nfx - 1) {
+            c = cosf((float)M_PI * ux);
+            s = 0.0f;
+        } else {
+            float kx = (float)i / (float)fft_size;
+            __sincosf(two_pi * kx * ux, &s, &c);
+        }
+        mx_out[(size_t)bt * nfx + i] = make_float2(c, s);
+    }
+    if (i < fft_size) {
+        float uy = u_frac[2 * bt + 1];
+        float c, s;
+        if (i == fft_size / 2) {
+            c = cosf((float)M_PI * uy);
+            s = 0.0f;
+        } else {
+            int sy = (i < fft_size / 2) ? i : (i - fft_size);
+            float ky = (float)sy / (float)fft_size;
+            __sincosf(two_pi * ky * uy, &s, &c);
+        }
+        my_out[(size_t)bt * fft_size + i] = make_float2(c, s);
+    }
+}
+
+// Zero-trig, zero-branch default Stage 3 Fourier combine (use_vel==0 && use_unc==0)
+__global__ void k_stage3_combine_fourier_sep_pure(
+    const cufftComplex* __restrict__ F_stack, // (B, N, fft_size, nfx)
+    const float* __restrict__ H_norm,         // (N, fft_size, nfx) pre-normalized!
+    const float2* __restrict__ mx_tab,        // (B, N, nfx)
+    const float2* __restrict__ my_tab,        // (B, N, fft_size)
+    cufftComplex* __restrict__ F_out_nodw,    // (B, fft_size, nfx)
+    cufftComplex* __restrict__ F_out_dw,      // (B, fft_size, nfx)
+    int batch_tiles, int n_frames, int fft_size, int nfx
+) {
+    int kx_i = blockIdx.x * blockDim.x + threadIdx.x;
+    int ky_i = blockIdx.y;
+    int b = blockIdx.z;
+    if (kx_i >= nfx || ky_i >= fft_size || b >= batch_tiles) return;
+
+    size_t plane = (size_t)fft_size * nfx;
+    size_t k = (size_t)ky_i * nfx + kx_i;
+    size_t out_idx = (size_t)b * plane + k;
+
+    float nodw_re = 0.0f, nodw_im = 0.0f;
+    float dw_re = 0.0f, dw_im = 0.0f;
+
+    size_t bt_base = (size_t)b * n_frames;
+    for (int t = 0; t < n_frames; ++t) {
+        size_t bt = bt_base + t;
+        float2 mx = mx_tab[bt * nfx + kx_i];
+        float2 my = my_tab[bt * fft_size + ky_i];
+        float c = mx.x * my.x - mx.y * my.y;
+        float s = mx.y * my.x + mx.x * my.y;
+        cufftComplex fv = F_stack[bt * plane + k];
+        float sr = fv.x * c - fv.y * s;
+        float si = fv.x * s + fv.y * c;
+
+        nodw_re += sr;
+        nodw_im += si;
+
+        float H = H_norm[(size_t)t * plane + k];
+        dw_re += H * sr;
+        dw_im += H * si;
+    }
+
+    F_out_nodw[out_idx].x = nodw_re;
+    F_out_nodw[out_idx].y = nodw_im;
+    F_out_dw[out_idx].x = dw_re;
+    F_out_dw[out_idx].y = dw_im;
+}
+
 __global__ void k_stage3_combine_fourier_fast(
     const cufftComplex* __restrict__ F_stack, // (B, N, fft_size, nfx)
     const float* __restrict__ H_dose,         // (N, fft_size, nfx)
@@ -1883,8 +2295,27 @@ struct MovieGPUSession {
     int W = 0;
     cudaStream_t stream = nullptr;
     cudaStream_t h2d_stream = nullptr;
+    cudaStream_t d2h_stream = nullptr;
+    cudaEvent_t  s3_compute_done_ev = nullptr;
+    bool         s3_ev_recorded = false;
     ngmc_res::CufftPlanCache plans;
     ngmc_res::FastMemcpyPool memcpy_pool{4};
+    ngmc_res::FastMemcpyPool d2h_memcpy_pool{4};
+
+    // Async Stage 3 D2H worker state
+    std::thread                  d2h_thread;
+    std::mutex                   d2h_m;
+    std::condition_variable      d2h_cv;
+    bool                         d2h_stop = false;
+    bool                         d2h_busy = false;
+    int                          d2h_rc = 0;
+    float*                       d2h_p_nodw = nullptr;
+    float*                       d2h_p_dw = nullptr;
+    float*                       d2h_p_cov = nullptr;
+    size_t                       d2h_img_pix = 0;
+    float                        d2h_stats_nodw[4] = {0, 0, 0, 0};
+    float                        d2h_stats_dw[4] = {0, 0, 0, 0};
+    float                        d2h_stats_cov[4] = {0, 0, 0, 0};
 
     // Double-buffered resident movie banks (for overlapping Movie n+1 H2D with Movie n Stage 3!)
     ngmc_res::DeviceBuf<uint8_t> d_raw;
@@ -1974,6 +2405,8 @@ struct MovieGPUSession {
     ngmc_res::DeviceBuf<float2>       d_fp_M;
     ngmc_res::DeviceBuf<float>        d_fp_P;
     ngmc_res::DeviceBuf<double>       d_fp_sh;
+    ngmc_res::DeviceBuf<double2>      d_fp_ex;
+    ngmc_res::DeviceBuf<double2>      d_fp_ey;
     ngmc_res::DeviceBuf<float>        d_bmap;
     bool has_resident_bmap = false;
 
@@ -1982,6 +2415,7 @@ struct MovieGPUSession {
     ngmc_res::DeviceBuf<float>        d_s1_win;
     ngmc_res::DeviceBuf<int>          d_s1_ky_idx;
     ngmc_res::DeviceBuf<int>          d_s1_kx_idx;
+    ngmc_res::DeviceBuf<double>       d_s1_bmap_means;
     ngmc_res::DeviceBuf<float>        d_s1_means;
     ngmc_res::DeviceBuf<float>        d_s1_tiles;
     ngmc_res::DeviceBuf<cufftComplex> d_s1_F_full;
@@ -2018,16 +2452,29 @@ struct MovieGPUSession {
     ngmc_res::PinnedBuf<double> h_s2_u;
     ngmc_res::PinnedBuf<double> h_s2_rho;
     ngmc_res::PinnedBuf<double> h_s2_out; // [1 + 3*W*N] packed: obj, grad_u, scores
+    // Stage 2 GPU-resident basis & theta projection buffers
+    ngmc_res::DeviceBuf<double> d_s2_Q;
+    ngmc_res::DeviceBuf<double> d_s2_Psi;
+    ngmc_res::DeviceBuf<double> d_s2_Phi_s;
+    ngmc_res::DeviceBuf<double> d_s2_theta;
+    ngmc_res::DeviceBuf<double> d_s2_grad_theta;
+    ngmc_res::PinnedBuf<double> h_s2_theta;
+    ngmc_res::PinnedBuf<double> h_s2_gt_out; // [1 + P]
+    int s2_ng = 0, s2_Ms = 0, s2_Rt = 0;
 
     // Stage 3 resident buffers
     ngmc_res::DeviceBuf<int>          d_s3_c0y;
     ngmc_res::DeviceBuf<int>          d_s3_c0x;
     ngmc_res::DeviceBuf<float>        d_s3_syn;
     ngmc_res::DeviceBuf<float>        d_s3_H_dose;
+    ngmc_res::DeviceBuf<float>        d_s3_H_norm;
+    ngmc_res::DeviceBuf<float2>       d_s3_mx;
+    ngmc_res::DeviceBuf<float2>       d_s3_my;
     int s3_hdose_nf = 0, s3_hdose_fft = 0;
     ngmc_res::DeviceBuf<float>        d_s3_out_nodw;
     ngmc_res::DeviceBuf<float>        d_s3_out_dw;
     ngmc_res::DeviceBuf<float>        d_s3_wsum;
+    int s3_wsum_H = 0, s3_wsum_W = 0, s3_wsum_fft = 0, s3_wsum_pad = 0, s3_wsum_ntiles = 0;
     ngmc_res::DeviceBuf<float>        d_s3_stack;
     ngmc_res::DeviceBuf<cufftComplex> d_s3_F_stack;
     ngmc_res::DeviceBuf<cufftComplex> d_s3_F_nodw;
@@ -2065,6 +2512,143 @@ struct MovieGPUSession {
     ngmc_res::DeviceBuf<int>          d_def_az_coords;
     ngmc_res::DeviceBuf<float>        d_def_tmp_j;
     ngmc_res::DeviceBuf<unsigned long long> d_def_cnts;
+
+    void release_gpu_buffers() {
+        plans.clear();
+        d_raw.release();
+        d_frames_bank[0].release();
+        d_frames_bank[1].release();
+        d_gain.release();
+        d_frame_sums.release();
+        d_frame_means.release();
+        d_mean_img.release();
+        d_diff.release();
+        d_bad_mask.release();
+        d_bad_coords.release();
+        d_bad_count.release();
+        d_hist.release();
+        h_hist.release();
+        d_stat_f64.release();
+        h_stat_f64.release();
+        d_s0_ds.release();
+        d_s0_win.release();
+        d_s0_F.release();
+        d_s0_bp.release();
+        d_s0_bp_max.release();
+        d_s0_pi.release();
+        d_s0_pj.release();
+        d_s0_shifts.release();
+        d_s0_cross.release();
+        d_s0_cc.release();
+        d_s0_dx.release();
+        d_s0_dy.release();
+        d_s0_psr.release();
+        d_s0f_work.release();
+        d_s0f_F_crop.release();
+        d_s0f_ky_idx.release();
+        d_s0f_kx_idx.release();
+        d_s0f_kx.release();
+        d_s0f_ky.release();
+        d_s0f_W_eff.release();
+        d_s0f_W_kx.release();
+        d_s0f_W_ky.release();
+        d_s0f_Z.release();
+        d_s0f_u.release();
+        d_s0f_obj.release();
+        d_s0f_grad.release();
+        d_s0f_S.release();
+        d_s0f_N.release();
+        h_s0f_bounce.release();
+        d_fp_buf.release();
+        d_fp_F.release();
+        d_fp_yd.release();
+        d_fp_ya.release();
+        d_fp_M.release();
+        d_fp_P.release();
+        d_fp_sh.release();
+        d_fp_ex.release();
+        d_fp_ey.release();
+        d_bmap.release();
+        d_s1_y0.release();
+        d_s1_x0.release();
+        d_s1_win.release();
+        d_s1_ky_idx.release();
+        d_s1_kx_idx.release();
+        d_s1_bmap_means.release();
+        d_s1_means.release();
+        d_s1_tiles.release();
+        d_s1_F_full.release();
+        d_s1_gsh.release();
+        d_s1_S.release();
+        d_s1_P.release();
+        d_F_tiles.release();
+        d_kx.release();
+        d_ky.release();
+        d_dose_amp.release();
+        d_W_eff.release();
+        d_s2_act_idx.release();
+        d_F_act.release();
+        d_kx_act.release();
+        d_ky_act.release();
+        d_da_act.release();
+        d_W_act.release();
+        d_Z.release();
+        d_u_wt.release();
+        d_rho_wt.release();
+        d_obj_scalar.release();
+        d_grad_u.release();
+        d_scores_wt.release();
+        h_s2_u.release();
+        h_s2_rho.release();
+        h_s2_out.release();
+        d_s2_Q.release();
+        d_s2_Psi.release();
+        d_s2_Phi_s.release();
+        d_s2_theta.release();
+        d_s2_grad_theta.release();
+        h_s2_theta.release();
+        h_s2_gt_out.release();
+        d_s3_c0y.release();
+        d_s3_c0x.release();
+        d_s3_syn.release();
+        d_s3_H_dose.release();
+        d_s3_H_norm.release();
+        d_s3_mx.release();
+        d_s3_my.release();
+        d_s3_out_nodw.release();
+        d_s3_out_dw.release();
+        d_s3_wsum.release();
+        d_s3_stack.release();
+        d_s3_F_stack.release();
+        d_s3_F_nodw.release();
+        d_s3_F_dw.release();
+        d_s3_t_nodw.release();
+        d_s3_t_dw.release();
+        d_s3_uint.release();
+        d_s3_ufrac.release();
+        d_s3_vel.release();
+        d_s3_cov3.release();
+        d_s3_ugrid.release();
+        d_s3_cov_mask.release();
+        d_s3_mm.release();
+        d_s3_sv.release();
+        h_s3_mm.release();
+        h_s3_sv.release();
+        h_h2d_bounce[0].release();
+        h_h2d_bounce[1].release();
+        h_d2h_bounce[0].release();
+        h_d2h_bounce[1].release();
+        d_def_gain_bad.release();
+        d_def_all_zero.release();
+        d_def_seed_a.release();
+        d_def_seed_b.release();
+        d_def_grown.release();
+        d_def_az_final.release();
+        d_def_next_bad.release();
+        d_def_az_coords.release();
+        d_def_tmp_j.release();
+        d_def_cnts.release();
+    }
 };
 
 #endif // NGMC_RESIDENT_SESSION_CUH_

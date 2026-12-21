@@ -15,10 +15,15 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve, cholesky, eigh, solve_triangular
+from scipy.linalg import cholesky, eigh, solve_triangular
+from scipy.linalg.lapack import dpotrf, dpotri, dpotrs, dtrtri, dtrtrs
 
 from .basis import DisplacementBasis
 from .stage1_weights import Stage1Data
+
+# Small caches for invariant per-batch prior blocks and dose_amp^2
+_PRIOR_CACHE: dict[tuple, tuple] = {}
+_A2_CACHE: dict[tuple, np.ndarray] = {}
 
 
 @dataclass
@@ -107,6 +112,92 @@ def eval_likelihood_and_grad_cpu(
     return obj, grad_u, scores_wt
 
 
+def _compute_K_blocks(
+    n_frames: int,
+    kx: np.ndarray,
+    ky: np.ndarray,
+    dose_amp: np.ndarray,
+    S_cross: np.ndarray,
+    W_eff: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute (N, N) temporal Fisher blocks K_xx, K_xy, K_yy (independent of rho_wt)."""
+    kx2d = kx[None, :]
+    ky2d = ky[:, None]
+    base_w = 8.0 * (np.pi**2) * W_eff * S_cross  # (nky, nkx)
+    bw_flat = base_w.ravel()
+    act = np.nonzero(bw_flat != 0.0)[0]
+    if act.size == 0:
+        z = np.zeros((n_frames, n_frames), dtype=np.float64)
+        return z, z.copy(), z.copy()
+
+    kx_f = np.broadcast_to(kx2d, base_w.shape).ravel()[act]
+    ky_f = np.broadcast_to(ky2d, base_w.shape).ravel()[act]
+    bw_a = bw_flat[act]
+    k_xx = bw_a * kx_f * kx_f
+    k_xy = bw_a * kx_f * ky_f
+    k_yy = bw_a * ky_f * ky_f
+
+    # Fast path when dose_amp is identically 1.0
+    if float(dose_amp.min()) == 1.0 and float(dose_amp.max()) == 1.0:
+        K_xx = np.full((n_frames, n_frames), float(np.sum(k_xx)), dtype=np.float64)
+        K_xy = np.full((n_frames, n_frames), float(np.sum(k_xy)), dtype=np.float64)
+        K_yy = np.full((n_frames, n_frames), float(np.sum(k_yy)), dtype=np.float64)
+    else:
+        a2_key = (id(dose_amp), dose_amp.shape)
+        # Entry holds dose_amp so its id() cannot be reused while cached.
+        hit = _A2_CACHE.get(a2_key)
+        a2_full = hit[1] if hit is not None and hit[0] is dose_amp else None
+        if a2_full is None:
+            a2_full = (dose_amp.astype(np.float64) ** 2).reshape(n_frames, -1)
+            if len(_A2_CACHE) >= 8:
+                _A2_CACHE.clear()
+            _A2_CACHE[a2_key] = (dose_amp, a2_full)
+        a2 = a2_full[:, act]
+        K_xx = (a2 * k_xx[None, :]) @ a2.T  # (N, N)
+        K_xy = (a2 * k_xy[None, :]) @ a2.T
+        K_yy = (a2 * k_yy[None, :]) @ a2.T
+    return K_xx, K_xy, K_yy
+
+
+def _prior_blocks(basis, lambda_global_accel, local_ridge, local_bend):
+    """Cached unit local and global prior precision blocks for one basis."""
+    na = basis.n_axis
+    ng = basis.n_global_axis
+    nl = basis.n_local_axis
+    prior_key = (id(basis), float(lambda_global_accel), float(local_ridge), float(local_bend))
+    # Entries keep the keyed object alive so its id() cannot be reused by
+    # another movie's object while the entry exists; check identity on hit.
+    hit = _PRIOR_CACHE.get(prior_key)
+    if hit is not None and hit[0] is basis:
+        return hit[1]
+    Lambda_glob = basis.build_prior_precision(
+        lambda_global_accel=lambda_global_accel,
+        alpha_local=0.0,
+        local_ridge=local_ridge,
+        local_bend=local_bend,
+    )
+    Lambda_unit_full = basis.build_prior_precision(
+        lambda_global_accel=0.0,
+        alpha_local=1.0,
+        local_ridge=local_ridge,
+        local_bend=local_bend,
+    )
+    glob_idx = np.r_[np.arange(0, ng), np.arange(na, na + ng)]
+    loc_idx = np.r_[np.arange(ng, na), np.arange(na + ng, 2 * na)]
+    L0_loc = Lambda_unit_full[np.ix_(loc_idx, loc_idx)]
+    R_loc_axis = None
+    if nl > 0:
+        try:
+            R_loc_axis = np.asfortranarray(cholesky(L0_loc[:nl, :nl], lower=False))
+        except np.linalg.LinAlgError:
+            R_loc_axis = None
+    blocks = (Lambda_glob, Lambda_unit_full, glob_idx, loc_idx, L0_loc, R_loc_axis)
+    if len(_PRIOR_CACHE) >= 16:
+        _PRIOR_CACHE.clear()
+    _PRIOR_CACHE[prior_key] = (basis, blocks)
+    return blocks
+
+
 def build_fisher_hessian(
     basis: DisplacementBasis,
     Phi_s: np.ndarray,
@@ -116,6 +207,7 @@ def build_fisher_hessian(
     S_cross: np.ndarray,
     W_eff: np.ndarray,
     rho_wt: np.ndarray,
+    precomputed_K: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> np.ndarray:
     """Compute the exact (P, P) coupled Fisher Information Matrix H_FI in fp64.
 
@@ -129,23 +221,10 @@ def build_fisher_hessian(
     n_frames = basis.n_frames
     na = basis.n_axis
 
-    kx2d = kx[None, :]
-    ky2d = ky[:, None]
-    base_w = 8.0 * (np.pi**2) * W_eff * S_cross  # (nky, nkx)
-    k_xx = (base_w * kx2d * kx2d).ravel()
-    k_xy = (base_w * kx2d * ky2d).ravel()
-    k_yy = (base_w * ky2d * ky2d).ravel()
-
-    # a2: (N, n_k) — fast path when dose_amp is identically 1.0 (default align)
-    if float(dose_amp.min()) == 1.0 and float(dose_amp.max()) == 1.0:
-        K_xx = np.full((n_frames, n_frames), float(np.sum(k_xx)), dtype=np.float64)
-        K_xy = np.full((n_frames, n_frames), float(np.sum(k_xy)), dtype=np.float64)
-        K_yy = np.full((n_frames, n_frames), float(np.sum(k_yy)), dtype=np.float64)
+    if precomputed_K is not None:
+        K_xx, K_xy, K_yy = precomputed_K
     else:
-        a2 = (dose_amp.astype(np.float64) ** 2).reshape(n_frames, -1)
-        K_xx = (a2 * k_xx[None, :]) @ a2.T  # (N, N)
-        K_xy = (a2 * k_xy[None, :]) @ a2.T
-        K_yy = (a2 * k_yy[None, :]) @ a2.T
+        K_xx, K_xy, K_yy = _compute_K_blocks(n_frames, kx, ky, dose_amp, S_cross, W_eff)
 
     # Single-axis basis design matrices A[w, t, i] of shape (W, N, na)
     # Build efficiently: global part is identical for all w; local part is Phi_s[w, m] * Psi[t, r]
@@ -169,19 +248,28 @@ def build_fisher_hessian(
         H_gl = np.einsum("m,gr->gmr", s_sum, QFP1).reshape(ng, -1)
         S_gram = (Phi_s * bw2[:, None]).T @ Phi_s  # (Ms, Ms)
         PFP1 = Psi.T @ F1 @ Psi  # (Rt, Rt)
-        H_ll = np.kron(S_gram, PFP1)
+        H_ll = (S_gram[:, None, :, None] * PFP1[None, :, None, :]).reshape(
+            S_gram.shape[0] * PFP1.shape[0], S_gram.shape[1] * PFP1.shape[1]
+        )
 
         if outlier_tiles.size > 0:
-            for w in outlier_tiles.tolist():
-                rw = rho_wt[w]
-                phi_w = Phi_s[w]
+            r_out = rho_wt[outlier_tiles]  # (M, N)
+            phi_out = Phi_s[outlier_tiles]  # (M, Ms)
+            bw2_out = bw2[outlier_tiles]  # (M,)
+            for i in range(outlier_tiles.size):
+                rw = r_out[i]
+                phi_w = phi_out[i]
                 d_w = rw * (K_mat @ rw)
-                dF = np.diag(d_w) - (rw[:, None] * K_mat * rw[None, :]) - bw2[w] * F1
+                dF = -(rw[:, None] * K_mat * rw[None, :]) - bw2_out[i] * F1
+                dF.flat[:: n_frames + 1] += d_w
                 H_gg += Q.T @ dF @ Q
                 QFP_d = Q.T @ dF @ Psi
-                H_gl += np.einsum("m,gr->gmr", phi_w, QFP_d).reshape(ng, -1)
+                H_gl += (phi_w[None, :, None] * QFP_d[:, None, :]).reshape(ng, -1)
                 PFP_d = Psi.T @ dF @ Psi
-                H_ll += np.kron(np.outer(phi_w, phi_w), PFP_d)
+                oo = np.outer(phi_w, phi_w)
+                H_ll += (oo[:, None, :, None] * PFP_d[None, :, None, :]).reshape(
+                    H_ll.shape
+                )
 
         H_blk = np.empty((na, na), dtype=np.float64)
         H_blk[:ng, :ng] = H_gg
@@ -339,12 +427,19 @@ def run_stage2_solver(
 
     # Upload cropped tile spectra to GPU once if CUDA backend is active
     gpu_ctx = None
+    use_gpu_theta = False
     if cuda_backend is not None:
         gpu_ctx = cuda_backend.create_stage2_context(
             stage1.F_tiles, stage1.kx, stage1.ky, stage1.dose_amp, stage1.W_eff
         )
+        if hasattr(cuda_backend, "stage2_eval_theta"):
+            cuda_backend.stage2_set_basis(basis.Q_global, basis.Psi, Phi_s)
+            cuda_backend.stage2_set_rho(rho_wt)
+            use_gpu_theta = True
 
-    def eval_data(theta_cur: np.ndarray, rho_cur: np.ndarray):
+    def eval_data(theta_cur: np.ndarray, rho_cur: np.ndarray, need_scores: bool = False):
+        if use_gpu_theta:
+            return cuda_backend.stage2_eval_theta(theta_cur, need_scores=need_scores)
         u_wt = basis.eval_field_with_phi(
             theta_cur, Phi_s, gauge="centroid"
         ).transpose(1, 0, 2)  # (W, N, 2)
@@ -363,34 +458,20 @@ def run_stage2_solver(
         grad_theta = _project_grad_to_theta(basis, Phi_s, grad_u)
         return obj, grad_theta, scores
 
-    # Precompute unit local & global prior precision blocks (for MacKay Empirical Bayes)
+    # Precompute & cache unit local & global prior precision blocks (for MacKay Empirical Bayes)
     na = basis.n_axis
     ng = basis.n_global_axis
-    Lambda_glob = basis.build_prior_precision(
-        lambda_global_accel=lambda_global_accel,
-        alpha_local=0.0,
-        local_ridge=local_ridge,
-        local_bend=local_bend,
+    nl = basis.n_local_axis
+    Lambda_glob, Lambda_unit_full, glob_idx, loc_idx, L0_loc, R_loc_axis = _prior_blocks(
+        basis, lambda_global_accel, local_ridge, local_bend
     )
-    Lambda_unit_full = basis.build_prior_precision(
-        lambda_global_accel=0.0,
-        alpha_local=1.0,
-        local_ridge=local_ridge,
-        local_bend=local_bend,
-    )
-    glob_idx = np.r_[np.arange(0, ng), np.arange(na, na + ng)]
-    loc_idx = np.r_[np.arange(ng, na), np.arange(na + ng, 2 * na)]
-    L0_loc = Lambda_unit_full[np.ix_(loc_idx, loc_idx)]
-    R_loc = None
-    if len(loc_idx) > 0:
-        try:
-            R_loc = cholesky(L0_loc, lower=False)
-        except np.linalg.LinAlgError:
-            R_loc = None
 
     total_iters = 0
     final_obj = 0.0
     grad_norm = 0.0
+    K_blocks = _compute_K_blocks(
+        n_frames, stage1.kx, stage1.ky, stage1.dose_amp, stage1.S_cross, stage1.W_eff
+    )
     H_fi = build_fisher_hessian(
         basis,
         Phi_s,
@@ -400,13 +481,9 @@ def run_stage2_solver(
         stage1.S_cross,
         stage1.W_eff,
         rho_wt,
+        precomputed_K=K_blocks,
     )
-    Lambda = basis.build_prior_precision(
-        lambda_global_accel=lambda_global_accel,
-        alpha_local=alpha_local,
-        local_ridge=local_ridge,
-        local_bend=local_bend,
-    )
+    Lambda = Lambda_glob + alpha_local * Lambda_unit_full
 
     try:
         n_outer = eb_outer_rounds if (use_empirical_bayes or use_huber_irls) else 1
@@ -422,6 +499,8 @@ def run_stage2_solver(
                 rho_prev = rho_wt
                 rho_wt = _compute_huber_weights(scores_wt) * base_tile_w[:, None]
                 rho_changed = bool(np.max(np.abs(rho_wt - rho_prev)) > 1e-3)
+                if use_gpu_theta:
+                    cuda_backend.stage2_set_rho(rho_wt)
                 H_fi = build_fisher_hessian(
                     basis,
                     Phi_s,
@@ -431,20 +510,22 @@ def run_stage2_solver(
                     stage1.S_cross,
                     stage1.W_eff,
                     rho_wt,
+                    precomputed_K=K_blocks,
                 )
 
             H_total = H_fi + Lambda
             # Slight diagonal floor for numerical stability on zero-signal edge cases
             diag_floor = max(1e-8, 1e-10 * float(np.trace(H_total)) / max(1, basis.n_params))
-            H_solve = H_total + diag_floor * np.eye(basis.n_params)
-            try:
-                cho_H_solve = cho_factor(H_solve, lower=True, check_finite=False)
-            except np.linalg.LinAlgError:
-                cho_H_solve = None
+            H_solve = np.asfortranarray(H_total)
+            H_solve.flat[:: basis.n_params + 1] += diag_floor
+            L_H_solve, info_h = dpotrf(H_solve, lower=1, overwrite_a=0)
+            if info_h != 0:
+                L_H_solve = None
 
             obj_data, g_data, scores_wt = eval_data(theta, rho_wt)
-            obj = obj_data - 0.5 * float(theta @ (Lambda @ theta))
-            grad = g_data - (Lambda @ theta)
+            L_th = Lambda @ theta
+            obj = obj_data - 0.5 * float(theta @ L_th)
+            grad = g_data - L_th
 
             damping = 0.0
             inner_converged = False
@@ -457,8 +538,10 @@ def run_stage2_solver(
                     inner_reason = "grad_tol"
                     final_step_px = 0.0
                     break
-                if damping == 0.0 and cho_H_solve is not None:
-                    step = cho_solve(cho_H_solve, grad, check_finite=False)
+                if damping == 0.0 and L_H_solve is not None:
+                    step, info_s = dpotrs(L_H_solve, grad, lower=1, overwrite_b=0)
+                    if info_s != 0:
+                        step = np.linalg.lstsq(H_solve, grad, rcond=None)[0]
                 else:
                     H_cur = H_solve if damping == 0.0 else (H_solve + damping * np.eye(basis.n_params))
                     try:
@@ -467,29 +550,53 @@ def run_stage2_solver(
                         step = np.linalg.lstsq(H_cur, grad, rcond=None)[0]
 
                 # Guard against huge single-step jumps outside the Fourier phase basin
-                u_step = basis.eval_field_with_phi(step, Phi_s, gauge="centroid")
-                max_u_step = float(np.max(np.hypot(u_step[..., 0], u_step[..., 1])))
+                tgx_s, tlx_s, tgy_s, tly_s = basis.unpack(step)
+                ux_s = (basis.Q_global @ tgx_s)[:, None] + (
+                    basis.Psi @ tlx_s.reshape(basis.n_spatial, basis.n_temporal).T
+                ) @ Phi_s.T
+                uy_s = (basis.Q_global @ tgy_s)[:, None] + (
+                    basis.Psi @ tly_s.reshape(basis.n_spatial, basis.n_temporal).T
+                ) @ Phi_s.T
+                max_u_step = float(np.sqrt(np.max(ux_s * ux_s + uy_s * uy_s)))
                 if max_u_step > 2.5:
                     step *= 2.5 / max_u_step
                     max_u_step = 2.5
 
                 # Backtracking line search on exact objective J(theta)
+                # Precompute L_step = Lambda @ step ONCE per iteration instead of per trial!
+                L_step = Lambda @ step
                 accepted = False
                 ls_alpha = 1.0
                 obj_prev = obj
                 for _ in range(8):
                     theta_try = theta + ls_alpha * step
-                    od_try, gd_try, sc_try = eval_data(theta_try, rho_wt)
-                    obj_try = od_try - 0.5 * float(theta_try @ (Lambda @ theta_try))
-                    if obj_try >= obj - 1e-9:
-                        theta = theta_try
-                        obj = obj_try
-                        grad = gd_try - (Lambda @ theta)
-                        scores_wt = sc_try
-                        accepted = True
-                        damping = max(0.0, damping * 0.25)
-                        total_iters += 1
-                        break
+                    L_th_try = L_th + ls_alpha * L_step
+                    if use_gpu_theta:
+                        od_try = cuda_backend.stage2_eval_obj_theta(theta_try)
+                        obj_try = od_try - 0.5 * float(theta_try @ L_th_try)
+                        if obj_try >= obj - 1e-9:
+                            gd_try, _ = cuda_backend.stage2_finish_grad_theta(need_scores=False)
+                            theta = theta_try
+                            L_th = L_th_try
+                            obj = obj_try
+                            grad = gd_try - L_th
+                            accepted = True
+                            damping = max(0.0, damping * 0.25)
+                            total_iters += 1
+                            break
+                    else:
+                        od_try, gd_try, sc_try = eval_data(theta_try, rho_wt)
+                        obj_try = od_try - 0.5 * float(theta_try @ L_th_try)
+                        if obj_try >= obj - 1e-9:
+                            theta = theta_try
+                            L_th = L_th_try
+                            obj = obj_try
+                            grad = gd_try - L_th
+                            scores_wt = sc_try
+                            accepted = True
+                            damping = max(0.0, damping * 0.25)
+                            total_iters += 1
+                            break
                     ls_alpha *= 0.5
 
                 if not accepted:
@@ -518,6 +625,10 @@ def run_stage2_solver(
             converged = inner_converged
             stop_reason = inner_reason
 
+            if outer < n_outer - 1 and use_huber_irls and use_gpu_theta:
+                # Fetch exact leave-one-out scores once at converged outer MAP for Huber IRLS
+                _, _, scores_wt = eval_data(theta, rho_wt, need_scores=True)
+
             # Converged MacKay Empirical Bayes fixed-point update for alpha_local
             alpha_changed = False
             if use_empirical_bayes and outer < n_outer - 1 and len(loc_idx) > 0:
@@ -526,26 +637,49 @@ def run_stage2_solver(
                 rhs_lin = H_fi @ theta + g_data_cur
                 alpha_eb = alpha_local
                 used_fast_eb = False
-                if R_loc is not None:
+                if R_loc_axis is not None:
                     try:
                         A_mat = H_fi + Lambda_glob + diag_floor * np.eye(basis.n_params)
-                        A_gg = A_mat[np.ix_(glob_idx, glob_idx)]
-                        A_gl = A_mat[np.ix_(glob_idx, loc_idx)]
+                        A_gg = np.asfortranarray(A_mat[np.ix_(glob_idx, glob_idx)])
+                        A_gl = np.asfortranarray(A_mat[np.ix_(glob_idx, loc_idx)])
                         A_ll = A_mat[np.ix_(loc_idx, loc_idx)]
-                        cho_gg = cho_factor(A_gg, lower=True, check_finite=False)
-                        S_loc = A_ll - A_gl.T @ cho_solve(cho_gg, A_gl, check_finite=False)
+                        L_gg, info_gg = dpotrf(A_gg, lower=1, overwrite_a=1)
+                        if info_gg != 0:
+                            raise np.linalg.LinAlgError("dpotrf A_gg failed")
+                        sol_gl, _ = dpotrs(L_gg, A_gl, lower=1, overwrite_b=0)
+                        S_loc = A_ll - A_gl.T @ sol_gl
                         S_loc = 0.5 * (S_loc + S_loc.T)
-                        r_loc = rhs_lin[loc_idx] - A_gl.T @ cho_solve(cho_gg, rhs_lin[glob_idx], check_finite=False)
-                        W_m = solve_triangular(R_loc, S_loc, trans="T", lower=False, check_finite=False)
-                        M_loc = solve_triangular(R_loc, W_m.T, trans="T", lower=False, check_finite=False)
+                        sol_rg, _ = dpotrs(L_gg, rhs_lin[glob_idx], lower=1, overwrite_b=0)
+                        r_loc = rhs_lin[loc_idx] - A_gl.T @ sol_rg
+                        # Block-diagonal whitening: R_loc = block_diag(R_loc_axis, R_loc_axis)
+                        W_m = np.empty_like(S_loc)
+                        W_m[:nl, :] = dtrtrs(R_loc_axis, np.asfortranarray(S_loc[:nl, :]), lower=0, trans=1, overwrite_b=1)[0]
+                        W_m[nl:, :] = dtrtrs(R_loc_axis, np.asfortranarray(S_loc[nl:, :]), lower=0, trans=1, overwrite_b=1)[0]
+                        M_loc = np.empty_like(S_loc)
+                        M_loc[:nl, :] = dtrtrs(R_loc_axis, np.asfortranarray(W_m[:, :nl].T), lower=0, trans=1, overwrite_b=1)[0]
+                        M_loc[nl:, :] = dtrtrs(R_loc_axis, np.asfortranarray(W_m[:, nl:].T), lower=0, trans=1, overwrite_b=1)[0]
                         M_loc = 0.5 * (M_loc + M_loc.T)
-                        d_eig, U_eig = eigh(M_loc, check_finite=False)
-                        r_tilde = solve_triangular(R_loc, r_loc, trans="T", lower=False, check_finite=False)
-                        z2 = (U_eig.T @ r_tilde) ** 2
+                        r_tilde = np.empty_like(r_loc)
+                        r_tilde[:nl] = dtrtrs(R_loc_axis, r_loc[:nl], lower=0, trans=1, overwrite_b=0)[0]
+                        r_tilde[nl:] = dtrtrs(R_loc_axis, r_loc[nl:], lower=0, trans=1, overwrite_b=0)[0]
+                        # Exact MacKay fixed-point via F-order dpotrf + dtrtri (zero upper tri once)
+                        n_loc = len(loc_idx)
+                        diag_idx = np.arange(n_loc)
+                        M_f = np.asfortranarray(np.tril(M_loc))
                         for _ in range(8):
-                            inv_da = 1.0 / np.maximum(d_eig + alpha_eb, 1e-30)
-                            gamma_eff = float(len(loc_idx) - alpha_eb * np.sum(inv_da))
-                            quad = float(np.sum(z2 * (inv_da * inv_da)))
+                            M_a = M_f.copy(order="F")
+                            M_a[diag_idx, diag_idx] += alpha_eb
+                            L_a, info = dpotrf(M_a, lower=1, overwrite_a=1)
+                            if info != 0:
+                                raise np.linalg.LinAlgError("dpotrf failed")
+                            y_vec, _ = dtrtrs(L_a, r_tilde, lower=1, trans=0, overwrite_b=0)
+                            x_vec, _ = dtrtrs(L_a, y_vec, lower=1, trans=1, overwrite_b=1)
+                            inv_L, info = dtrtri(L_a, lower=1, overwrite_c=1)
+                            if info != 0:
+                                raise np.linalg.LinAlgError("dtrtri failed")
+                            tr_inv = float(np.einsum("ij,ij->", inv_L, inv_L))
+                            gamma_eff = float(n_loc - alpha_eb * tr_inv)
+                            quad = float(x_vec @ x_vec)
                             if gamma_eff > 1e-3:
                                 alpha_next = float(
                                     np.clip(
@@ -597,17 +731,24 @@ def run_stage2_solver(
             if outer > 0 and inner_converged and not alpha_changed and not rho_changed:
                 break
 
-        # Final posterior Laplace covariance at converged MAP
+        # Final posterior Laplace covariance at converged MAP (fast symmetric dpotri)
         Lambda = Lambda_glob + alpha_local * Lambda_unit_full
         H_final = H_fi + Lambda
         diag_floor = max(1e-8, 1e-10 * float(np.trace(H_final)) / max(1, basis.n_params))
-        H_fin_reg = H_final + diag_floor * np.eye(basis.n_params)
+        H_fin_reg = np.asfortranarray(H_final)
+        H_fin_reg.flat[:: basis.n_params + 1] += diag_floor
         try:
-            cho_fin = cho_factor(H_fin_reg, lower=True, check_finite=False)
-            Sigma_theta = cho_solve(cho_fin, np.eye(basis.n_params), check_finite=False)
+            L_fin, info = dpotrf(H_fin_reg, lower=1, overwrite_a=1)
+            if info != 0:
+                raise np.linalg.LinAlgError("dpotrf final failed")
+            Sigma_lo, info = dpotri(L_fin, lower=1, overwrite_c=1)
+            if info != 0:
+                raise np.linalg.LinAlgError("dpotri failed")
+            # Mirror lower triangle to upper triangle
+            Sigma_theta = np.tril(Sigma_lo) + np.tril(Sigma_lo, -1).T
         except np.linalg.LinAlgError:
-            Sigma_theta = np.linalg.inv(H_fin_reg)
-        Sigma_theta = 0.5 * (Sigma_theta + Sigma_theta.T)
+            Sigma_theta = np.linalg.inv(H_final + diag_floor * np.eye(basis.n_params))
+            Sigma_theta = 0.5 * (Sigma_theta + Sigma_theta.T)
 
         b_mot_grid, b_mot_mean, b_mot_max = compute_b_mot_map(
             basis, Sigma_theta, pixel_size=pixel_size
